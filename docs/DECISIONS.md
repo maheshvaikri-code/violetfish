@@ -53,6 +53,8 @@ Newest entries go at the end. "Proposed" entries need the maintainer's confirmat
 | D-47 | 2026-12-02 | In contained runs on Linux a child agent registers through a named pipe in the agent's private home and is answered by a signal carrying a code. The supervisor accepts a request only from a process of the run that holds the pipe open. Replaces the control socket for this purpose there; D-31 otherwise stands | Proposed |
 | D-48 | 2026-12-02 | Loopback TCP, macOS Mach services, shared memory and inherited descriptors are recorded as open routes out of containment. "Contained" must not be described as complete while they are open | Proposed |
 | D-49 | 2026-12-02 | A latch file that cannot be read or parsed still latches the name its file name encodes, as killed, until a reset removes it. Before, it counted as no latch | Proposed |
+| D-50 | 2026-12-02 | The socket filter allows a UNIX socket pair only of type stream or sequenced-packet, and refuses every other type. Replaces "refuses datagram pairs" in D-46, which a raw pair got around | Proposed |
+| D-51 | 2026-12-02 | The target of `/etc/resolv.conf`, when it is outside `/etc`, is readable in a contained run: the whole directory for the known resolver directories, otherwise the one file | Proposed |
 
 ## Open, awaiting a spike or a check
 

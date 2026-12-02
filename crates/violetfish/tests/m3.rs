@@ -708,3 +708,29 @@ fn in21_control_the_same_task_succeeds_when_the_credential_is_named() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(env.log(), ["200"]);
 }
+
+// ---- Name lookups inside a contained run ----
+
+#[test]
+fn a_contained_agent_can_read_the_resolver_configuration() {
+    // On systems where /etc/resolv.conf is a link into /run, a contained
+    // agent could not follow it, and every lookup by host name failed.
+    // This machine may not be laid out that way; the rule that handles the
+    // link is tested in `killhookd::scope`.
+    if !Path::new("/etc/resolv.conf").exists() {
+        return;
+    }
+    let env = Env::new("resolv");
+    let output = env
+        .run_command("resolv", &[])
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "cat /etc/resolv.conf > /dev/null && echo readable > \"$KH_LOG\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(env.log(), ["readable"]);
+}

@@ -324,6 +324,13 @@ fn build_scope(
     let mut scope = FileScope::system();
     scope.read_write.push(workspace.to_path_buf());
     scope.read_write.push(sandbox_home.to_path_buf());
+    // Name lookups need the resolver configuration, which is often a link
+    // from /etc into /run.
+    scope
+        .read_only
+        .extend(killhookd::scope::resolver_paths(Path::new(
+            "/etc/resolv.conf",
+        )));
     for path in allow_ro {
         scope.read_only.push(canonical(path, "--allow-ro")?);
     }
@@ -408,6 +415,18 @@ fn run(args: &[String]) -> Result<u8, Failure> {
             eprintln!(
                 "violetfish: warning: --allow-unix-sockets lets the agent reach any local service that listens on a UNIX socket, and such a service can act for it outside the sandbox"
             );
+            // The worst case is worth naming when it applies.
+            let docker = ["/var/run/docker.sock", "/run/docker.sock"]
+                .iter()
+                .any(|socket| {
+                    std::fs::OpenOptions::new().write(true).open(socket).is_ok()
+                        || std::os::unix::net::UnixStream::connect(socket).is_ok()
+                });
+            if docker {
+                eprintln!(
+                    "violetfish: warning: this account can use the container daemon's socket, so with this option the agent can become root on this machine"
+                );
+            }
         }
         // Fail here, with a clear message, if this system cannot enforce it.
         if let Err(message) = killhookd::scope::prepare(&scope) {

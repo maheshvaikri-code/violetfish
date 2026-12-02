@@ -30,7 +30,7 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Replay: an agent tries to delete a home directory outside its workspace | test `in20_replay_...` | IN-20 |
 | Replay: an agent that ignores SIGTERM is stopped, with time recorded | test `in22_replay_...` | IN-22 |
 
-Verified on Linux by 112 automated tests, 54 of them integration tests that run the fake agents in `tests/agents/`. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
+Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
 
 The delete replay has a control test: the same fake agent, run with `--observed`, does delete the decoy. So the replay passes because of the file scope, not because the agent is harmless.
 
@@ -144,6 +144,15 @@ Expect the same pattern for anything installed under your home directory, and fo
 - **Opt-out.** `--allow-unix-sockets` removes the filter, with a warning. A test records that this reopens the route.
 - **Child registration** used the control socket, which the agent can no longer reach. In contained runs on Linux it now goes through a named pipe in the agent's private home and is answered with a signal (D-47).
 - **Tested** with a helper outside the sandbox that reads any file it is asked for over a stream and a datagram socket (`tests/agents/butler.pl`). The test failed before the fix: the agent got the file. The real `systemd-run` route could not be run here, because this machine has no systemd user session. **The reviewer needs to re-run that probe.**
+
+**Second round, same day.** The reviewer confirmed on Ubuntu 26.04 that `systemd-run`, `busctl`, `systemctl --user`, the session and system buses, the SSH and GPG agents, the keyring, `docker.sock` and `snapd.socket` are all blocked, and that the 32-bit, x32 and io_uring routes around the filter fail. It also found two faults, both fixed (D-50, D-51):
+
+- **A raw socket pair got through.** The filter refused datagram pairs by name, and the kernel turns `socketpair(AF_UNIX, SOCK_RAW)` into a datagram socket. The agent could send a datagram to a listener outside. The filter now allows only stream and sequenced-packet pairs and refuses every other kind. I wrote a deny-list where an allow-list was needed.
+- **Name lookups failed in every contained run on stock Ubuntu**, before and after the escape fix. `/etc/resolv.conf` is a link into `/run/systemd/resolve`, which was outside the read scope. The link's target is now readable. This would have stopped every real agent from reaching a model provider by name.
+
+Still to be confirmed by the reviewer: that the raw-socket probe now fails, that no other socket type gets through, and that `curl` and `git` over HTTPS work by host name in a contained run.
+
+Known and left: a line written to the registration pipe that names another process of the same run is accepted if that process also has the pipe open. It reaches no further than the run.
 
 What this does not close:
 

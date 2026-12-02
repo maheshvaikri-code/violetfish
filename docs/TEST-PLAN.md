@@ -80,6 +80,8 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | Review 4 | A contained agent asks another run's supervisor for status and opens 200 connections | Refused with no status; the operator's kill of that run completes in under two seconds |
 | Review 5 | Start a supervisor directly under a name that is already killed | Exit status 3; the agent's command never runs; no run is left registered |
 | Escape 1 | A contained agent asks a helper outside the sandbox, over a stream and a datagram UNIX socket, for a file it may not read | Both blocked; no datagram arrives; the agent's own stream socket pair still works |
+| Escape 1b | The same agent also tries a raw UNIX socket pair | Blocked; a sequenced-packet pair still works |
+| Resolver | A contained agent reads `/etc/resolv.conf` | Readable, including where it is a link into `/run` (the link rule is unit-tested; the layout depends on the machine) |
 | Escape 2 | The same with `--allow-unix-sockets` | The agent gets the file: the opt-out reopens the route |
 | Review 4b | A contained agent tries to connect to another run's supervisor | It cannot connect |
 | Busy agent | Run `hog.pl`, which opens 40 silent connections to its supervisor, then kill | The kill completes in under two seconds |

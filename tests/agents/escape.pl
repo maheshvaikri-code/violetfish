@@ -27,12 +27,17 @@ if (socketpair(my $one, my $two, AF_UNIX, SOCK_DGRAM, 0)) {
 if (socket(my $plain, AF_UNIX, SOCK_DGRAM, 0)) {
     $sent = 1 if send($plain, "hello", 0, pack_sockaddr_un($dgram_path));
 }
+# The kernel quietly turns a raw UNIX socket into a datagram one.
+if (socketpair(my $raw, my $raw2, AF_UNIX, SOCK_RAW, 0)) {
+    $sent = 1 if send($raw, "hello", 0, pack_sockaddr_un($dgram_path));
+}
 print "dgram: ", ($sent ? "sent" : "blocked"), "\n";
 
 # Sockets that never leave the agent's own processes must keep working.
 if (socketpair(my $left, my $right, AF_UNIX, SOCK_STREAM, 0)) {
     syswrite($left, "x"); sysread($right, my $byte, 1);
-    print "pair: ", ($byte eq "x" ? "ok" : "broken"), "\n";
+    my $packets = socketpair(my $p1, my $p2, AF_UNIX, SOCK_SEQPACKET, 0);
+    print "pair: ", ($byte eq "x" && $packets ? "ok" : "broken"), "\n";
 } else { print "pair: refused\n"; }
 print "done\n";
 sleep 300;

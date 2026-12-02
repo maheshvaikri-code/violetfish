@@ -124,8 +124,9 @@ mod imp {
     /// program connects to. So the filter removes the means instead:
     ///
     /// * no new UNIX socket (`socket` with the UNIX family);
-    /// * no datagram UNIX socket pair, because a datagram socket can be
-    ///   aimed at any address after it is made;
+    /// * no UNIX socket pair except stream and sequenced-packet, because
+    ///   any other kind (datagram, or raw, which the kernel treats as
+    ///   datagram) can be aimed at any address after it is made;
     /// * no io_uring, which can make sockets without these system calls;
     /// * no system calls through another architecture's table, where the
     ///   numbers checked here mean something else.
@@ -158,11 +159,15 @@ mod imp {
             IfNe(libc::AF_UNIX as u32, "allow"),
             Load(24), // second argument: the type, with flags above it
             And(0xf),
-            IfEq(libc::SOCK_DGRAM as u32, "deny"),
-            Label("allow"),
-            Return(ALLOW),
+            // Only the two types that stay connected to their partner.
+            // Anything else is refused, not just datagram by name: the
+            // kernel turns a raw UNIX socket into a datagram one.
+            IfEq(libc::SOCK_STREAM as u32, "allow"),
+            IfEq(libc::SOCK_SEQPACKET as u32, "allow"),
             Label("deny"),
             Return(errno(libc::EACCES)),
+            Label("allow"),
+            Return(ALLOW),
             Label("nosys"),
             Return(errno(libc::ENOSYS)),
             Label("kill"),
@@ -297,6 +302,35 @@ pub fn prepare(scope: &FileScope) -> Result<Prepared, String> {
     imp::prepare(scope)
 }
 
+/// Directories that hold the system's resolver configuration when
+/// `/etc/resolv.conf` is a link out of `/etc`. They hold nothing else.
+const RESOLVER_DIRS: [&str; 3] = [
+    "/run/systemd/resolve",
+    "/run/NetworkManager",
+    "/run/resolvconf",
+];
+
+/// What must be readable for name lookups to work, beyond `/etc`, given
+/// where the resolver configuration link points. On many systems
+/// `/etc/resolv.conf` is a link into `/run`; without its target a program
+/// cannot find the name server and every lookup by host name fails.
+///
+/// A known resolver directory is allowed whole, because the file in it is
+/// replaced when the network changes. Any other target is allowed as that
+/// one file.
+pub fn resolver_paths(link: &Path) -> Vec<PathBuf> {
+    let Ok(target) = link.canonicalize() else {
+        return Vec::new();
+    };
+    if target.starts_with("/etc") {
+        return Vec::new();
+    }
+    match RESOLVER_DIRS.iter().find(|dir| target.starts_with(dir)) {
+        Some(dir) => vec![PathBuf::from(dir)],
+        None => vec![target],
+    }
+}
+
 /// The macOS tool that starts a program inside a sandbox profile.
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
@@ -391,6 +425,33 @@ mod tests {
         }
         assert_eq!(program.last().unwrap().code, 0x06);
         assert_eq!(program[0].k, 4, "the architecture is checked first");
+    }
+
+    #[test]
+    fn resolver_link_target_is_made_readable() {
+        let dir = std::env::temp_dir().join(format!("kh-resolv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let target = dir.join("run/stub-resolv.conf");
+        std::fs::write(&target, "nameserver 127.0.0.53\n").unwrap();
+        let link = dir.join("resolv.conf");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // An unknown location: that one file.
+        assert_eq!(resolver_paths(&link), [target]);
+        // A file that lives in /etc needs nothing more, and a missing one
+        // asks for nothing.
+        assert!(resolver_paths(Path::new("/etc/hostname")).is_empty());
+        assert!(resolver_paths(&dir.join("absent")).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The systemd layout: the directory, since the file is replaced.
+        let systemd = Path::new("/run/systemd/resolve/stub-resolv.conf");
+        if systemd.exists() {
+            assert_eq!(
+                resolver_paths(systemd),
+                [PathBuf::from("/run/systemd/resolve")]
+            );
+        }
     }
 
     #[test]
