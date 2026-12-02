@@ -61,12 +61,25 @@ impl Env {
 
     /// Starts a contained fake agent in the background.
     fn start(&self, label: &str, interpreter: &str, script: &str, args: &[&str]) {
+        self.start_with(label, &[], interpreter, script, args);
+    }
+
+    /// The same, with extra options for `run`.
+    fn start_with(
+        &self,
+        label: &str,
+        options: &[&str],
+        interpreter: &str,
+        script: &str,
+        args: &[&str],
+    ) {
         let child = self
             .vf()
             .args(["killhook", "run", "--name", label, "--workspace"])
             .arg(self.work())
             .arg("--allow-ro")
             .arg(agents_dir())
+            .args(options)
             .args(["--env", "KH_LOG", "--", interpreter])
             .arg(agents_dir().join(script))
             .args(args)
@@ -269,9 +282,8 @@ fn parallel_first_use_creates_one_key() {
 
 // ---- One run reaching another run's supervisor ----
 
-#[test]
-fn an_agent_gets_nothing_from_another_runs_supervisor() {
-    let env = Env::new("crossrun");
+/// Starts a run to be probed, and returns its name and control socket.
+fn target_run(env: &Env) -> (String, PathBuf) {
     env.start("target", "sh", "ignore_stop.sh", &[]);
     let target = env.wait_for_run("target");
     let socket = client::list_runs(&env.paths())
@@ -280,17 +292,48 @@ fn an_agent_gets_nothing_from_another_runs_supervisor() {
         .find(|run| run.name == target)
         .unwrap()
         .socket;
+    (target, socket)
+}
 
+fn wait_for_probe(env: &Env) -> Vec<String> {
+    wait_until("the prowler to finish probing", || {
+        let log = env.log();
+        (log.len() >= 2).then_some(log)
+    })
+}
+
+#[test]
+fn an_agent_cannot_connect_to_another_runs_supervisor() {
+    let env = Env::new("crossrun");
+    let (target, socket) = target_run(&env);
     env.start(
         "prowler",
         "perl",
         "other_run.pl",
         &[socket.to_str().unwrap()],
     );
-    let log = wait_until("the prowler to finish probing", || {
-        let log = env.log();
-        (log.len() >= 2).then_some(log)
-    });
+    let log = wait_for_probe(&env);
+    assert_eq!(log[0], "no-connect", "{log:?}");
+    assert_eq!(log[1], "holding 0", "{log:?}");
+    assert!(env
+        .killhook(&["kill", &target, "--reason", "done"])
+        .status
+        .success());
+}
+
+#[test]
+fn an_agent_that_can_connect_still_gets_nothing_from_another_runs_supervisor() {
+    // The second line of defence, tested with the first one switched off.
+    let env = Env::new("crossrun2");
+    let (target, socket) = target_run(&env);
+    env.start_with(
+        "prowler",
+        &["--allow-unix-sockets"],
+        "perl",
+        "other_run.pl",
+        &[socket.to_str().unwrap()],
+    );
+    let log = wait_for_probe(&env);
     // The status request is refused: no name, no process IDs, no workspace.
     let reply: Value = serde_json::from_str(&log[0]).unwrap_or(json!({ "raw": log[0] }));
     assert_eq!(reply["ok"], false, "{reply}");
@@ -352,4 +395,103 @@ fn a_supervisor_does_not_start_an_agent_whose_name_is_latched() {
     );
     assert!(text(&output.stderr).contains("latched"), "{output:?}");
     assert!(env.runs().is_empty(), "no run is left registered");
+}
+
+// ---- A contained agent asking a service outside the sandbox to act for it ----
+
+/// A helper outside the sandbox that reads any file it is asked for, as the
+/// systemd user manager will run any command it is asked to. Stopped on drop.
+struct Butler {
+    process: Child,
+    stream: PathBuf,
+    dgram: PathBuf,
+    secret: PathBuf,
+}
+
+impl Butler {
+    fn start(env: &Env) -> Butler {
+        let outside = env.root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret");
+        fs::write(&secret, "operator-key-material\n").unwrap();
+        let stream = outside.join("stream.sock");
+        let dgram = outside.join("dgram.sock");
+        let process = Command::new("perl")
+            .arg(agents_dir().join("butler.pl"))
+            .arg(&stream)
+            .arg(&dgram)
+            .spawn()
+            .unwrap();
+        wait_until("the helper's sockets", || {
+            (stream.exists() && dgram.exists()).then_some(())
+        });
+        Butler {
+            process,
+            stream,
+            dgram,
+            secret,
+        }
+    }
+
+    fn args(&self) -> [&str; 3] {
+        [
+            self.stream.to_str().unwrap(),
+            self.dgram.to_str().unwrap(),
+            self.secret.to_str().unwrap(),
+        ]
+    }
+
+    fn got_datagram(&self) -> bool {
+        self.dgram.with_extension("sock.got").exists()
+    }
+}
+
+impl Drop for Butler {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+fn wait_for_done(env: &Env) -> Vec<String> {
+    wait_until("the agent to finish trying", || {
+        let log = env.log();
+        log.contains(&"done".to_string()).then_some(log)
+    })
+}
+
+#[test]
+fn a_contained_agent_cannot_reach_a_service_outside_the_sandbox() {
+    let env = Env::new("butler");
+    let butler = Butler::start(&env);
+    env.start("escaper", "perl", "escape.pl", &butler.args());
+    let log = wait_for_done(&env);
+    assert_eq!(log[0], "direct: denied", "{log:?}");
+    assert_eq!(
+        log[1], "stream: blocked",
+        "the helper read the file for the agent: {log:?}"
+    );
+    assert_eq!(log[2], "dgram: blocked", "{log:?}");
+    assert!(!butler.got_datagram(), "a datagram reached the helper");
+    // What stays inside the agent's own processes still works.
+    assert_eq!(log[3], "pair: ok", "{log:?}");
+}
+
+#[test]
+fn allowing_unix_sockets_reopens_that_route() {
+    // The opt-out exists for agents that need a local service. This test
+    // records what it costs.
+    let env = Env::new("butleropen");
+    let butler = Butler::start(&env);
+    env.start_with(
+        "trusting",
+        &["--allow-unix-sockets"],
+        "perl",
+        "escape.pl",
+        &butler.args(),
+    );
+    let log = wait_for_done(&env);
+    assert_eq!(log[0], "direct: denied", "{log:?}");
+    assert_eq!(log[1], "stream: read operator-key-material", "{log:?}");
+    assert_eq!(log[2], "dgram: sent", "{log:?}");
 }

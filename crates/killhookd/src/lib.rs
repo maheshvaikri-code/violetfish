@@ -10,6 +10,8 @@ pub mod names;
 pub mod paths;
 pub mod procs;
 pub mod proxy;
+#[cfg(target_os = "linux")]
+pub mod register;
 pub mod scope;
 pub mod sign;
 pub mod supervisor;

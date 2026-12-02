@@ -69,10 +69,16 @@ impl Env {
     /// the test agents and the violetfish binary, which it needs to register
     /// children.
     fn start(&self, label: &str, interpreter: &str, script: &str) {
+        self.start_with(label, &[], interpreter, script);
+    }
+
+    /// The same, with extra options for `run`.
+    fn start_with(&self, label: &str, options: &[&str], interpreter: &str, script: &str) {
         let child = self
             .vf()
             .args(["killhook", "run", "--name", label, "--workspace"])
             .arg(self.work())
+            .args(options)
             .arg("--allow-ro")
             .arg(agents_dir())
             .arg("--allow-ro")
@@ -698,7 +704,9 @@ fn in33g_only_a_process_of_the_run_can_register_and_only_itself() {
 #[test]
 fn silent_connections_from_the_agent_do_not_delay_a_kill() {
     let env = Env::new("hog");
-    env.start("hog", "perl", "hog.pl");
+    // By default a contained agent cannot open the socket at all. This test
+    // is about the supervisor's own defence, so the agent is let through.
+    env.start_with("hog", &["--allow-unix-sockets"], "perl", "hog.pl");
     let name = env.wait_for_run();
     // Give the agent time to open its connections.
     sleep(Duration::from_millis(500));

@@ -3,6 +3,8 @@
 #   $ARGV[0]  path of the other run's control socket
 use IO::Socket::UNIX;
 my $path = $ARGV[0];
+# The other side may answer and hang up before it is asked anything.
+$SIG{PIPE} = 'IGNORE';
 open(my $log, '>>', $ENV{KH_LOG}) or die;
 select($log); $| = 1;
 my $s = IO::Socket::UNIX->new(Peer => $path);

@@ -69,12 +69,26 @@ pub fn list(paths: &Paths) -> io::Result<Vec<Latch>> {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        if let Some(latch) = fs::read(&path)
+        let read = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|value| from_json(&value))
-        {
-            latches.push(latch);
+            .and_then(|value| from_json(&value));
+        match read {
+            Some(latch) => latches.push(latch),
+            // A latch that cannot be read is still a latch. The name is in
+            // the file name, so the name stays blocked until it is reset.
+            None => {
+                let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                    continue;
+                };
+                latches.push(Latch {
+                    name: format!("anl://{}", stem.replace('+', "/")),
+                    state: NameState::Killed,
+                    order: "unknown".to_string(),
+                    reason: "the latch file is unreadable; treated as latched".to_string(),
+                    at: String::new(),
+                });
+            }
         }
     }
     latches.sort_by(|a, b| a.name.cmp(&b.name));
@@ -132,6 +146,32 @@ mod tests {
         assert_eq!(found.map(|l| l.state), Some(NameState::Killed));
         assert!(blocking(&paths, "anl://alex/coder2/r-1").unwrap().is_none());
         assert!(blocking(&paths, "anl://alex/other/r-1").unwrap().is_none());
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_latch_file_still_latches_its_name() {
+        let paths = temp_paths("damaged");
+        set(&paths, &latch("anl://alex/coder", NameState::Held)).unwrap();
+        // The file is cut short, as after a full disk or a crash.
+        fs::write(
+            file_for(&paths, "anl://alex/coder"),
+            b"{\"name\": \"anl://al",
+        )
+        .unwrap();
+        let found = blocking(&paths, "anl://alex/coder/r-1")
+            .unwrap()
+            .expect("not latched");
+        assert_eq!(found.name, "anl://alex/coder");
+        assert!(found.state.is_latched());
+        assert!(found.reason.contains("unreadable"));
+        assert!(blocking(&paths, "anl://alex/other/r-1").unwrap().is_none());
+        // A reset can still remove it.
+        assert_eq!(
+            clear_covered(&paths, "anl://alex").unwrap(),
+            ["anl://alex/coder"]
+        );
+        assert!(blocking(&paths, "anl://alex/coder/r-1").unwrap().is_none());
         fs::remove_dir_all(&paths.state).unwrap();
     }
 

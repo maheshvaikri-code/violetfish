@@ -24,6 +24,12 @@ pub struct FileScope {
     /// Never readable or writable, wherever they are: the supervisor's own
     /// state and sockets. Used where reading is allowed by default (macOS).
     pub protected: Vec<PathBuf>,
+    /// Let the agent open UNIX sockets that can reach outside its own
+    /// processes. Off by default: the file rules do not cover connecting to
+    /// a socket, so any service listening on one (the systemd user manager,
+    /// a container daemon, an SSH agent) would act for the agent outside the
+    /// sandbox.
+    pub allow_unix_sockets: bool,
 }
 
 /// System locations every program needs to read in order to run at all.
@@ -51,6 +57,7 @@ impl FileScope {
             read_only: SYSTEM_READ_ONLY.iter().map(PathBuf::from).collect(),
             read_write: DEVICES_READ_WRITE.iter().map(PathBuf::from).collect(),
             protected: Vec::new(),
+            allow_unix_sockets: false,
         }
     }
 
@@ -79,9 +86,116 @@ mod imp {
     /// signal scoping, which protects the supervisor from the agent.
     const REQUIRED: ABI = ABI::V6;
 
-    /// A ruleset built in the supervisor and enforced in the child just
-    /// before the agent starts.
-    pub struct Prepared(Option<RulesetCreated>);
+    /// A ruleset and a system-call filter built in the supervisor and
+    /// enforced in the child just before the agent starts.
+    pub struct Prepared(Option<RulesetCreated>, Option<Vec<libc::sock_filter>>);
+
+    #[cfg(target_arch = "x86_64")]
+    const NATIVE_ARCH: Option<u32> = Some(0xC000_003E);
+    #[cfg(target_arch = "aarch64")]
+    const NATIVE_ARCH: Option<u32> = Some(0xC000_00B7);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const NATIVE_ARCH: Option<u32> = None;
+
+    /// One step of the filter, with jumps written as labels.
+    enum Step {
+        Load(u32),
+        And(u32),
+        /// Jump to the label if the value equals the constant.
+        IfEq(u32, &'static str),
+        /// Jump to the label if the value does not equal the constant.
+        IfNe(u32, &'static str),
+        /// Jump to the label if the value is at least the constant.
+        IfGe(u32, &'static str),
+        Label(&'static str),
+        Return(u32),
+    }
+
+    const ALLOW: u32 = 0x7fff_0000;
+    const KILL_PROCESS: u32 = 0x8000_0000;
+    fn errno(code: i32) -> u32 {
+        0x0005_0000 | (code as u32 & 0xffff)
+    }
+
+    /// The filter that keeps the agent's sockets inside its own processes.
+    ///
+    /// Landlock decides which files can be opened, but connecting to a UNIX
+    /// socket is not opening a file, and a filter cannot read the address a
+    /// program connects to. So the filter removes the means instead:
+    ///
+    /// * no new UNIX socket (`socket` with the UNIX family);
+    /// * no datagram UNIX socket pair, because a datagram socket can be
+    ///   aimed at any address after it is made;
+    /// * no io_uring, which can make sockets without these system calls;
+    /// * no system calls through another architecture's table, where the
+    ///   numbers checked here mean something else.
+    ///
+    /// Stream socket pairs, pipes and Internet sockets are untouched.
+    pub fn socket_filter() -> Result<Vec<libc::sock_filter>, String> {
+        let arch = NATIVE_ARCH
+            .ok_or("the UNIX-socket filter is not implemented for this processor type")?;
+        use Step::*;
+        let mut steps = vec![
+            Load(4), // architecture
+            IfNe(arch, "kill"),
+            Load(0), // system call number
+        ];
+        // The x32 table shares the architecture value and sets this bit.
+        if cfg!(target_arch = "x86_64") {
+            steps.push(IfGe(0x4000_0000, "nosys"));
+        }
+        steps.extend([
+            IfEq(libc::SYS_io_uring_setup as u32, "nosys"),
+            IfEq(libc::SYS_socket as u32, "socket"),
+            IfEq(libc::SYS_socketpair as u32, "pair"),
+            Return(ALLOW),
+            Label("socket"),
+            Load(16), // first argument: the family
+            IfEq(libc::AF_UNIX as u32, "deny"),
+            Return(ALLOW),
+            Label("pair"),
+            Load(16),
+            IfNe(libc::AF_UNIX as u32, "allow"),
+            Load(24), // second argument: the type, with flags above it
+            And(0xf),
+            IfEq(libc::SOCK_DGRAM as u32, "deny"),
+            Label("allow"),
+            Return(ALLOW),
+            Label("deny"),
+            Return(errno(libc::EACCES)),
+            Label("nosys"),
+            Return(errno(libc::ENOSYS)),
+            Label("kill"),
+            Return(KILL_PROCESS),
+        ]);
+        // Resolve labels to forward distances.
+        let mut position = std::collections::BTreeMap::new();
+        let mut index = 0u8;
+        for step in &steps {
+            match step {
+                Label(name) => {
+                    position.insert(*name, index);
+                }
+                _ => index += 1,
+            }
+        }
+        let mut program = Vec::new();
+        for step in &steps {
+            let at = program.len() as u8;
+            let to = |label: &str| position[label] - at - 1;
+            let (code, jt, jf, k) = match step {
+                Load(offset) => (0x20, 0, 0, *offset),
+                And(mask) => (0x54, 0, 0, *mask),
+                IfEq(value, label) => (0x15, to(label), 0, *value),
+                IfNe(value, label) => (0x15, 0, to(label), *value),
+                IfGe(value, label) => (0x35, to(label), 0, *value),
+                Return(value) => (0x06, 0, 0, *value),
+                Label(_) => continue,
+            };
+            program.push(libc::sock_filter { code, jt, jf, k });
+        }
+        Ok(program)
+    }
 
     fn existing(paths: &[PathBuf]) -> Vec<&PathBuf> {
         paths.iter().filter(|p| p.exists()).collect()
@@ -104,8 +218,13 @@ mod imp {
                     AccessFs::from_all(REQUIRED),
                 ))
         };
+        let filter = if scope.allow_unix_sockets {
+            None
+        } else {
+            Some(socket_filter()?)
+        };
         build()
-            .map(|ruleset| Prepared(Some(ruleset)))
+            .map(|ruleset| Prepared(Some(ruleset), filter))
             .map_err(|e| format!("this kernel cannot enforce file scope: {e}"))
     }
 
@@ -119,6 +238,25 @@ mod imp {
             let status = ruleset.restrict_self().map_err(io::Error::other)?;
             if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
                 return Err(io::Error::other("file scope was not fully enforced"));
+            }
+            if let Some(filter) = &self.1 {
+                let program = libc::sock_fprog {
+                    len: filter.len() as libc::c_ushort,
+                    filter: filter.as_ptr().cast_mut(),
+                };
+                // SAFETY: `program` points at a filter that outlives the
+                // call; the kernel copies it. No new privileges is already
+                // set, which an unprivileged filter requires.
+                let rc = unsafe {
+                    libc::prctl(
+                        libc::PR_SET_SECCOMP,
+                        libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                        &program as *const libc::sock_fprog,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         }
@@ -236,12 +374,32 @@ pub fn enforce(prepared: &mut Prepared) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn socket_filter_is_well_formed() {
+        let program = imp::socket_filter().unwrap();
+        assert!(program.len() < 64);
+        // Every jump lands inside the program, and it cannot run off the end.
+        for (at, step) in program.iter().enumerate() {
+            if step.code == 0x15 || step.code == 0x35 {
+                assert!(at + 1 + (step.jt as usize) < program.len());
+                assert!(at + 1 + (step.jf as usize) < program.len());
+            }
+        }
+        assert_eq!(program.last().unwrap().code, 0x06);
+        assert_eq!(program[0].k, 4, "the architecture is checked first");
+    }
+
     #[test]
     fn macos_profile_names_every_path_and_escapes_them() {
         let scope = FileScope {
             read_only: vec![PathBuf::from("/nonexistent/tools")],
             read_write: vec![PathBuf::from("/nonexistent/my \"work\"")],
             protected: vec![PathBuf::from("/nonexistent/state")],
+            allow_unix_sockets: false,
         };
         let profile = macos_profile(&scope);
         assert!(profile.starts_with("(version 1)\n(allow default)\n"));
@@ -284,6 +442,7 @@ mod tests {
             read_only: vec![],
             read_write: vec![PathBuf::from("/home/alex/.local/state/killhook/latches")],
             protected: vec![],
+            allow_unix_sockets: false,
         };
         assert!(inside.exposes(state).is_some());
 
@@ -292,6 +451,7 @@ mod tests {
             read_only: vec![PathBuf::from("/home/alex/.local/state/killhook2")],
             read_write: vec![],
             protected: vec![],
+            allow_unix_sockets: false,
         };
         assert_eq!(sibling.exposes(state), None);
     }

@@ -21,6 +21,7 @@ Starts `<command>` under `killhookd` and prints the run's name.
 | `--allow-ro <path>` | Let the agent read and execute this path. Repeatable | None |
 | `--allow-rw <path>` | Let the agent read and write this path. Repeatable | None |
 | `--observed` | Run without file scope or signal scope. Printed as a warning and recorded in reports | Off |
+| `--allow-unix-sockets` | Let the agent create UNIX sockets. By default a contained agent on Linux cannot, because any local service listening on one could act for it outside the sandbox. Use only for an agent that needs a specific local service, and know that it reopens that route | Off |
 | `--proxy` | Send the agent's model calls through the supervisor's proxy and count them | Off |
 | `--budget <amount>` | Limit for the run: `<n>calls`, `<n>tok` (input plus output tokens) or `<amount>usd`. Turns the proxy on | No limit |
 | `--prices <file>` | Price table for a budget in `usd`: `{"<model prefix>": {"input": 3.0, "output": 15.0}}`, in dollars per million tokens. The longest matching prefix wins | None |
@@ -38,7 +39,7 @@ With the proxy on, the agent's environment has `ANTHROPIC_BASE_URL` and `OPENAI_
 
 Without `--detach`, the command's standard input, output and error are connected to the terminal, and `vf` exits with the command's exit status.
 
-The agent's environment also carries `KILLHOOK_NAME`, the run's name, and `KILLHOOK_SOCK`, which `child` uses.
+The agent's environment also carries `KILLHOOK_NAME`, the run's name, and what `child` uses to reach the supervisor: `KILLHOOK_REGISTER` (a pipe, in contained runs on Linux) or `KILLHOOK_SOCK`.
 
 ## child
 

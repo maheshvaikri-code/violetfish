@@ -60,6 +60,10 @@ pub struct RunSpec {
     /// Track processes by watching the process table even where the kernel
     /// could keep them beneath the supervisor. For testing that path.
     pub observe_processes: bool,
+    /// A directory the agent can write to, in which to make the pipe that
+    /// child agents register through. Used for contained runs on Linux,
+    /// where the agent cannot reach the control socket.
+    pub register_dir: Option<PathBuf>,
 }
 
 impl RunSpec {
@@ -693,6 +697,49 @@ fn register_child(shared: &Shared, peer: i32, request: &Value) -> Value {
     json!({ "ok": true, "name": name })
 }
 
+/// Serves registration requests that arrive through the pipe. Each line
+/// names a process and a label. The process must be in the run and must be
+/// the one holding the pipe open, so a process can only register itself.
+#[cfg(target_os = "linux")]
+fn serve_register_pipe(shared: &Shared, pipe: crate::register::Pipe) {
+    use crate::register;
+    let mut lines = BufReader::new(&pipe.file).take(u64::MAX).lines();
+    while let Some(Ok(line)) = lines.next() {
+        if line.len() > 1024 {
+            continue;
+        }
+        let Ok(request) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(pid) = request["pid"].as_i64().map(|pid| pid as i32) else {
+            continue;
+        };
+        // Nothing is sent to a process outside the run, whatever the line says.
+        if !shared.tracker.live().iter().any(|p| p.pid == pid) || !pipe.held_by(pid) {
+            continue;
+        }
+        let reply = {
+            let _guard = shared.op.lock().unwrap();
+            register_child(shared, pid, &request)
+        };
+        let error = reply["error"].as_str().unwrap_or("");
+        let code = if reply["ok"] == json!(true) {
+            register::OK
+        } else if reply["latched"] == json!(true) {
+            register::LATCHED
+        } else if error.contains("in use") {
+            register::IN_USE
+        } else if error.contains("not running") {
+            register::NOT_RUNNING
+        } else if error.contains("label") {
+            register::BAD_LABEL
+        } else {
+            register::REFUSED
+        };
+        register::answer(pid, code);
+    }
+}
+
 fn status(shared: &Shared) -> Value {
     // Lock order everywhere: state before children.
     let state = *shared.state.lock().unwrap();
@@ -1038,6 +1085,20 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     if let Some(proxy) = &proxy {
         command.envs(proxy.env());
     }
+    #[cfg(target_os = "linux")]
+    let register_pipe = match spec.register_dir.as_deref().map(crate::register::create) {
+        Some(Ok(pipe)) => {
+            command.env(crate::register::VARIABLE, &pipe.path);
+            Some(pipe)
+        }
+        Some(Err(e)) => {
+            eprintln!("killhookd: cannot make the registration pipe: {e}");
+            let _ = fs::remove_file(paths.run_record(&spec.run_id));
+            let _ = fs::remove_file(&socket);
+            return 1;
+        }
+        None => None,
+    };
     // SAFETY: the closure only resets signal dispositions, which is
     // async-signal-safe. Ignored signals would otherwise be inherited.
     unsafe {
@@ -1112,6 +1173,11 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
         }
     );
 
+    #[cfg(target_os = "linux")]
+    if let Some(pipe) = register_pipe {
+        let for_pipe = Arc::clone(&shared);
+        thread::spawn(move || serve_register_pipe(&for_pipe, pipe));
+    }
     let for_listener = Arc::clone(&shared);
     thread::spawn(move || {
         // One thread per connection, so a silent client cannot delay an order.
@@ -1172,12 +1238,19 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut file_scope: Option<FileScope> = None;
     let mut proxy: Option<proxy::Config> = None;
     let mut observe_processes = false;
+    let mut allow_unix_sockets = false;
+    let mut register_dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
         if key == "--" {
             i += 1;
             break;
+        }
+        if key == "--allow-unix-sockets" {
+            allow_unix_sockets = true;
+            i += 1;
+            continue;
         }
         if key == "--observe-processes" {
             observe_processes = true;
@@ -1207,6 +1280,7 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
                 .get_or_insert_with(FileScope::default)
                 .read_write
                 .push(PathBuf::from(value)),
+            "--register-dir" => register_dir = Some(PathBuf::from(value)),
             "--budget" => {
                 proxy.get_or_insert_with(proxy::Config::default).budget =
                     Some(proxy::Budget::parse(&value)?)
@@ -1256,10 +1330,12 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
         command,
         scope: file_scope.map(|mut scope| {
             scope.protected = vec![paths.state.clone(), paths.sock.clone()];
+            scope.allow_unix_sockets = allow_unix_sockets;
             scope
         }),
         proxy,
         observe_processes,
+        register_dir,
     };
     Ok((paths, spec))
 }

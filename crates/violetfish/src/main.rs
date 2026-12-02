@@ -34,7 +34,7 @@ Usage:
   violetfish killhook run [--name <label>] [--workspace <dir>]
                           [--env <NAME>]... [--env-file <file>]
                           [--allow-ro <path>]... [--allow-rw <path>]...
-                          [--observed]
+                          [--observed] [--allow-unix-sockets]
                           [--proxy] [--budget <n>calls|<n>tok|<amount>usd]
                           [--prices <file>] [--loop-limit <n>|off]
                           [--upstream <name>=<url>]...
@@ -92,6 +92,7 @@ struct RunArgs {
     allow_ro: Vec<PathBuf>,
     allow_rw: Vec<PathBuf>,
     observed: bool,
+    allow_unix_sockets: bool,
     /// Arguments for the supervisor's model proxy. Empty means no proxy.
     proxy_args: Vec<String>,
     command: Vec<String>,
@@ -113,6 +114,11 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
         }
         if key == "--observed" {
             parsed.observed = true;
+            i += 1;
+            continue;
+        }
+        if key == "--allow-unix-sockets" {
+            parsed.allow_unix_sockets = true;
             i += 1;
             continue;
         }
@@ -390,13 +396,19 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         let sandbox_home = homes_dir()?.join(names::sanitize_segment(&label, "agent"));
         std::fs::create_dir_all(sandbox_home.join("tmp"))?;
         let sandbox_home = canonical(&sandbox_home, "sandbox home")?;
-        let scope = build_scope(
+        let mut scope = build_scope(
             &paths,
             &workspace,
             &sandbox_home,
             &parsed.allow_ro,
             &parsed.allow_rw,
         )?;
+        scope.allow_unix_sockets = parsed.allow_unix_sockets;
+        if parsed.allow_unix_sockets {
+            eprintln!(
+                "violetfish: warning: --allow-unix-sockets lets the agent reach any local service that listens on a UNIX socket, and such a service can act for it outside the sandbox"
+            );
+        }
         // Fail here, with a clear message, if this system cannot enforce it.
         if let Err(message) = killhookd::scope::prepare(&scope) {
             return Err(failed(format!(
@@ -438,6 +450,15 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         for path in &scope.read_write {
             scope_args.push("--rw".into());
             scope_args.push(path.into());
+        }
+        if scope.allow_unix_sockets {
+            scope_args.push("--allow-unix-sockets".into());
+        }
+        // A contained agent on Linux cannot reach the control socket, so
+        // child agents register through a pipe in the agent's own home.
+        if cfg!(target_os = "linux") {
+            scope_args.push("--register-dir".into());
+            scope_args.push(sandbox_home.join(".killhook").into());
         }
     }
 
@@ -859,6 +880,28 @@ fn child(args: &[String]) -> Result<u8, Failure> {
     };
     if command.is_empty() {
         return Err(usage("`child` needs `-- <command>`"));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(pipe) = std::env::var_os(killhookd::register::VARIABLE) {
+        use killhookd::register;
+        let code = register::request(Path::new(&pipe), label, Duration::from_secs(5))
+            .map_err(|e| failed(format!("child not registered: {e}")))?;
+        if code != register::OK {
+            return Err(Failure {
+                code: if code == register::LATCHED {
+                    EXIT_LATCHED
+                } else {
+                    EXIT_FAILED
+                },
+                message: format!("child refused: {}", register::describe(code)),
+            });
+        }
+        let parent = std::env::var("KILLHOOK_NAME").unwrap_or_default();
+        let error = Command::new(&command[0])
+            .args(&command[1..])
+            .env("KILLHOOK_NAME", format!("{parent}/{label}"))
+            .exec();
+        return Err(failed(format!("cannot start `{}`: {error}", command[0])));
     }
     let socket = std::env::var_os("KILLHOOK_SOCK")
         .ok_or_else(|| failed("not inside a run: KILLHOOK_SOCK is not set"))?;

@@ -30,7 +30,7 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Replay: an agent tries to delete a home directory outside its workspace | test `in20_replay_...` | IN-20 |
 | Replay: an agent that ignores SIGTERM is stopped, with time recorded | test `in22_replay_...` | IN-22 |
 
-Verified on Linux by 106 automated tests, 50 of them integration tests that run the fake agents in `tests/agents/`. After the review fixes the suite was run seven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
+Verified on Linux by 112 automated tests, 54 of them integration tests that run the fake agents in `tests/agents/`. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
 
 The delete replay has a control test: the same fake agent, run with `--observed`, does delete the decoy. So the replay passes because of the file scope, not because the agent is harmless.
 
@@ -93,8 +93,8 @@ Known weaknesses, before any Mac has run it:
 
 ## Child agents
 
-- `vf killhook child --label reviewer -- <command>` asks the supervisor for the name `<caller's name>/reviewer`, then becomes the command. The run's environment carries `KILLHOOK_SOCK` and `KILLHOOK_NAME` for this.
-- The supervisor takes the caller's process from the kernel. The child's processes are that process and everything it starts. The parent name is worked out the same way, so a process cannot claim to be beneath a name it is not in.
+- `vf killhook child --label reviewer -- <command>` asks the supervisor for the name `<caller's name>/reviewer`, then becomes the command. In a contained run on Linux it asks through the pipe named by `KILLHOOK_REGISTER`; elsewhere through the control socket named by `KILLHOOK_SOCK`.
+- The supervisor identifies the caller from the kernel: by socket credentials, or, for the pipe, by checking that the process named in the request is in the run and holds the pipe open. The child's processes are that process and everything it starts. The parent name is worked out the same way, so a process cannot claim to be beneath a name it is not in.
 - The supervisor re-reads the process table every 25 ms to keep each child's membership current, which keeps a worker with its child after the process that started it has exited.
 - A report for an order on a child names the child. An order on the run produces one report, for the run.
 
@@ -134,6 +134,25 @@ Expect the same pattern for anything installed under your home directory, and fo
 | Budget is per run and fixed at start | No way to raise it on a held run; no budget across runs or per child | Later |
 | HTTP/1.1 only, one request per connection | Works with the common SDKs; slower than a pooled connection | Later |
 
+## Sandbox escape through local services, found 2 December 2026
+
+**Before this fix, containment on Linux could be escaped completely.** The independent reviewer showed it on Ubuntu 26.04: a contained agent ran `systemd-run --user cat <file>` and got a file it could not read directly. Anything the user could do, the agent could do: read the operator key, delete latches, kill its supervisor, delete the home directory.
+
+- **Cause.** Landlock controls which files a process can open. Connecting to a UNIX socket is not opening a file, and no Landlock version up to ABI 8 (kernel 7.0) covers it. So the agent could talk to any service listening on a socket, and the systemd user manager will run any command it is asked to. A container daemon or an SSH agent would do as well.
+- **My error.** I treated "the socket directory is not readable" as protecting the control socket, and never asked what else listens on a socket. `docs/THREAT-MODEL.md` did not list it.
+- **Fix (D-46).** A contained agent on Linux now runs under a system-call filter that refuses to create a UNIX socket, refuses datagram UNIX socket pairs (they can be aimed at any address afterwards), refuses io_uring (which can make sockets without those calls), and kills a process that uses another architecture's system-call table. Stream socket pairs, pipes and Internet sockets still work.
+- **Opt-out.** `--allow-unix-sockets` removes the filter, with a warning. A test records that this reopens the route.
+- **Child registration** used the control socket, which the agent can no longer reach. In contained runs on Linux it now goes through a named pipe in the agent's private home and is answered with a signal (D-47).
+- **Tested** with a helper outside the sandbox that reads any file it is asked for over a stream and a datagram socket (`tests/agents/butler.pl`). The test failed before the fix: the agent got the file. The real `systemd-run` route could not be run here, because this machine has no systemd user session. **The reviewer needs to re-run that probe.**
+
+What this does not close:
+
+- **The network.** The agent can still reach any service on a loopback TCP port. A local daemon that takes commands over TCP is the same hole. This was already listed as "network open"; it is now the most serious gap.
+- **macOS.** The profile I wrote allows Mach service lookups, which is the macOS equivalent of this route (`launchctl`, `open`, AppleScript). **Treat macOS containment as not containing** until that is designed and tested on a Mac.
+- **Shared memory.** `/dev` is readable, so `/dev/shm` files of the user's other programs are readable. System V shared memory and message queues are not covered by Landlock at all.
+- **Inherited descriptors.** If the operator starts a run with its output connected to a datagram UNIX socket, the agent can aim that socket elsewhere.
+- **Programs that need local sockets** (a container client, `gpg-agent`, some editors' servers, Python's multiprocessing managers) fail inside a contained run. Python's `multiprocessing.Lock` already failed before this change, because `/dev/shm` is not writable.
+
 ## Found by independent review, 2 December 2026
 
 A second agent ran the suite and its own probes on Ubuntu 26.04, kernel 7.0, with Landlock. The suite passed, and the probes found four defects. All four are fixed, each with a test that failed first (`crates/violetfish/tests/m4.rs`).
@@ -145,6 +164,8 @@ A second agent ran the suite and its own probes on Ubuntu 26.04, kernel 7.0, wit
 | A contained agent could ask another run's supervisor for its status and hold connections open | The supervisor only recognised processes of its own run; everything else was treated as the operator | A caller that carries any run's marker, or has any registered supervisor above it, is refused before its request is read. Other connections are capped at 64 and given two seconds (D-42) |
 | Several first-use commands at once each created and enrolled a key | Create-then-write with no exclusion | The key file is created atomically; the losers use the winner's key (D-43) |
 | A kill landing between the `run` command's latch check and the run registering reached nothing | Check-then-act across two processes | The supervisor registers the run, then checks the latch, before starting the agent. An order latches before it looks for runs, so one always sees the other (D-44) |
+
+The reviewer also noted that a latch file that could not be read counted as no latch. It now latches its name until reset (D-49).
 
 Limits of these fixes:
 

@@ -49,6 +49,10 @@ Newest entries go at the end. "Proposed" entries need the maintainer's confirmat
 | D-43 | 2026-12-02 | The operator key file is created atomically; one first-use command wins and the rest use its key | Proposed |
 | D-44 | 2026-12-02 | A supervisor registers its run and then checks the latch before starting the agent, and exits with status 3 if the name is latched | Proposed |
 | D-45 | 2026-12-02 | An order that a running agent's supervisor refuses or does not answer is reported as "NOT applied" and the command exits with status 5. The latch stays, so nothing new starts | Proposed |
+| D-46 | 2026-12-02 | A design assumption was false: file scope does not stop an agent reaching services on UNIX sockets, and such a service can act outside the sandbox. Contained runs on Linux now also run under a system-call filter: no UNIX socket creation, no datagram UNIX socket pairs, no io_uring, no foreign system-call table. `--allow-unix-sockets` removes it. Containment fails to start on a processor type the filter is not written for | Proposed |
+| D-47 | 2026-12-02 | In contained runs on Linux a child agent registers through a named pipe in the agent's private home and is answered by a signal carrying a code. The supervisor accepts a request only from a process of the run that holds the pipe open. Replaces the control socket for this purpose there; D-31 otherwise stands | Proposed |
+| D-48 | 2026-12-02 | Loopback TCP, macOS Mach services, shared memory and inherited descriptors are recorded as open routes out of containment. "Contained" must not be described as complete while they are open | Proposed |
+| D-49 | 2026-12-02 | A latch file that cannot be read or parsed still latches the name its file name encodes, as killed, until a reset removes it. Before, it counted as no latch | Proposed |
 
 ## Open, awaiting a spike or a check
 

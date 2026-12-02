@@ -2,7 +2,7 @@
 
 Agent kill switch, powered by KillHook. Stop any AI agent, and prove it stopped.
 
-**Status: pre-release. Tested on Linux only; macOS support is written but has never been run on a Mac.** Contained runs (file and signal scope), hold, kill, reset, the latch, environment scrubbing, signed orders, named child agents, the model proxy with budget cap and loop breaker, and reports work and are tested with fake agents and a stub provider. No real coding agent or real model provider has been run through it yet, and the network is not controlled. See `docs/STATUS.md` before relying on anything.
+**Status: pre-release. Tested on Linux only; macOS support is written but has never been run on a Mac.** Contained runs (file and signal scope), hold, kill, reset, the latch, environment scrubbing, signed orders, named child agents, the model proxy with budget cap and loop breaker, and reports work and are tested with fake agents and a stub provider. No real coding agent or real model provider has been run through it yet. **Containment is not complete:** the network is not controlled, so an agent can still reach local services on loopback ports. See `docs/STATUS.md` before relying on anything.
 
 ## What it will do in 0.1
 

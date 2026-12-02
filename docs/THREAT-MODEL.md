@@ -34,6 +34,9 @@ The agent is assumed able to run arbitrary code as the sandboxed user.
 | Unlatching itself | Socket, state and keys unreachable from the sandbox; reset needs a key enrolled for `reset` | Backend and supervisor |
 | Keeping the supervisor too busy to take an order | One thread per connection; connections from inside the run are capped and time-limited | Supervisor |
 | A sub-agent claiming another agent's name | The supervisor names a child from the kernel's view of the caller | Supervisor |
+| Asking a local service to act outside the sandbox (systemd user manager, container daemon, SSH agent) over a UNIX socket | System-call filter: the agent cannot create a UNIX socket | Backend (Linux). **Open on macOS** |
+| The same over a loopback TCP port | **Nothing yet** | Needs egress control |
+| Reading other programs' shared memory | **Nothing yet** | Needs a narrower device list |
 | False account of events | Reports written only by the daemon from its own observation | Reporter |
 | Runaway spend (M2) | Pre-call budget check and loop breaker | Model proxy |
 
