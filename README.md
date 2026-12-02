@@ -1,3 +1,10 @@
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets\GitHub_Banner.png">
+    <img src="assets\GitHub_Banner.png" alt="Autonetes">
+  </picture>
+</h1>
+
 # VioletFish
 
 Agent kill switch, powered by KillHook. Stop any AI agent, and prove it stopped.
