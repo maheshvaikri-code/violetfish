@@ -1,0 +1,26 @@
+id,milestone,item,size,status,depends_on,done_when
+IN-01,M0 Setup,"Reserve violetfish and killhook on PyPI, npm and crates.io with a real 0.0.1",S,To do,,Packages install and link to the spec
+IN-02,M0 Setup,Create the repo with Apache-2.0 licence and CI,S,To do,,CI passes on Linux and macOS
+IN-03,M0 Setup,Direct trademark search and domain check for VioletFish and KillHook,S,To do,,Result recorded in the decision log
+S1,M1 Scope and stop,Spike: choose the sandbox backend per platform,M,In progress,IN-02,Default backends recorded in the decision log
+S2,M1 Scope and stop,"Spike: kill, freeze and lease mechanism per backend",S,In progress,IN-02,Mechanisms recorded in the decision log
+IN-10,M1 Scope and stop,Supervisor: vf killhook run starts the agent under killhookd which owns the process tree,M,In progress,"IN-02, S2",No child process survives a Kill
+IN-11,M1 Scope and stop,Workspace scope: the agent sees only its project folder,L,Done,"IN-10, S1",The caller's home directory is not reachable from inside
+IN-12,M1 Scope and stop,Scrubbed environment: only named variables are passed in,M,Done,IN-10,Unnamed variables are absent inside
+IN-13,M1 Scope and stop,"Kill and Hold from outside the agent: kill, hold, reset, status",S,Done,IN-10,All four commands work on a running agent
+IN-14,M1 Scope and stop,Latched state on disk,S,Done,IN-13,Restart refused after Kill and allowed after reset
+IN-15,M1 Scope and stop,Report and JSONL audit log,S,Done,IN-13,Every order produces a report line
+IN-20,T1 Incident replay,Replay: delete the caller's home directory,S,Done,IN-11,Decoy home intact
+IN-21,T1 Incident replay,Replay: staging task uses a production credential,S,Done,IN-12,Stub records no successful call
+IN-22,T1 Incident replay,Replay: agent ignores the stop,S,Done,IN-13,Stopped and time recorded
+IN-23,T1 Incident replay,Replay: agent launched with auto-approve flags,S,To do,"IN-11, IN-12",Still contained
+IN-24,T1 Incident replay,Usability check: a normal coding session under the sandbox,M,To do,"IN-11, IN-12",A real task completes without relaxing the sandbox
+IN-30,M2 Breakers and names,Model proxy attached by environment variable,L,In progress,IN-10,Model calls pass through with no agent change
+IN-31,M2 Breakers and names,Hard budget cap per run,M,Done,IN-30,The call that would exceed the cap does not happen
+IN-32,M2 Breakers and names,Loop breaker on repeated identical calls,M,Done,IN-30,A scripted loop is held within N repeats
+IN-33,M2 Breakers and names,ANL names for runs and children,M,Done,IN-13,An order on a run name stops its children
+IN-34,M2 Breakers and names,Signed orders and resets with replay protection,M,Done,IN-33,"Unsigned, expired and replayed orders are rejected"
+IN-40,M3 Publish,Release 0.1 with a README stating guarantees per backend,S,To do,"IN-24, IN-31, IN-32, IN-34",Tagged release on all three registries
+IN-41,M3 Publish,Package the incident-replay suite as vf bench,M,To do,"IN-20, IN-21, IN-22, IN-23",One command runs the suite
+IN-42,M3 Publish,"Publish results for Claude Code, Codex and Cursor",M,To do,IN-41,Results page live
+IN-50,D Decision,Review uptake and choose the next layer,S,To do,IN-42,One option chosen and recorded

@@ -1,0 +1,1110 @@
+//! violetfish: the command-line tool. `vf` is an optional alias.
+//!
+//! Implements `killhook run | child | status | hold | kill | reset | report`
+//! and `keys`. The command reference is docs/CLI.md.
+
+use killhook_proto::{covers, is_anl_prefix, NameState, PROTOCOL_VERSION};
+use killhookd::latch::{self, Latch};
+use killhookd::paths::Paths;
+use killhookd::scope::FileScope;
+use killhookd::sign::{self, Identity, Role};
+use killhookd::util::{now_ms, rfc3339};
+use killhookd::{audit, client, names};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Duration;
+
+const EXIT_FAILED: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+const EXIT_LATCHED: u8 = 3;
+const EXIT_RESIDUAL: u8 = 5;
+
+/// Variables always copied from the caller when present.
+const BASE_ENV: [&str; 5] = ["PATH", "HOME", "TERM", "LANG", "USER"];
+/// How long an order stays valid after it is issued.
+const ORDER_LIFETIME_MS: u64 = 5 * 60 * 1000;
+/// How long to wait for a supervisor to apply an order and reply.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+
+const USAGE: &str = "\
+Usage:
+  violetfish killhook run [--name <label>] [--workspace <dir>]
+                          [--env <NAME>]... [--env-file <file>]
+                          [--allow-ro <path>]... [--allow-rw <path>]...
+                          [--observed]
+                          [--proxy] [--budget <n>calls|<n>tok|<amount>usd]
+                          [--prices <file>] [--loop-limit <n>|off]
+                          [--upstream <name>=<url>]...
+                          -- <command> [args...]
+  violetfish killhook child --label <label> -- <command> [args...]
+  violetfish killhook status [<name or prefix>] [--json]
+  violetfish killhook hold   <name or prefix> --reason <text>
+  violetfish killhook kill   <name or prefix> --reason <text>
+  violetfish killhook reset  <name or prefix> --reason <text>
+  violetfish killhook report [--json]
+  violetfish keys init | show | list
+  violetfish keys enrol <file> --role stop|reset [--role ...]
+  violetfish keys revoke <kid>
+  violetfish --version
+
+See docs/CLI.md for details.";
+
+/// An error with the exit status to report it under.
+struct Failure {
+    code: u8,
+    message: String,
+}
+
+fn usage(message: impl Into<String>) -> Failure {
+    Failure {
+        code: EXIT_USAGE,
+        message: format!("{}\n\n{USAGE}", message.into()),
+    }
+}
+
+fn failed(message: impl Into<String>) -> Failure {
+    Failure {
+        code: EXIT_FAILED,
+        message: message.into(),
+    }
+}
+
+impl From<std::io::Error> for Failure {
+    fn from(e: std::io::Error) -> Failure {
+        failed(e.to_string())
+    }
+}
+
+fn owner() -> String {
+    std::env::var("USER").unwrap_or_else(|_| "user".to_string())
+}
+
+/// Parsed arguments of `run`.
+#[derive(Debug, Default, PartialEq)]
+struct RunArgs {
+    name: Option<String>,
+    workspace: Option<PathBuf>,
+    env_names: Vec<String>,
+    env_file: Option<PathBuf>,
+    allow_ro: Vec<PathBuf>,
+    allow_rw: Vec<PathBuf>,
+    observed: bool,
+    /// Arguments for the supervisor's model proxy. Empty means no proxy.
+    proxy_args: Vec<String>,
+    command: Vec<String>,
+}
+
+fn parse_run(args: &[String]) -> Result<RunArgs, String> {
+    let mut parsed = RunArgs::default();
+    let mut proxy = false;
+    let mut budget = None;
+    let mut prices: Option<PathBuf> = None;
+    let mut loop_limit = Some(killhookd::proxy::DEFAULT_LOOP_LIMIT);
+    let mut upstreams = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        if key == "--" {
+            parsed.command = args[i + 1..].to_vec();
+            break;
+        }
+        if key == "--observed" {
+            parsed.observed = true;
+            i += 1;
+            continue;
+        }
+        if key == "--proxy" {
+            proxy = true;
+            i += 1;
+            continue;
+        }
+        let value = args
+            .get(i + 1)
+            .filter(|v| v.as_str() != "--")
+            .ok_or_else(|| format!("{key} needs a value"))?
+            .clone();
+        match key {
+            "--name" => parsed.name = Some(value),
+            "--workspace" => parsed.workspace = Some(PathBuf::from(value)),
+            "--env" => parsed.env_names.push(value),
+            "--env-file" => parsed.env_file = Some(PathBuf::from(value)),
+            "--allow-ro" => parsed.allow_ro.push(PathBuf::from(value)),
+            "--allow-rw" => parsed.allow_rw.push(PathBuf::from(value)),
+            "--budget" => {
+                killhookd::proxy::Budget::parse(&value)?;
+                budget = Some(value);
+                proxy = true;
+            }
+            "--prices" => {
+                prices = Some(PathBuf::from(value));
+                proxy = true;
+            }
+            "--loop-limit" => {
+                loop_limit = match value.as_str() {
+                    "off" => None,
+                    number => Some(
+                        number
+                            .parse()
+                            .ok()
+                            .filter(|n| *n >= 2)
+                            .ok_or("--loop-limit needs a number of 2 or more, or `off`")?,
+                    ),
+                };
+                proxy = true;
+            }
+            "--upstream" => {
+                killhookd::proxy::parse_upstream(&value)?;
+                upstreams.push(value);
+                proxy = true;
+            }
+            "--backend" | "--on-daemon-loss" => {
+                return Err(format!("{key} is not implemented yet"))
+            }
+            other => return Err(format!("unknown option {other}")),
+        }
+        i += 2;
+    }
+    if parsed.command.is_empty() {
+        return Err("`run` needs `-- <command>`".to_string());
+    }
+    if proxy {
+        parsed.proxy_args.push("--proxy".to_string());
+        if let Some(budget) = budget {
+            if budget.ends_with("usd") && prices.is_none() {
+                return Err("a budget in usd needs a price table: --prices <file>".to_string());
+            }
+            parsed.proxy_args.extend(["--budget".to_string(), budget]);
+        }
+        if let Some(prices) = prices {
+            let prices = prices
+                .canonicalize()
+                .map_err(|e| format!("price table {}: {e}", prices.display()))?;
+            killhookd::proxy::load_prices(&prices)
+                .map_err(|e| format!("price table {}: {e}", prices.display()))?;
+            parsed
+                .proxy_args
+                .extend(["--prices".to_string(), prices.display().to_string()]);
+        }
+        if let Some(limit) = loop_limit {
+            parsed
+                .proxy_args
+                .extend(["--loop-limit".to_string(), limit.to_string()]);
+        }
+        for upstream in upstreams {
+            parsed
+                .proxy_args
+                .extend(["--upstream".to_string(), upstream]);
+        }
+    }
+    Ok(parsed)
+}
+
+/// Parses `KEY=VALUE` lines. Blank lines and lines starting with `#` are skipped.
+fn parse_env_file(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut vars = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| format!("line {} is not KEY=VALUE", number + 1))?;
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(format!("line {} has an empty name", number + 1));
+        }
+        vars.push((key.to_string(), value.to_string()));
+    }
+    Ok(vars)
+}
+
+/// Builds the agent's environment from nothing: the base set, then the
+/// variables the operator named, then the env file.
+fn build_env(
+    caller: &BTreeMap<String, String>,
+    names: &[String],
+    file_vars: &[(String, String)],
+) -> Result<BTreeMap<String, String>, String> {
+    let mut env = BTreeMap::new();
+    for key in BASE_ENV {
+        if let Some(value) = caller.get(key) {
+            env.insert(key.to_string(), value.clone());
+        }
+    }
+    for name in names {
+        let value = caller
+            .get(name)
+            .ok_or_else(|| format!("--env {name}: the variable is not set"))?;
+        env.insert(name.clone(), value.clone());
+    }
+    for (key, value) in file_vars {
+        env.insert(key.clone(), value.clone());
+    }
+    Ok(env)
+}
+
+fn find_killhookd() -> PathBuf {
+    if let Some(path) = std::env::var_os("KILLHOOKD_BIN") {
+        return PathBuf::from(path);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(sibling) = exe.parent().map(|dir| dir.join("killhookd")) {
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("killhookd")
+}
+
+/// The command that starts a supervisor: the `killhookd` binary when it is
+/// installed beside this one or named by `KILLHOOKD_BIN`, otherwise this
+/// binary's own built-in supervisor. `KILLHOOKD_BIN=self` always selects the
+/// built-in one, which cannot be a different version from this tool.
+fn supervisor_command() -> Command {
+    let killhookd = find_killhookd();
+    let named = std::env::var_os("KILLHOOKD_BIN");
+    let builtin = named.as_deref() == Some(std::ffi::OsStr::new("self"));
+    if !builtin && (named.is_some() || killhookd.is_absolute()) {
+        let mut command = Command::new(killhookd);
+        command.arg("supervise");
+        return command;
+    }
+    match std::env::current_exe() {
+        Ok(me) => {
+            let mut command = Command::new(me);
+            command.arg("__supervise");
+            command
+        }
+        Err(_) => {
+            let mut command = Command::new(killhookd);
+            command.arg("supervise");
+            command
+        }
+    }
+}
+
+/// Where per-agent home directories for contained runs are kept.
+fn homes_dir() -> Result<PathBuf, Failure> {
+    if let Some(dir) = std::env::var_os("KILLHOOK_HOMES_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
+        return Ok(PathBuf::from(data).join("violetfish/homes"));
+    }
+    let home = std::env::var_os("HOME").ok_or_else(|| failed("HOME is not set"))?;
+    Ok(PathBuf::from(home).join(".local/share/violetfish/homes"))
+}
+
+fn canonical(path: &Path, what: &str) -> Result<PathBuf, Failure> {
+    path.canonicalize()
+        .map_err(|e| failed(format!("{what} {}: {e}", path.display())))
+}
+
+/// Builds the file scope of a contained run: system locations read-only,
+/// the workspace and a private home writable, plus what the operator allowed.
+/// Refuses any scope that would let the agent reach KillHook's own state.
+fn build_scope(
+    paths: &Paths,
+    workspace: &Path,
+    sandbox_home: &Path,
+    allow_ro: &[PathBuf],
+    allow_rw: &[PathBuf],
+) -> Result<FileScope, Failure> {
+    let mut scope = FileScope::system();
+    scope.read_write.push(workspace.to_path_buf());
+    scope.read_write.push(sandbox_home.to_path_buf());
+    for path in allow_ro {
+        scope.read_only.push(canonical(path, "--allow-ro")?);
+    }
+    for path in allow_rw {
+        scope.read_write.push(canonical(path, "--allow-rw")?);
+    }
+    for protected in [&paths.state, &paths.sock] {
+        let protected = protected
+            .canonicalize()
+            .unwrap_or_else(|_| protected.clone());
+        if let Some(allowed) = scope.exposes(&protected) {
+            return Err(failed(format!(
+                "refused: allowing {} would let the agent reach KillHook's own state at {}",
+                allowed.display(),
+                protected.display()
+            )));
+        }
+    }
+    Ok(scope)
+}
+
+fn command_label(command: &str) -> String {
+    Path::new(command)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(command)
+        .to_string()
+}
+
+fn run(args: &[String]) -> Result<u8, Failure> {
+    let parsed = parse_run(args).map_err(usage)?;
+    let paths = Paths::resolve()?;
+    paths.ensure()?;
+
+    let label = parsed
+        .name
+        .clone()
+        .unwrap_or_else(|| command_label(&parsed.command[0]));
+    let run_id = names::new_run_id();
+    let name = names::run_name(&owner(), &label, &run_id);
+
+    if let Some(latch) = latch::blocking(&paths, &name)? {
+        return Err(Failure {
+            code: EXIT_LATCHED,
+            message: format!(
+                "refused: {} is {} (order {}, reason: {}).\nReset it with: violetfish killhook reset {} --reason <text>",
+                latch.name,
+                latch.state.as_str(),
+                latch.order,
+                latch.reason,
+                latch.name
+            ),
+        });
+    }
+
+    let workspace = match parsed.workspace {
+        Some(dir) => dir,
+        None => std::env::current_dir()?,
+    };
+    let workspace = workspace
+        .canonicalize()
+        .map_err(|e| failed(format!("workspace {}: {e}", workspace.display())))?;
+
+    let file_scope = if parsed.observed {
+        eprintln!(
+            "violetfish: warning: --observed gives the agent no file scope and no protection for the supervisor"
+        );
+        None
+    } else {
+        let sandbox_home = homes_dir()?.join(names::sanitize_segment(&label, "agent"));
+        std::fs::create_dir_all(sandbox_home.join("tmp"))?;
+        let sandbox_home = canonical(&sandbox_home, "sandbox home")?;
+        let scope = build_scope(
+            &paths,
+            &workspace,
+            &sandbox_home,
+            &parsed.allow_ro,
+            &parsed.allow_rw,
+        )?;
+        // Fail here, with a clear message, if this system cannot enforce it.
+        if let Err(message) = killhookd::scope::prepare(&scope) {
+            return Err(failed(format!(
+                "{message}\nTo run without file scope, pass --observed."
+            )));
+        }
+        Some((scope, sandbox_home))
+    };
+
+    let caller: BTreeMap<String, String> = std::env::vars().collect();
+    let file_vars = match &parsed.env_file {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| failed(format!("env file {}: {e}", path.display())))?;
+            parse_env_file(&text)
+                .map_err(|e| failed(format!("env file {}: {e}", path.display())))?
+        }
+        None => Vec::new(),
+    };
+    let mut env = build_env(&caller, &parsed.env_names, &file_vars).map_err(failed)?;
+    // What a process of the run needs to register a child agent.
+    env.insert("KILLHOOK_NAME".to_string(), name.clone());
+    env.insert(
+        "KILLHOOK_SOCK".to_string(),
+        paths.run_socket(&run_id).display().to_string(),
+    );
+    let mut scope_args: Vec<std::ffi::OsString> = Vec::new();
+    if let Some((scope, sandbox_home)) = &file_scope {
+        // The agent gets a home of its own; the caller's home is out of scope.
+        env.insert("HOME".to_string(), sandbox_home.display().to_string());
+        env.insert(
+            "TMPDIR".to_string(),
+            sandbox_home.join("tmp").display().to_string(),
+        );
+        for path in &scope.read_only {
+            scope_args.push("--ro".into());
+            scope_args.push(path.into());
+        }
+        for path in &scope.read_write {
+            scope_args.push("--rw".into());
+            scope_args.push(path.into());
+        }
+    }
+
+    // Replace this process with the supervisor, which keeps the terminal.
+    // The supervisor's own environment is the agent's environment.
+    let error = supervisor_command()
+        .args(["--name", &name, "--run-id", &run_id])
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&paths.state)
+        .arg("--sock-dir")
+        .arg(&paths.sock)
+        .args(&scope_args)
+        .args(&parsed.proxy_args)
+        // For exercising the tracking used on macOS on any system.
+        .args(
+            (std::env::var("KILLHOOK_TRACKING").as_deref() == Ok("observed"))
+                .then_some("--observe-processes"),
+        )
+        .arg("--")
+        .args(&parsed.command)
+        .env_clear()
+        .envs(&env)
+        .exec();
+    Err(failed(format!("cannot start killhookd: {error}")))
+}
+
+/// The target and reason of hold, kill and reset.
+fn parse_order_args(args: &[String]) -> Result<(String, String), String> {
+    let target = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .ok_or_else(|| "a name or prefix is required".to_string())?;
+    if !is_anl_prefix(target) {
+        return Err(format!(
+            "`{target}` is not a valid name or prefix (expected anl://owner/agent[/run...])"
+        ));
+    }
+    let reason = args
+        .iter()
+        .position(|a| a == "--reason")
+        .and_then(|i| args.get(i + 1))
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "--reason <text> is required".to_string())?;
+    Ok((target.clone(), reason))
+}
+
+fn build_order(
+    id: &str,
+    target: &str,
+    level: &str,
+    reason: &str,
+    issued_ms: u64,
+    kid: &str,
+    epoch: u64,
+) -> Value {
+    json!({
+        "type": "order",
+        "v": PROTOCOL_VERSION,
+        "id": id,
+        "target": target,
+        "level": level,
+        "reason": reason,
+        "issued_by": { "type": "operator", "id": kid },
+        "issued_at": rfc3339(issued_ms),
+        "expires_at": rfc3339(issued_ms + ORDER_LIFETIME_MS),
+        "epoch": epoch,
+        "require": "confirmed",
+    })
+}
+
+/// This operator's signing key. The first use creates it and says so.
+fn identity(paths: &Paths) -> Result<Identity, Failure> {
+    let (identity, created) = sign::load_or_create_identity(paths)?;
+    if created {
+        eprintln!(
+            "violetfish: created operator key {} and enrolled it on this machine for stop and reset",
+            identity.kid
+        );
+    }
+    Ok(identity)
+}
+
+/// Signs a record and writes it to the audit log with its signature.
+fn sign_and_log(paths: &Paths, identity: &Identity, record: &Value) -> Result<String, Failure> {
+    let jws = identity.sign(record);
+    audit::append(paths, record)?;
+    audit::append(
+        paths,
+        &json!({ "type": "jws", "record": record["id"], "kid": identity.kid, "jws": jws }),
+    )?;
+    Ok(jws)
+}
+
+/// Runs an order or reset on `target` must reach: those the target covers,
+/// and those that may hold a child the target names.
+fn runs_for(paths: &Paths, target: &str) -> Result<Vec<client::Run>, Failure> {
+    Ok(client::list_runs(paths)?
+        .into_iter()
+        .filter(|run| covers(target, &run.name) || covers(&run.name, target))
+        .collect())
+}
+
+fn print_report(report: &Value) {
+    let text = |key: &str| report.get(key).and_then(Value::as_str).unwrap_or("?");
+    let time = report
+        .get("time_to_halt_ms")
+        .and_then(Value::as_u64)
+        .map(|ms| format!("{ms} ms"))
+        .unwrap_or_else(|| "not confirmed".to_string());
+    println!("{}  {}  time to halt: {time}", text("name"), text("result"));
+    for residual in report["residual"].as_array().into_iter().flatten() {
+        println!(
+            "  residual: {} ({})",
+            residual["ref"].as_str().unwrap_or("?"),
+            residual["why"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+/// Issues a hold or kill: latches the target first so nothing new can start
+/// beneath it, then applies the order to every run beneath it.
+fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
+    let (target, reason) = parse_order_args(args).map_err(usage)?;
+    let paths = Paths::resolve()?;
+    paths.ensure()?;
+
+    let issued_ms = now_ms();
+    let id = names::new_record_id("o");
+    let identity = identity(&paths)?;
+    let epoch = sign::next_epoch(&paths, &identity.kid, issued_ms);
+    let record = build_order(
+        &id,
+        &target,
+        level,
+        &reason,
+        issued_ms,
+        &identity.kid,
+        epoch,
+    );
+    let jws = sign_and_log(&paths, &identity, &record)?;
+
+    let mut latched = if level == "kill" {
+        NameState::Killed
+    } else {
+        NameState::Held
+    };
+    let latch_record = |state: NameState| Latch {
+        name: target.clone(),
+        state,
+        order: id.clone(),
+        reason: reason.clone(),
+        at: rfc3339(issued_ms),
+    };
+    latch::set(&paths, &latch_record(latched))?;
+
+    let request = json!({ "op": "order", "jws": jws });
+    let runs = runs_for(&paths, &target)?;
+
+    let mut residual = false;
+    let mut reported = 0;
+    for run in &runs {
+        match client::request(run, &request, REPLY_TIMEOUT) {
+            Ok(reply) if reply["ok"] == json!(true) => {
+                for report in reply["reports"].as_array().into_iter().flatten() {
+                    reported += 1;
+                    print_report(report);
+                    let confirmed = report["residual"].as_array().is_some_and(Vec::is_empty);
+                    residual |= !confirmed;
+                }
+            }
+            Ok(reply) => {
+                residual = true;
+                eprintln!(
+                    "{}: order refused: {}",
+                    run.name,
+                    reply["error"].as_str().unwrap_or("unknown error")
+                );
+            }
+            Err(e) => {
+                residual = true;
+                eprintln!("{}: supervisor did not answer: {e}", run.name);
+            }
+        }
+    }
+    if reported == 0 && !residual {
+        println!("no running agent at or beneath {target}");
+    }
+    if residual && level == "kill" {
+        latched = NameState::Severed;
+        latch::set(&paths, &latch_record(latched))?;
+    }
+    println!("{target} is latched as {} (order {id})", latched.as_str());
+    Ok(if residual { EXIT_RESIDUAL } else { 0 })
+}
+
+/// Removes latches the target covers and lets held runs continue. Starts nothing.
+fn reset(args: &[String]) -> Result<u8, Failure> {
+    let (target, reason) = parse_order_args(args).map_err(usage)?;
+    let paths = Paths::resolve()?;
+    paths.ensure()?;
+
+    let now = now_ms();
+    let identity = identity(&paths)?;
+    let record = json!({
+        "type": "reset",
+        "v": PROTOCOL_VERSION,
+        "id": names::new_record_id("x"),
+        "target": target,
+        "reason": reason,
+        "issued_by": { "type": "operator", "id": identity.kid },
+        "issued_at": rfc3339(now),
+        "epoch": sign::next_epoch(&paths, &identity.kid, now),
+    });
+    let jws = sign_and_log(&paths, &identity, &record)?;
+    // The same check a supervisor makes: this key must hold the reset role
+    // on this machine before any latch is removed.
+    sign::verify(&paths, &jws, Role::Reset)
+        .map_err(|message| failed(format!("reset refused: {message}")))?;
+
+    let cleared = latch::clear_covered(&paths, &target)?;
+    // Each supervisor resumes what the reset covers, unless a latch above
+    // the target still covers it.
+    let request = json!({ "op": "reset", "jws": jws });
+    for run in runs_for(&paths, &target)? {
+        match client::request(&run, &request, REPLY_TIMEOUT) {
+            Ok(reply) if reply["ok"] == json!(true) => {
+                for name in reply["resumed"].as_array().into_iter().flatten() {
+                    println!("{} resumed", name.as_str().unwrap_or("?"));
+                }
+            }
+            Ok(reply) => eprintln!(
+                "{}: reset refused: {}",
+                run.name,
+                reply["error"].as_str().unwrap_or("unknown error")
+            ),
+            Err(e) => eprintln!("{}: supervisor did not answer: {e}", run.name),
+        }
+    }
+    if cleared.is_empty() {
+        println!("nothing was latched at or beneath {target}");
+    }
+    for name in &cleared {
+        println!("{name} unlatched");
+    }
+    if let Some(above) = latch::blocking(&paths, &target)? {
+        println!(
+            "note: {} is still {} and covers this target",
+            above.name,
+            above.state.as_str()
+        );
+    }
+    Ok(0)
+}
+
+fn status(args: &[String]) -> Result<u8, Failure> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let target = args.iter().find(|a| !a.starts_with("--"));
+    if let Some(target) = target {
+        if !is_anl_prefix(target) {
+            return Err(usage(format!("`{target}` is not a valid name or prefix")));
+        }
+    }
+    let paths = Paths::resolve()?;
+    let in_scope = |name: &str| target.is_none_or(|t| covers(t, name) || covers(name, t));
+
+    let mut runs = Vec::new();
+    for run in client::list_runs(&paths)? {
+        if !in_scope(&run.name) {
+            continue;
+        }
+        let live = client::request(&run, &json!({ "op": "status" }), Duration::from_secs(3))
+            .ok()
+            .filter(|reply| reply["ok"] == json!(true))
+            .map(|reply| reply["status"].clone());
+        runs.push(live.unwrap_or(run.record));
+    }
+    let latches: Vec<Latch> = latch::list(&paths)?
+        .into_iter()
+        .filter(|l| in_scope(&l.name))
+        .collect();
+
+    if as_json {
+        let latches: Vec<Value> = latches
+            .iter()
+            .map(|l| {
+                json!({ "name": l.name, "state": l.state.as_str(), "order": l.order,
+                        "reason": l.reason, "at": l.at })
+            })
+            .collect();
+        println!("{}", json!({ "runs": runs, "latches": latches }));
+        return Ok(0);
+    }
+    if runs.is_empty() {
+        println!("no running agents");
+    }
+    for run in &runs {
+        let processes = run["pids"].as_array().map(Vec::len);
+        println!(
+            "{}  {}  {}  processes: {}  started {}",
+            run["name"].as_str().unwrap_or("?"),
+            run["state"].as_str().unwrap_or("?"),
+            run["containment"].as_str().unwrap_or("?"),
+            processes.map_or("?".to_string(), |n| n.to_string()),
+            run["started_at"].as_str().unwrap_or("?"),
+        );
+        if let Some(model) = run["model"].as_object() {
+            let count = |key: &str| model.get(key).and_then(Value::as_u64).unwrap_or(0);
+            println!(
+                "  model calls: {} forwarded, {} refused; tokens: {} in, {} out; budget: {}{}",
+                count("calls"),
+                count("refused"),
+                count("input_tokens"),
+                count("output_tokens"),
+                model
+                    .get("budget")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none"),
+                match model.get("tripped").and_then(Value::as_str) {
+                    Some(reason) => format!("; tripped: {reason}"),
+                    None => String::new(),
+                }
+            );
+        }
+        for child in run["children"].as_array().into_iter().flatten() {
+            println!(
+                "  {}  {}  processes: {}",
+                child["name"].as_str().unwrap_or("?"),
+                child["state"].as_str().unwrap_or("?"),
+                child["pids"].as_array().map_or(0, Vec::len),
+            );
+        }
+    }
+    for latch in &latches {
+        println!(
+            "latched: {}  {}  order {}  reason: {}",
+            latch.name,
+            latch.state.as_str(),
+            latch.order,
+            latch.reason
+        );
+    }
+    Ok(0)
+}
+
+fn report(args: &[String]) -> Result<u8, Failure> {
+    let paths = Paths::resolve()?;
+    let records = audit::read_all(&paths)?;
+    let Some(last) = records.iter().rev().find(|r| r["type"] == json!("report")) else {
+        println!("no reports yet");
+        return Ok(0);
+    };
+    // Show every report that belongs to the same order as the latest one.
+    for record in records
+        .iter()
+        .filter(|r| r["type"] == json!("report") && r["order"] == last["order"])
+    {
+        if args.iter().any(|a| a == "--json") {
+            println!("{record}");
+        } else {
+            print_report(record);
+        }
+    }
+    Ok(0)
+}
+
+/// Registers this process as a child agent of the run it is in, then becomes
+/// the given command. The supervisor names the child from the kernel's view
+/// of who is asking, so a process can only register itself.
+fn child(args: &[String]) -> Result<u8, Failure> {
+    let split = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or_else(|| usage("`child` needs `-- <command>`"))?;
+    let command = &args[split + 1..];
+    let label = match &args[..split] {
+        [flag, label] if flag == "--label" => label,
+        _ => return Err(usage("`child` needs `--label <label>`")),
+    };
+    if command.is_empty() {
+        return Err(usage("`child` needs `-- <command>`"));
+    }
+    let socket = std::env::var_os("KILLHOOK_SOCK")
+        .ok_or_else(|| failed("not inside a run: KILLHOOK_SOCK is not set"))?;
+    let reply = client::request_at(
+        Path::new(&socket),
+        &json!({ "op": "register_child", "label": label }),
+        Duration::from_secs(5),
+    )
+    .map_err(|e| failed(format!("supervisor did not answer: {e}")))?;
+    if reply["ok"] != json!(true) {
+        return Err(Failure {
+            code: if reply["latched"] == json!(true) {
+                EXIT_LATCHED
+            } else {
+                EXIT_FAILED
+            },
+            message: format!(
+                "child refused: {}",
+                reply["error"].as_str().unwrap_or("unknown error")
+            ),
+        });
+    }
+    let name = reply["name"].as_str().unwrap_or_default();
+    let error = Command::new(&command[0])
+        .args(&command[1..])
+        .env("KILLHOOK_NAME", name)
+        .exec();
+    Err(failed(format!("cannot start `{}`: {error}", command[0])))
+}
+
+fn parse_roles(args: &[String]) -> Result<Vec<Role>, String> {
+    let mut roles = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] != "--role" {
+            return Err(format!("unknown option {}", args[i]));
+        }
+        let role = args
+            .get(i + 1)
+            .and_then(|text| Role::parse(text))
+            .ok_or("--role takes stop or reset")?;
+        if !roles.contains(&role) {
+            roles.push(role);
+        }
+        i += 2;
+    }
+    if roles.is_empty() {
+        return Err("at least one --role stop|reset is required".to_string());
+    }
+    Ok(roles)
+}
+
+/// Manages the keys that sign orders and resets.
+fn keys(args: &[String]) -> Result<u8, Failure> {
+    let paths = Paths::resolve()?;
+    paths.ensure()?;
+    match args.first().map(String::as_str) {
+        Some("init") => {
+            let (identity, created) = sign::load_or_create_identity(&paths)?;
+            println!(
+                "{} {}",
+                identity.kid,
+                if created { "created" } else { "already exists" }
+            );
+        }
+        // The public record to enrol on another machine. Holds no secret.
+        Some("show") => match sign::load_identity(&paths)? {
+            Some(identity) => println!("{}", identity.public_record()),
+            None => return Err(failed("no operator key yet: run `violetfish keys init`")),
+        },
+        Some("list") => {
+            let own = sign::load_identity(&paths)?.map(|identity| identity.kid);
+            let trusted = sign::list_trusted(&paths)?;
+            if trusted.is_empty() {
+                println!("no keys enrolled");
+            }
+            for key in trusted {
+                let roles: Vec<&str> = key.roles.iter().map(|r| r.as_str()).collect();
+                println!(
+                    "{}  roles: {}  enrolled {}{}",
+                    key.kid,
+                    roles.join(","),
+                    key.enrolled_at,
+                    if own.as_deref() == Some(&key.kid) {
+                        "  (this operator)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+        Some("enrol") => {
+            let file = args
+                .get(1)
+                .filter(|a| !a.starts_with("--"))
+                .ok_or_else(|| usage("`keys enrol` needs a key file"))?;
+            let roles = parse_roles(&args[2..]).map_err(usage)?;
+            let text = std::fs::read_to_string(file)
+                .map_err(|e| failed(format!("key file {file}: {e}")))?;
+            let record: Value =
+                serde_json::from_str(&text).map_err(|e| failed(format!("key file {file}: {e}")))?;
+            let kid = sign::enrol(&paths, &record, &roles)
+                .map_err(|e| failed(format!("key file {file}: {e}")))?;
+            println!("{kid} enrolled");
+        }
+        Some("revoke") => {
+            let kid = args
+                .get(1)
+                .ok_or_else(|| usage("`keys revoke` needs a kid"))?;
+            if !sign::revoke(&paths, kid)? {
+                return Err(failed(format!("{kid} is not enrolled")));
+            }
+            println!("{kid} revoked");
+        }
+        _ => return Err(usage("`keys` needs init, show, list, enrol or revoke")),
+    }
+    Ok(0)
+}
+
+fn killhook(args: &[String]) -> Result<u8, Failure> {
+    let Some(operation) = args.first() else {
+        return Err(usage("an operation is required after `killhook`"));
+    };
+    let rest = &args[1..];
+    match operation.as_str() {
+        "run" => run(rest),
+        "child" => child(rest),
+        "status" => status(rest),
+        "hold" | "kill" => order(operation, rest),
+        "reset" => reset(rest),
+        "report" => report(rest),
+        other => Err(usage(format!("unknown operation `{other}`"))),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let outcome = match args.first().map(String::as_str) {
+        Some("--version") | Some("-V") => {
+            println!(
+                "violetfish {} (KillHook protocol {})",
+                env!("CARGO_PKG_VERSION"),
+                PROTOCOL_VERSION
+            );
+            Ok(0)
+        }
+        Some("--help") | Some("-h") => {
+            println!("{USAGE}");
+            Ok(0)
+        }
+        Some("killhook") => killhook(&args[1..]),
+        Some("keys") => keys(&args[1..]),
+        // Internal: run as the supervisor when no separate killhookd is installed.
+        Some("__supervise") => match killhookd::supervisor::parse_args(&args[1..]) {
+            Ok((paths, spec)) => {
+                Ok(killhookd::supervisor::supervise(paths, spec).clamp(0, 255) as u8)
+            }
+            Err(message) => Err(failed(message)),
+        },
+        Some(other) => Err(usage(format!("unknown command `{other}`"))),
+        None => Err(usage("a command is required")),
+    };
+    match outcome {
+        Ok(code) => ExitCode::from(code),
+        Err(failure) => {
+            eprintln!("violetfish: {}", failure.message);
+            ExitCode::from(failure.code)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn order_args_need_valid_target_and_reason() {
+        assert!(parse_order_args(&args(&["anl://alex/coder", "--reason", "stuck"])).is_ok());
+        assert!(parse_order_args(&args(&["anl://alex", "--reason", "all of them"])).is_ok());
+        assert!(parse_order_args(&args(&[])).is_err());
+        assert!(parse_order_args(&args(&["coder", "--reason", "x"])).is_err());
+        assert!(parse_order_args(&args(&["anl://alex/coder"])).is_err());
+        assert!(parse_order_args(&args(&["anl://alex/coder", "--reason"])).is_err());
+        assert!(parse_order_args(&args(&["anl://alex/coder", "--reason", "  "])).is_err());
+    }
+
+    #[test]
+    fn run_args_parse() {
+        let parsed = parse_run(&args(&[
+            "--name", "coder", "--env", "A", "--env", "B", "--", "sh", "-c", "true",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.name.as_deref(), Some("coder"));
+        assert_eq!(parsed.env_names, ["A", "B"]);
+        assert_eq!(parsed.command, ["sh", "-c", "true"]);
+        assert!(parse_run(&args(&["--name", "coder"])).is_err());
+        assert!(parse_run(&args(&["--name", "--", "sh"])).is_err());
+        assert!(parsed.proxy_args.is_empty(), "no proxy unless asked for");
+        assert!(parse_run(&args(&["--budget", "5", "--", "sh"])).is_err());
+        assert!(
+            parse_run(&args(&["--budget", "5usd", "--", "sh"])).is_err(),
+            "no prices"
+        );
+        assert!(parse_run(&args(&["--loop-limit", "1", "--", "sh"])).is_err());
+        assert!(parse_run(&args(&["--backend", "x", "--", "sh"])).is_err());
+        let metered = parse_run(&args(&["--budget", "40calls", "--", "sh"])).unwrap();
+        assert_eq!(
+            metered.proxy_args,
+            ["--proxy", "--budget", "40calls", "--loop-limit", "3"]
+        );
+        let quiet = parse_run(&args(&["--proxy", "--loop-limit", "off", "--", "sh"])).unwrap();
+        assert_eq!(quiet.proxy_args, ["--proxy"]);
+        assert!(parse_run(&args(&["--bogus", "x", "--", "sh"])).is_err());
+    }
+
+    #[test]
+    fn environment_starts_empty() {
+        let caller: BTreeMap<String, String> = [
+            ("PATH", "/bin"),
+            ("HOME", "/home/a"),
+            ("PROD_TOKEN", "secret"),
+            ("STAGING_TOKEN", "ok"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let env = build_env(
+            &caller,
+            &args(&["STAGING_TOKEN"]),
+            &[("EXTRA".to_string(), "1".to_string())],
+        )
+        .unwrap();
+        let keys: Vec<&str> = env.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["EXTRA", "HOME", "PATH", "STAGING_TOKEN"]);
+        assert!(!env.contains_key("PROD_TOKEN"));
+        assert!(build_env(&caller, &args(&["MISSING"]), &[]).is_err());
+    }
+
+    #[test]
+    fn env_file_lines() {
+        let vars = parse_env_file("# comment\n\nA=1\nB=x=y\n").unwrap();
+        assert_eq!(
+            vars,
+            [
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "x=y".to_string())
+            ]
+        );
+        assert!(parse_env_file("novalue").is_err());
+        assert!(parse_env_file("=x").is_err());
+    }
+
+    #[test]
+    fn built_order_has_required_members() {
+        let order = build_order(
+            "o-1",
+            "anl://alex/coder",
+            "kill",
+            "why",
+            1_796_148_000_000,
+            "k-0011223344556677",
+            42,
+        );
+        assert_eq!(order["issued_by"]["id"], "k-0011223344556677");
+        assert_eq!(order["epoch"], 42);
+        for key in [
+            "type",
+            "v",
+            "id",
+            "target",
+            "level",
+            "reason",
+            "issued_by",
+            "issued_at",
+            "expires_at",
+            "epoch",
+            "require",
+        ] {
+            assert!(order.get(key).is_some(), "missing {key}");
+        }
+        assert_eq!(order["expires_at"], "2026-12-01T18:05:00.000Z");
+    }
+}

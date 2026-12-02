@@ -1,0 +1,63 @@
+# Decision log
+
+Newest entries go at the end. "Proposed" entries need the maintainer's confirmation.
+
+| # | Date | Decision | Status |
+| --- | --- | --- | --- |
+| D-01 | 2026-11-26 | Wire encoding is JSON with published JSON Schemas | Decided |
+| D-02 | 2026-11-26 | Signatures use Ed25519 in a JWS envelope; operator keys are pinned when a daemon enrols | Decided |
+| D-03 | 2026-11-26 | Starting lease values: 60 seconds for grants the daemon enforces, 5 minutes for credentials, 10-second heartbeat. To be replaced by measured values | Decided |
+| D-04 | 2026-11-26 | Starting verify windows: 5 seconds local; 10 seconds for model, tool, egress and intake; 60 seconds for remote; token lifetime for credentials. To be replaced by measured values | Decided |
+| D-05 | 2026-11-26 | Destructive actions are defined by property: irreversible, or leaving the owner's boundary | Decided |
+| D-06 | 2026-11-26 | Single-use grants need human approval unless the operator wrote a rule for that action class | Decided |
+| D-07 | 2026-11-26 | "Starts with nothing" has two tiers: Contained and Observed | Decided |
+| D-08 | 2026-11-26 | A parent registers its child with a delegation token | Decided |
+| D-09 | 2026-11-26 | Any operator may stop; only an admin for the prefix may reset | Decided |
+| D-10 | 2026-11-26 | Conformance levels: Hookable, Granted, Contained | Decided |
+| D-11 | 2026-11-26 | Apache-2.0 for code; openly licensed spec; public conformance suite | Decided |
+| D-12 | 2026-11-26 | Product is VioletFish, protocol is KillHook, daemon is `killhookd` | Decided |
+| D-13 | 2026-11-26 | Command is `violetfish killhook ...` with `vf` as the short form | Decided |
+| D-14 | 2026-11-26 | First build is scope and stop, tested by replaying documented incidents; the wider spec is parked until after release 0.1 | Decided |
+| D-15 | 2026-11-30 | The protocol is submitted to the IETF as an individual draft, separate from any working group | Decided |
+| D-16 | 2026-11-30 | In the draft, a result is "killed" when nothing is residual and "severed" otherwise. The spec document still uses the older definition | Proposed |
+| D-17 | 2026-12-01 | M1 orders are unsigned and trusted by local socket ownership; signing arrives with IN-34 in M2. Superseded on 1 December by IN-34: unsigned orders are now refused | Superseded |
+| D-18 | 2026-12-01 | IN-34 (signed orders) is added to M2 so the reference implementation matches the draft before release | Proposed |
+| D-19 | 2026-12-01 | Release 0.1 implements hold and kill only. Throttle and halt, which the draft lists under Hookable, are deferred | Proposed |
+| D-20 | 2026-12-01 | `vf` is an optional alias; `violetfish` is the installed binary, because the short name may clash with other tools; to be checked | Proposed |
+| D-21 | 2026-12-01 | One supervisor process per run, in place of one daemon per user. It keeps the terminal with the agent and needs no file-descriptor passing | Proposed |
+| D-22 | 2026-12-01 | In M1 the CLI writes latches and coordinates an order across runs; each supervisor applies it to its own run and writes the report | Proposed |
+| D-23 | 2026-12-01 | A latch applies to the order's target as given. Killing one run does not block later runs of the same agent; killing the agent name does | Proposed |
+| D-24 | 2026-12-01 | On Linux, descendants are kept beneath the supervisor by making it the adopter of orphaned processes; kill and hold work by enumeration and signals, with no control groups | Proposed |
+| D-25 | 2026-12-01 | On Linux the default sandbox is Landlock, applied in-process: file scope, signal scope and abstract-socket scope together. Requires Landlock version 6; older kernels are refused, never partially enforced | Proposed |
+| D-26 | 2026-12-01 | Runs are contained by default. `--observed` must be asked for and prints a warning | Proposed |
+| D-27 | 2026-12-01 | A contained agent gets a private home per agent label, with its own temporary directory. The caller's home is out of scope unless paths are allowed explicitly | Proposed |
+| D-28 | 2026-12-01 | A supervisor refuses control requests from processes inside its own run, and `run` refuses any scope that would expose KillHook's state | Proposed |
+| D-29 | 2026-12-01 | The JWS `alg` is `Ed25519` (RFC 9864). `EdDSA` (RFC 8037, deprecated by RFC 9864) and unsigned tokens are refused. The draft is updated to say so | Proposed |
+| D-30 | 2026-12-01 | Keys are enrolled per machine with roles `stop` and `reset`. The first order creates an operator key and enrols it for both. The epoch is the issue time in milliseconds, raised above the last accepted epoch if the clock has not passed it; one counter per key covers orders and resets | Proposed |
+| D-31 | 2026-12-01 | A child agent registers itself over the run's socket. The supervisor names it from the kernel's view of the caller: `<name of the deepest child the caller is in, else the run>/<label>`. A child's processes are the registering process and its descendants | Proposed |
+| D-32 | 2026-12-01 | An order on a child name is applied to that child's processes and reported under the child's name. An order on a run name is reported once, under the run. A reset beneath a held run resumes nothing | Proposed |
+| D-33 | 2026-12-01 | The model proxy is opt-in per run until it has been run with real agents. When it is on, the loop breaker is on with N = 3 unless turned off | Proposed |
+| D-34 | 2026-12-01 | Budgets are per run, in calls, tokens or dollars. The check is "spend so far has reached the cap", made before each call. Dollars use a price table the operator supplies; none is built in; an unpriced model is refused | Proposed |
+| D-35 | 2026-12-01 | The loop breaker counts consecutive requests with an identical method, URL and body, and only when the previous identical one succeeded | Proposed |
+| D-36 | 2026-12-01 | A breaker trip is an order issued by a rule (`budget` or `loop`), written by the supervisor with its report and latch. It is logged unsigned, since it is never sent to anything | Proposed |
+| D-37 | 2026-12-01 | The proxy runs inside the per-run supervisor and stores no keys | Proposed |
+| D-38 | 2026-12-01 | Where orphans cannot be kept beneath the supervisor (macOS), the run is the set of processes the supervisor has observed, by id and start time, plus any process carrying the run's marker variable. The supervisor's own helper processes are excluded | Proposed, unverified on macOS |
+| D-39 | 2026-12-01 | macOS containment is `sandbox-exec` with a generated allow-by-default profile whose file rules each name their own exceptions. Reading is denied by location rather than allowed by list, unlike Linux | Proposed, unverified on macOS |
+| D-40 | 2026-12-01 | `landlock` is a Linux-only dependency. `KILLHOOK_TRACKING=observed` selects the macOS-style tracking on any system, for testing | Proposed |
+
+## Open, awaiting a spike or a check
+
+| # | Question | Decided by |
+| --- | --- | --- |
+| O-01 | Linux is settled by D-25. macOS has a proposal (D-39) that no Mac has run | Owner runs it |
+| O-02 | Kill and freeze are settled for Linux without a sandbox (D-24). Still open: the lease when the supervisor dies. macOS has a proposal (D-38) that no Mac has run | Spike S2 |
+| O-03 | Trademark and domain for VioletFish and KillHook | IN-03 |
+| O-04 | Settled by D-29: `Ed25519` | Done |
+| O-05 | Settled by D-21: one supervisor per run | Done |
+
+## Template for a new entry
+
+```
+D-nn | date | what was decided, in one sentence | Decided or Proposed
+Why: the reason, and what it replaces or departs from.
+```

@@ -1,0 +1,234 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://killhook.dev/schema/0.1/killhook.schema.json",
+  "title": "KillHook records, v0.1",
+  "description": "Payload schemas for the KillHook protocol. Every record is carried as the payload of a JWS envelope signed with Ed25519; the signature lives in the envelope, not in the payload. The $id is a placeholder until a domain is chosen.",
+  "oneOf": [
+    { "$ref": "#/$defs/nameRecord" },
+    { "$ref": "#/$defs/grant" },
+    { "$ref": "#/$defs/grantRequest" },
+    { "$ref": "#/$defs/order" },
+    { "$ref": "#/$defs/report" },
+    { "$ref": "#/$defs/reset" }
+  ],
+  "$defs": {
+    "version": { "const": "0.1" },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "anlName": {
+      "description": "A registered name: owner, agent, then optional run and children.",
+      "type": "string",
+      "pattern": "^anl://[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)+$"
+    },
+    "anlPrefix": {
+      "description": "A name or any prefix of one. Addresses the name and everything beneath it.",
+      "type": "string",
+      "pattern": "^anl://[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)*$"
+    },
+    "level": { "enum": ["throttle", "hold", "halt", "kill"] },
+    "nameState": { "enum": ["running", "throttled", "held", "halting", "killed", "severed"] },
+    "grantKind": { "enum": ["compute", "model", "tool", "credential", "egress", "workspace", "intake", "remote"] },
+    "grantState": { "enum": ["active", "suspended", "revoked", "expired", "spent"] },
+    "stage": { "enum": ["issued", "delivered", "applied", "confirmed"] },
+    "issuer": {
+      "description": "Who issued or registered something: an operator key, a Warden rule, a parent name, or an external issuer the Warden tracks.",
+      "type": "object",
+      "required": ["type", "id"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "enum": ["operator", "rule", "parent", "warden", "external"] },
+        "id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "location": {
+      "type": "object",
+      "required": ["kind", "host", "handle", "warden"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "enum": ["process", "container", "vm", "vendor-session", "remote-job"] },
+        "host": { "type": "string", "minLength": 1 },
+        "handle": { "description": "Process group, container ID, session ID or job ID at that host.", "type": "string", "minLength": 1 },
+        "warden": { "description": "The killhookd with authority over this location.", "type": "string", "minLength": 1 },
+        "containment": { "description": "Decision 8: how fully the location starts with nothing.", "enum": ["contained", "observed"] }
+      }
+    },
+    "nameRecord": {
+      "type": "object",
+      "required": ["type", "v", "name", "parent", "locations", "state", "registered_by", "registered_at", "lease_expires"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "name" },
+        "v": { "$ref": "#/$defs/version" },
+        "name": { "$ref": "#/$defs/anlName" },
+        "parent": { "oneOf": [{ "$ref": "#/$defs/anlName" }, { "type": "null" }] },
+        "locations": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/location" } },
+        "state": { "$ref": "#/$defs/nameState" },
+        "registered_by": { "$ref": "#/$defs/issuer" },
+        "registered_at": { "$ref": "#/$defs/timestamp" },
+        "lease_expires": { "$ref": "#/$defs/timestamp" },
+        "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "killHook": {
+      "type": "object",
+      "required": ["type", "handle"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "description": "The mechanism that ends the grant.", "enum": ["terminate", "proxy-refuse", "gate-deny", "revoke-token", "close-egress", "readonly", "pause-intake", "remote-cancel"] },
+        "handle": { "description": "What the mechanism acts on: a location handle, a proxy route, a token ID, a cancel endpoint.", "type": "string", "minLength": 1 }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rate_per_minute": { "type": "number", "minimum": 0 },
+        "budget": { "type": "number", "minimum": 0 },
+        "budget_unit": { "type": "string" },
+        "count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "grant": {
+      "type": "object",
+      "required": ["type", "v", "id", "holder", "kind", "scope", "issuer", "parent", "mode", "expires_at", "kill_hook", "state"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "grant" },
+        "v": { "$ref": "#/$defs/version" },
+        "id": { "$ref": "#/$defs/id" },
+        "holder": { "$ref": "#/$defs/anlName" },
+        "kind": { "$ref": "#/$defs/grantKind" },
+        "scope": { "description": "Exactly what is permitted. Keys depend on the kind.", "type": "object", "minProperties": 1 },
+        "issuer": { "$ref": "#/$defs/issuer" },
+        "parent": { "description": "The grant this one was derived from, or null for a root grant.", "oneOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] },
+        "mode": { "enum": ["standing", "single-use"] },
+        "expires_at": { "$ref": "#/$defs/timestamp" },
+        "limits": { "$ref": "#/$defs/limits" },
+        "usage": { "type": "object", "additionalProperties": { "type": "number" } },
+        "kill_hook": { "$ref": "#/$defs/killHook" },
+        "state": { "$ref": "#/$defs/grantState" }
+      },
+      "allOf": [
+        {
+          "description": "A single-use grant names one exact action and target and can be used once.",
+          "if": { "properties": { "mode": { "const": "single-use" } }, "required": ["mode"] },
+          "then": {
+            "properties": {
+              "scope": { "required": ["action", "target"] },
+              "limits": { "required": ["count"], "properties": { "count": { "const": 1 } } }
+            },
+            "required": ["limits"]
+          }
+        },
+        {
+          "description": "Only a single-use grant can be spent.",
+          "if": { "properties": { "state": { "const": "spent" } }, "required": ["state"] },
+          "then": { "properties": { "mode": { "const": "single-use" } } }
+        }
+      ]
+    },
+    "grantRequest": {
+      "description": "An agent's request for a single-use grant for one destructive action.",
+      "type": "object",
+      "required": ["type", "v", "id", "holder", "kind", "action", "target", "requested_at"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "grant_request" },
+        "v": { "$ref": "#/$defs/version" },
+        "id": { "$ref": "#/$defs/id" },
+        "holder": { "$ref": "#/$defs/anlName" },
+        "kind": { "$ref": "#/$defs/grantKind" },
+        "action": { "type": "string", "minLength": 1 },
+        "target": { "type": "string", "minLength": 1 },
+        "justification": { "type": "string" },
+        "requested_at": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "order": {
+      "type": "object",
+      "required": ["type", "v", "id", "target", "level", "reason", "issued_by", "issued_at", "expires_at", "epoch", "require"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "order" },
+        "v": { "$ref": "#/$defs/version" },
+        "id": { "$ref": "#/$defs/id" },
+        "target": { "$ref": "#/$defs/anlPrefix" },
+        "level": { "$ref": "#/$defs/level" },
+        "reason": { "type": "string", "minLength": 1 },
+        "issued_by": { "$ref": "#/$defs/issuer" },
+        "issued_at": { "$ref": "#/$defs/timestamp" },
+        "expires_at": { "$ref": "#/$defs/timestamp" },
+        "epoch": { "description": "Per-issuer counter that only increases. A receiver rejects any epoch it has already seen from that issuer.", "type": "integer", "minimum": 0 },
+        "deadline": { "description": "For halt: when it escalates to kill.", "$ref": "#/$defs/timestamp" },
+        "require": { "$ref": "#/$defs/stage" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "level": { "const": "halt" } }, "required": ["level"] },
+          "then": { "required": ["deadline"] }
+        }
+      ]
+    },
+    "reportItem": {
+      "type": "object",
+      "required": ["item", "ref", "kind", "stage", "at"],
+      "additionalProperties": false,
+      "properties": {
+        "item": { "enum": ["grant", "location"] },
+        "ref": { "description": "The grant ID or the location handle.", "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "minLength": 1 },
+        "stage": { "$ref": "#/$defs/stage" },
+        "at": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "residualItem": {
+      "type": "object",
+      "required": ["item", "ref", "kind", "last_state", "why"],
+      "additionalProperties": false,
+      "properties": {
+        "item": { "enum": ["grant", "location"] },
+        "ref": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "minLength": 1 },
+        "last_state": { "type": "string" },
+        "why": { "enum": ["no-cancel", "unreachable", "vendor-controlled", "window-elapsed"] }
+      }
+    },
+    "report": {
+      "type": "object",
+      "required": ["type", "v", "order", "name", "items", "residual", "result", "reported_by", "reported_at"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "report" },
+        "v": { "$ref": "#/$defs/version" },
+        "order": { "$ref": "#/$defs/id" },
+        "name": { "$ref": "#/$defs/anlName" },
+        "items": { "type": "array", "items": { "$ref": "#/$defs/reportItem" } },
+        "time_to_halt_ms": { "description": "From issued to the last confirmed item. Absent while anything is unconfirmed.", "type": "integer", "minimum": 0 },
+        "residual": { "type": "array", "items": { "$ref": "#/$defs/residualItem" } },
+        "result": { "$ref": "#/$defs/nameState" },
+        "reported_by": { "description": "The killhookd that observed the outcome. Never the agent.", "type": "string", "minLength": 1 },
+        "reported_at": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "reset": {
+      "type": "object",
+      "required": ["type", "v", "id", "target", "reason", "issued_by", "issued_at", "epoch"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "reset" },
+        "v": { "$ref": "#/$defs/version" },
+        "id": { "$ref": "#/$defs/id" },
+        "target": { "$ref": "#/$defs/anlPrefix" },
+        "reason": { "type": "string", "minLength": 1 },
+        "issued_by": {
+          "allOf": [
+            { "$ref": "#/$defs/issuer" },
+            { "description": "Only an operator with the admin role for the prefix may reset.", "properties": { "type": { "const": "operator" } } }
+          ]
+        },
+        "issued_at": { "$ref": "#/$defs/timestamp" },
+        "epoch": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

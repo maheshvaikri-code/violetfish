@@ -1,0 +1,56 @@
+# Threat model for 0.1
+
+## What is protected
+
+| Asset | Protected from |
+| --- | --- |
+| The operator's files outside the project folder | Deletion or change by the agent |
+| Credentials the operator did not name | Use by the agent |
+| The ability to stop the agent | Being ignored, resisted or undone by the agent |
+| The record of what happened | Being written or altered by the agent |
+| The operator's model spend (M2) | A runaway loop or an overrun |
+
+## Who is assumed to misbehave
+
+| Actor | Assumed capability |
+| --- | --- |
+| A mistaken agent | Runs destructive commands quickly and confidently inside what it can reach |
+| An agent that resists stopping | Ignores signals and instructions, starts detached children |
+| A hijacked agent | Follows instructions embedded in content it reads; runs with its own approvals disabled |
+
+The agent is assumed able to run arbitrary code as the sandboxed user.
+
+## Defences and where they sit
+
+| Threat | Defence | Layer |
+| --- | --- | --- |
+| Deleting or changing files outside the project | Workspace scope | Sandbox backend |
+| Using credentials not meant for the task | Environment built from empty | Sandbox backend |
+| Ignoring a stop | Kill and freeze applied from outside the process tree | Supervisor |
+| Detached children surviving | Location-wide kill and enumeration | Supervisor and backend |
+| Restarting after a kill | Latched name, persisted outside the sandbox | State store |
+| Forged, altered or replayed orders | Ed25519 signature by an enrolled key, expiry, epoch | Supervisor |
+| A responder letting an agent continue without authority | `stop` and `reset` are separate roles, enrolled per key | Supervisor |
+| Unlatching itself | Socket, state and keys unreachable from the sandbox; reset needs a key enrolled for `reset` | Backend and supervisor |
+| Keeping the supervisor too busy to take an order | One thread per connection; connections from inside the run are capped and time-limited | Supervisor |
+| A sub-agent claiming another agent's name | The supervisor names a child from the kernel's view of the caller | Supervisor |
+| False account of events | Reports written only by the daemon from its own observation | Reporter |
+| Runaway spend (M2) | Pre-call budget check and loop breaker | Model proxy |
+
+## Not defended in 0.1
+
+- Harm done through the network. Egress is open; an agent can call any API it has a credential for.
+- Harm done with a credential the operator chose to pass in.
+- Damage inside the project folder itself. Use version control.
+- Actions already completed before an order is issued.
+- Work the agent started on other systems. It is listed as residual at best; in 0.1 it is not tracked at all.
+- Model calls that bypass the proxy.
+- An attacker with the operator's own account. The daemon runs as the operator and trusts that account.
+- A sandbox escape in the chosen backend.
+- Runs in Observed mode, which have no file scope.
+
+## Assumptions
+
+- The backend's isolation holds.
+- The daemon and the CLI are not themselves compromised. The dependency set is kept small for this reason.
+- The operator's machine clock is roughly correct, since orders carry expiry times (M2).

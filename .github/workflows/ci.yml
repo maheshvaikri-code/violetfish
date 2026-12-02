@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            tracking: ""
+          # The process tracking used on macOS, exercised on Linux.
+          - os: ubuntu-latest
+            tracking: observed
+          - os: macos-latest
+            tracking: ""
+    runs-on: ${{ matrix.os }}
+    env:
+      KILLHOOK_TRACKING: ${{ matrix.tracking }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # On Linux, contained runs need Landlock ABI 6 (kernel 6.12 or later).
+      # A runner with an older kernel fails the contained tests; that is the
+      # sandbox refusing to run weaker than asked, not a code fault.
+      - run: uname -sr
+      - run: cargo test --workspace
+      - run: sh tests/agents/selfcheck.sh

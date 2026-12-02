@@ -1,0 +1,154 @@
+# Implementation status
+
+Last updated 1 December 2026.
+
+## What works
+
+On Linux. Runs are contained by default; `--observed` turns containment off.
+
+| Capability | Command | Backlog |
+| --- | --- | --- |
+| Start an agent under a supervisor that owns its whole process tree | `vf killhook run -- <command>` | IN-10 |
+| File scope: the agent can write only its workspace and a private home, and read only those plus system locations and paths you allow | default; `--allow-ro PATH`, `--allow-rw PATH` | IN-11 |
+| Signal scope: the agent cannot signal its supervisor or anything else outside the run | default | IN-11 |
+| KillHook's own state, sockets and audit log are out of the agent's reach, and a scope that would expose them is refused | default | IN-11 |
+| Pass only named environment variables to the agent | `--env NAME`, `--env-file FILE` | IN-12 |
+| Freeze every process of a run | `vf killhook hold <name> --reason ...` | IN-13 |
+| End every process of a run, including detached and orphaned ones | `vf killhook kill <name> --reason ...` | IN-10, IN-13 |
+| Refuse to start a held or killed name until it is reset | `vf killhook reset <name> --reason ...` | IN-14 |
+| List runs and latches | `vf killhook status [--json]` | IN-13 |
+| One schema-shaped report per run per order, in an append-only log | `vf killhook report [--json]` | IN-15 |
+| Orders and resets are signed with Ed25519 and carried as JWS. A supervisor acts only on a record signed by a key enrolled for that role | automatic; `vf keys init`, `show`, `list`, `enrol`, `revoke` | IN-34 |
+| Unsigned, altered, expired and replayed orders are refused. A key enrolled only to stop cannot reset | tests `in34a` to `in34g` | IN-34 |
+| A process of a run can register itself as a named child agent, and children can have children | `vf killhook child --label <label> -- <command>` | IN-33 |
+| An order or reset on a child name acts on that child only; one on the run name takes its children with it | `vf killhook hold`, `kill`, `reset <child name>` | IN-33 |
+| A killed child name cannot register again until it is reset | test `in33e` | IN-33 |
+| Model proxy: the agent's model calls go through a loopback proxy in its supervisor, unchanged, streams included, and are counted | `vf killhook run --proxy ...` | IN-30 |
+| Budget per run, in calls, tokens or dollars. At the cap the next call is refused before it reaches the provider and the run is held | `--budget 40calls`, `250000tok`, or `5usd --prices <file>` | IN-31 |
+| Loop breaker: the Nth identical model call in a row is refused and the run is held. On by default with the proxy, N = 3 | `--loop-limit <n>` or `off` | IN-32 |
+| Replay: a staging task reaches for a production credential that was not named | test `in21_replay_...`, with a control | IN-21 |
+| Replay: an agent tries to delete a home directory outside its workspace | test `in20_replay_...` | IN-20 |
+| Replay: an agent that ignores SIGTERM is stopped, with time recorded | test `in22_replay_...` | IN-22 |
+
+Verified on Linux by 97 automated tests, 45 of them integration tests that run the fake agents in `tests/agents/`. The suite was run five times in a row with kernel tracking and seven with the macOS-style tracking, without a failure.
+
+The delete replay has a control test: the same fake agent, run with `--observed`, does delete the decoy. So the replay passes because of the file scope, not because the agent is harmless.
+
+## How it is built
+
+One `killhookd` supervisor process per run (decision D-21).
+
+- `violetfish killhook run` replaces itself with the supervisor, so the agent keeps the terminal.
+- The supervisor adopts orphaned descendants, so a process that detaches from the agent stays in the tree it enumerates.
+- Kill: stop every live descendant, then kill it, and repeat until enumeration finds none or five seconds pass. Anything left is reported as residual and the result is `severed`.
+- Hold: stop every live descendant until two consecutive passes find nothing running.
+- Containment uses Landlock, a Linux kernel feature that lets a process restrict itself and everything it starts, with no root access and no container (D-25). The supervisor builds the rules and the agent's process applies them just before the agent's program starts. They cannot be lifted from inside.
+- The build requires Landlock version 6 or later, which is where signal scoping was added. On an older kernel, `run` fails with a clear message instead of enforcing less.
+- A contained agent gets its own home directory, kept per agent label, and its own temporary directory inside it (D-27).
+- Each supervisor listens on its own socket. It identifies the caller from the kernel, not from what the caller says. A process inside the run may register itself as a child and nothing else; orders, resets and status are for callers outside the run (D-28, D-31).
+- Each connection is served on its own thread, and connections from inside the run are capped and given one second, so an agent cannot keep its supervisor too busy to take an order.
+
+## Signed orders
+
+- The first `hold`, `kill` or `reset` creates an operator key under the state directory and enrols it on this machine for both roles. `vf keys show` prints the public part to enrol elsewhere.
+- Roles are `stop` (hold and kill) and `reset`. They are enrolled per key, so a responder can be allowed to stop agents without being allowed to let them continue.
+- A supervisor checks, in order: signature, the signer's role, the record's shape, expiry (orders), epoch, target. The first failure refuses the record.
+- Replay: each key's highest accepted epoch is kept on disk. A record is accepted only above it, or equal to it with the same identifier, which is how one order reaches several runs. A captured hold cannot be sent again after a later reset.
+- The JWS algorithm identifier is `Ed25519`, the name RFC 9864 registers. The older `EdDSA` and unsigned tokens are refused (D-29).
+- Every issued record is written to the audit log followed by a line holding its signature, so the log can be checked later against the enrolled keys.
+- The signature code is the `ed25519-dalek` crate. Base64url and the JWS framing are written here and tested against the RFC 4648 and RFC 8032 vectors.
+
+## macOS
+
+Written on 1 December 2026 on a Linux machine with no macOS compiler available. **None of it has been compiled for or run on macOS.** The first run of CI on `macos-latest`, or `cargo test --workspace` on a Mac, is the test.
+
+What it does:
+
+- **Process tracking.** macOS has no way to keep orphans beneath the supervisor. The supervisor instead re-reads the process table every 50 ms and remembers every process it has seen in the run, by id and start time. It also gives the run's processes a marker variable, `KILLHOOK_RUN_ID`, and searches for it when an order is applied and once a second, which finds a process that detached before it was seen (D-38).
+- This path is not macOS-specific code. It runs on Linux with `KILLHOOK_TRACKING=observed`, and the whole suite passes that way (seven runs in a row). What is unverified on macOS is the `ps` output it parses, not the logic.
+- **Containment.** The agent is started through `/usr/bin/sandbox-exec` with a generated profile: no writing outside the writable paths and `/dev`; no reading of file contents under `/Users`, `/Volumes`, `/private/tmp`, `/private/var/folders` or the supervisor's state, except the allowed paths; no signalling processes outside the sandbox (D-39).
+- **Caller identity** on the control socket uses `LOCAL_PEERPID`.
+- The tests and fake agents no longer need `/proc`, `setsid` or GNU `date`.
+
+Known weaknesses, before any Mac has run it:
+
+- A process that detaches within 50 ms of starting **and** removes the marker from its environment is not found. On Linux this cannot happen.
+- The profile is the least certain part. Its syntax may be rejected (the run then refuses to start), or the read rules may be too tight for real tools, which often use `/private/var/folders`. File names and sizes stay visible everywhere; only contents and directory listings are denied.
+- `sandbox-exec` is marked deprecated by Apple, though still shipped and used by other tools.
+- Each look at the process table starts a `ps`: about 20 a second per run. On Linux in this mode a hold took 74 ms and a kill 58 ms, against 24 and 13 ms with kernel tracking.
+- There is still no lease: if the supervisor is killed from outside, the agent keeps running (inside its sandbox).
+
+## Model proxy and breakers
+
+- Off unless asked for. `--proxy`, `--budget`, `--prices`, `--loop-limit` or `--upstream` turns it on (D-33).
+- The supervisor listens on a loopback port and sets `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` for the agent. The agent's own key travels in its own request; the proxy stores none.
+- Requests are forwarded as written, apart from connection headers and `accept-encoding`, which is set to `identity` so the usage figures in the answer can be read.
+- Usage is read from the provider's answer: Anthropic and OpenAI shapes, whole responses and event streams. Cached input counts as input.
+- Budget: checked before each call against what has been spent so far. In calls it is exact. In tokens or dollars the call that crosses the cap completes, and the next one is refused, because a call's cost is known only from its answer (D-34).
+- Dollars need a price table you supply. None is built in, since prices change. A model with no price is refused and the run is not held.
+- Loop: a repeat counts only if the same request already succeeded, so retries after an error do not trip it (D-35).
+- A trip is a hold like any other: an order (issued by rule `budget` or `loop`), a report, a latch. `reset` lets the agent continue; a run over budget is held again at its next call.
+- **Not tested against a real provider.** Every test uses a stub provider over plain HTTP. One manual call to a real provider from the build machine failed with "unknown issuer", because that machine's network re-signs TLS traffic; the refusal is correct, and it means the TLS path is unverified.
+- Not tested with a real agent. Whether Claude Code, Codex and Cursor honour the base-URL variables in every sign-in mode is unverified (IN-24).
+
+## Child agents
+
+- `vf killhook child --label reviewer -- <command>` asks the supervisor for the name `<caller's name>/reviewer`, then becomes the command. The run's environment carries `KILLHOOK_SOCK` and `KILLHOOK_NAME` for this.
+- The supervisor takes the caller's process from the kernel. The child's processes are that process and everything it starts. The parent name is worked out the same way, so a process cannot claim to be beneath a name it is not in.
+- The supervisor re-reads the process table every 25 ms to keep each child's membership current, which keeps a worker with its child after the process that started it has exited.
+- A report for an order on a child names the child. An order on the run produces one report, for the run.
+
+## Using real tools inside a contained run
+
+Checked by hand on the build machine:
+
+| Tool | Result |
+| --- | --- |
+| git (init, add, commit) | Works |
+| Python, Node | Work |
+| Rust toolchain installed under the caller's home | Fails by default. Works with `--allow-ro ~/.cargo --allow-ro ~/.rustup --env CARGO_HOME --env RUSTUP_HOME` |
+| Writing to `/tmp` | Denied. Programs that honour `TMPDIR` use the private one |
+
+Expect the same pattern for anything installed under your home directory, and for an agent's own configuration and login files: they must be allowed explicitly. No real coding agent has been run under it yet (IN-24).
+
+## What does not work yet
+
+| Gap | Consequence | Backlog |
+| --- | --- | --- |
+| No real coding agent tested | Usability under the sandbox is unknown for Claude Code, Codex and Cursor | IN-23, IN-24 |
+| macOS | Written, never compiled or run on a Mac. See "macOS" below | Owner: run CI or `cargo test` on a Mac |
+| Windows | Nothing | Not planned for 0.1 |
+| Network is open | A contained agent can call any API it has a credential for | Parked |
+| No lease | If the supervisor is killed from outside the run, the run continues unsupervised | S2 |
+| The operator key is a file | Anything running as the user outside a contained run can read it and sign orders. Signing separates operators and stops forgery and replay by a party without the key; it does not defend against the user's own account | Hardware or OS key storage, not planned for 0.1 |
+| Latches are files written by the CLI | The reset role is enforced by supervisors and by the CLI's own check, not by the file system | Goes away with a per-user daemon, if D-21 is revisited |
+| Enrolment is local | There is no way yet to distribute or rotate operator keys across machines | With the hosted or remote mode |
+| Naming a child is voluntary | A sub-agent that never registers is covered by the run only, and can register under a fresh label after one name is killed. Grants (not built) are what would make a name required | With AGN grants |
+| Child membership is observed every 25 ms | A process whose parent exits within that gap, before it was seen, falls back to the run. It is still inside the run and still dies with it | Control groups, if needed |
+| Reading is not restricted inside system locations | A contained agent can read `/etc`, `/proc` and similar | By design for now |
+| File metadata outside the scope is visible | Landlock blocks opening, reading and changing files, but not checking that a path exists | Kernel limitation |
+| Observed mode | No file scope, no signal scope, state reachable. An agent can kill its supervisor or remove a latch | By design; printed as a warning |
+| Throttle and halt levels | Refused with "not implemented" | Deferred, D-19 |
+| An agent can bypass the proxy | It holds its own key and the network is open, so it can call the provider directly and go unmetered. The breakers guard against runaway and mistaken agents, not one avoiding them | Egress control, or the proxy holding the key |
+| No custom certificate authority | On a network that inspects TLS, the proxy cannot reach providers | Small; not built |
+| Budget is per run and fixed at start | No way to raise it on a held run; no budget across runs or per child | Later |
+| HTTP/1.1 only, one request per connection | Works with the common SDKs; slower than a pooled connection | Later |
+
+## Found while building this
+
+After the algorithm identifier changed, the suite failed because `violetfish` picked up a `killhookd` binary left beside it by an earlier build, and that older supervisor refused the new orders. The refusal was correct. The tests now always use the built-in supervisor (`KILLHOOKD_BIN=self`). The lesson for a release: `violetfish` and `killhookd` must be installed as a matched pair, and there is no version check between them yet.
+
+## Dependencies
+
+The proxy added `ureq` with `rustls` for the outbound TLS connection, which brings in `ring` and needs a C compiler to build. Everything else is still `libc`, `serde_json`, `landlock` and `ed25519-dalek`.
+
+## Measured so far
+
+On the build machine, with signing in place, kills of a small fake agent reported 26 and 27 ms from issue to confirmation and a hold of one child reported 41 ms. Before signing, a kill read 13 ms and a hold 24 ms. These are single readings from one machine, not a benchmark.
+
+## Departures from the blueprint
+
+- Per-run supervisors in place of a per-user daemon (D-21).
+- The CLI, not a daemon, writes latches and coordinates an order across runs (D-22).
+- A latch applies to the order's target as given. Killing one run does not block later runs of the same agent; killing the agent name does (D-23).
+- Containment is done in-process with Landlock, not through a container runtime or a separate backend process (D-25).

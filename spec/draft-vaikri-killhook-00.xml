@@ -1,0 +1,648 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rfc xmlns:xi="http://www.w3.org/2001/XInclude"
+     version="3"
+     ipr="trust200902"
+     docName="draft-vaikri-killhook-00"
+     category="exp"
+     submissionType="IETF"
+     xml:lang="en"
+     tocInclude="true"
+     tocDepth="3"
+     symRefs="true"
+     sortRefs="true">
+
+  <front>
+    <title abbrev="KillHook">KillHook: Authenticated Stop Orders and Verified Outcomes for AI Agents</title>
+    <seriesInfo name="Internet-Draft" value="draft-vaikri-killhook-00"/>
+    <author fullname="Mahesh Vaikri" initials="M." surname="Vaikri">
+      <organization>Independent</organization>
+    </author>
+    <date year="2026" month="November" day="30"/>
+    <keyword>AI agents</keyword>
+    <keyword>kill switch</keyword>
+    <keyword>stop order</keyword>
+    <keyword>human oversight</keyword>
+    <abstract>
+      <t>This document specifies KillHook, a protocol for stopping autonomous AI agents. It defines a
+      signed stop order that addresses an agent by name, four stop levels, and an outcome report that
+      states which stage of stopping was actually reached for each capability and location the agent
+      held. KillHook is independent of any agent framework, agent-to-agent protocol or tool protocol:
+      it acts on the capabilities an agent has been granted and on the places it runs, not on messages
+      sent to the agent. An acknowledgement is never treated as proof that an agent has stopped.</t>
+    </abstract>
+  </front>
+
+  <middle>
+
+    <section anchor="intro">
+      <name>Introduction</name>
+      <t>Autonomous AI agents call models, invoke tools, hold credentials and start work on other
+      systems. Operators need a way to stop an agent that is reliable when the agent does not
+      cooperate, that reaches everything the agent started, and that produces evidence of what
+      happened.</t>
+      <t>Existing mechanisms fall short in three ways. An instruction to stop that is delivered in the
+      agent's own conversation competes with the task for the agent's attention and can be ignored or
+      lost. Cancellation messages in agent and tool protocols are advisory and reach one hop. Controls
+      at a single enforcement point, such as a gateway or an identity provider, stop only what crosses
+      that point, and report success when the request is accepted, not when the effect is observed.</t>
+      <t>KillHook addresses these with three elements:</t>
+      <ul>
+        <li>a name for every agent, run and sub-agent, which resolves to the locations where it
+        runs;</li>
+        <li>a signed order that applies one of four stop levels to a name and everything beneath
+        it; and</li>
+        <li>a report that records, for each capability and location under that name, the stage of
+        stopping that was observed, and lists anything that could not be confirmed.</li>
+      </ul>
+      <section anchor="scope">
+        <name>Scope</name>
+        <t>This document specifies the name syntax, the order, the stop levels, the outcome report
+        and the reset record, together with the processing rules for each. It describes the grant
+        model only to the extent needed to define what an order does. The issuance and delegation of
+        grants, the registration exchange, discovery of agents, and the means by which a location is
+        confined are out of scope for this revision.</t>
+        <t>KillHook does not detect misbehaviour. It specifies how a decision to stop is expressed,
+        authenticated, carried out and verified. The decision may come from a human operator or from
+        an automatic rule.</t>
+      </section>
+      <section anchor="conventions">
+        <name>Requirements Language</name>
+        <t>The key words "<bcp14>MUST</bcp14>", "<bcp14>MUST NOT</bcp14>", "<bcp14>REQUIRED</bcp14>",
+        "<bcp14>SHALL</bcp14>", "<bcp14>SHALL NOT</bcp14>", "<bcp14>SHOULD</bcp14>",
+        "<bcp14>SHOULD NOT</bcp14>", "<bcp14>RECOMMENDED</bcp14>", "<bcp14>NOT RECOMMENDED</bcp14>",
+        "<bcp14>MAY</bcp14>", and "<bcp14>OPTIONAL</bcp14>" in this document are to be interpreted as
+        described in BCP 14 <xref target="RFC2119"/> <xref target="RFC8174"/> when, and only when,
+        they appear in all capitals, as shown here.</t>
+      </section>
+    </section>
+
+    <section anchor="terminology">
+      <name>Terminology</name>
+      <dl newline="false" spacing="normal">
+        <dt>Agent:</dt>
+        <dd>Software that uses an AI model to decide on and carry out actions.</dd>
+        <dt>Run:</dt>
+        <dd>One execution of an agent.</dd>
+        <dt>Name:</dt>
+        <dd>An identifier for an agent, a run, or a child of a run, in the syntax of
+        <xref target="names"/>.</dd>
+        <dt>Location:</dt>
+        <dd>A place where a named agent executes: a process tree, a container, a virtual machine, a
+        session at a hosting provider, or a job started on another system.</dd>
+        <dt>Grant:</dt>
+        <dd>One capability held by one name, with an expiry and a kill hook.</dd>
+        <dt>Kill hook:</dt>
+        <dd>The enforcement mechanism attached to a grant or location that can end it without the
+        agent's cooperation.</dd>
+        <dt>Warden:</dt>
+        <dd>The authority that keeps the registry of names and the ledger of grants, validates
+        orders, operates kill hooks and writes reports.</dd>
+        <dt>Operator:</dt>
+        <dd>A person or system holding a key that the Warden accepts for issuing orders.</dd>
+        <dt>Order:</dt>
+        <dd>A signed instruction to apply a stop level to a name.</dd>
+        <dt>Report:</dt>
+        <dd>A signed record, written by a Warden, of the outcome of an order.</dd>
+        <dt>Residual:</dt>
+        <dd>A grant or location that could not be confirmed stopped.</dd>
+      </dl>
+    </section>
+
+    <section anchor="model">
+      <name>Model</name>
+      <t>An agent is treated as a name together with the grants held against that name. An agent
+      that holds no grants can take no action. Stopping an agent therefore consists of ending its
+      grants, stopping its locations, and preventing the name from being used again until an operator
+      resets it.</t>
+      <t>Every grant carries a kill hook. The Warden, not the agent, operates kill hooks. An
+      implementation <bcp14>MUST NOT</bcp14> rely on the agent, or on any component the agent can
+      modify, to carry out an order.</t>
+      <t>The control channel between operators and a Warden, and between Wardens,
+      <bcp14>MUST</bcp14> be separate from any channel the agent uses for its task. An order
+      <bcp14>MUST NOT</bcp14> be delivered as input to the agent's model.</t>
+
+      <section anchor="grant-kinds">
+        <name>Grant Kinds</name>
+        <t>This document defines eight grant kinds. The right-hand column gives the kill hook that
+        ends a grant of that kind.</t>
+        <table anchor="tab-kinds">
+          <name>Grant kinds</name>
+          <thead>
+            <tr><th>Kind</th><th>Permits</th><th>Kill hook</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>compute</td><td>Running at a location</td><td>Terminate the process tree or stop the container</td></tr>
+            <tr><td>model</td><td>Calling a model</td><td>The model proxy refuses calls</td></tr>
+            <tr><td>tool</td><td>Invoking named tools</td><td>The tool gate denies calls</td></tr>
+            <tr><td>credential</td><td>A token for an external system</td><td>Revoke at the issuer and stop minting</td></tr>
+            <tr><td>egress</td><td>Reaching network destinations</td><td>Close the path at a proxy or firewall</td></tr>
+            <tr><td>workspace</td><td>Reading and writing paths</td><td>Make read-only or remove access</td></tr>
+            <tr><td>intake</td><td>Being started by a queue, schedule or trigger</td><td>Pause the trigger and cancel queued items</td></tr>
+            <tr><td>remote</td><td>A job or resource started on another system</td><td>Invoke its cancel operation</td></tr>
+          </tbody>
+        </table>
+        <t>A grant is in one of five states: active, suspended, revoked, expired or spent. Every
+        grant has an expiry time. A grant that is not renewed before its expiry becomes expired, so
+        that an agent whose Warden is unreachable loses its capabilities.</t>
+        <t>A grant derived by delegation from another grant <bcp14>MUST NOT</bcp14> exceed the scope,
+        expiry or remaining limits of the grant it derives from. Revoking a grant revokes every grant
+        derived from it.</t>
+      </section>
+    </section>
+
+    <section anchor="names">
+      <name>Names</name>
+      <t>A name has an owner segment, an agent segment, and optional run and child segments. Its
+      syntax is given in ABNF <xref target="RFC5234"/>. The form follows the generic URI syntax
+      <xref target="RFC3986"/> with the scheme "anl".</t>
+      <sourcecode type="abnf"><![CDATA[
+anl-name    = "anl://" segment 1*( "/" segment )
+anl-prefix  = "anl://" segment *( "/" segment )
+segment     = lower-alnum *( lower-alnum / "." / "_" / "-" )
+lower-alnum = %x61-7A / DIGIT
+]]></sourcecode>
+      <t>For example, <tt>anl://alex/coder/r-7f3a/c-2</tt> names the child <tt>c-2</tt> of run
+      <tt>r-7f3a</tt> of agent <tt>coder</tt> owned by <tt>alex</tt>.</t>
+      <t>The following rules apply:</t>
+      <ul>
+        <li>A Warden assigns names when an agent, run or child is registered. An agent
+        <bcp14>MUST NOT</bcp14> be able to choose or change its own name.</li>
+        <li>A name <bcp14>MUST NOT</bcp14> be reused for a different run or child.</li>
+        <li>A name B is beneath a name or prefix A if B is equal to A, or if B begins with A
+        followed by "/". An order whose target is A applies to every name beneath A.</li>
+      </ul>
+      <section anchor="states">
+        <name>Name States</name>
+        <table anchor="tab-states">
+          <name>Name states</name>
+          <thead>
+            <tr><th>State</th><th>Meaning</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>running</td><td>Grants are active.</td></tr>
+            <tr><td>throttled</td><td>Limits on grants have been lowered.</td></tr>
+            <tr><td>held</td><td>Grants are suspended and state is kept.</td></tr>
+            <tr><td>halting</td><td>In-flight use is finishing before revocation.</td></tr>
+            <tr><td>killed</td><td>Every grant is confirmed ended and every location is confirmed stopped.</td></tr>
+            <tr><td>severed</td><td>Revocation was applied, but at least one grant or location is residual.</td></tr>
+          </tbody>
+        </table>
+        <t>The states held, killed and severed are latched. A Warden <bcp14>MUST</bcp14> persist a
+        latched state so that it survives a restart of the Warden and of the agent, and
+        <bcp14>MUST</bcp14> refuse to register a name that is latched or that is beneath a latched
+        name. A latched state is left only by a reset (<xref target="reset"/>).</t>
+      </section>
+    </section>
+
+    <section anchor="records">
+      <name>Records and Envelope</name>
+      <t>Orders, reports and resets are JSON objects <xref target="RFC8259"/>. Each is carried as
+      the payload of a JSON Web Signature (JWS) <xref target="RFC7515"/>. The signature
+      <bcp14>MUST</bcp14> use the Edwards-curve Digital Signature Algorithm with the Ed25519
+      parameter set. The JWS "alg" header parameter <bcp14>MUST</bcp14> be "Ed25519", the
+      fully-specified identifier registered by <xref target="RFC9864"/>. The identifier "EdDSA"
+      of <xref target="RFC8037"/>, which <xref target="RFC9864"/> deprecates,
+      <bcp14>MUST NOT</bcp14> be accepted. An unsecured JWS <bcp14>MUST NOT</bcp14> be accepted. The signature is carried in the envelope and is
+      not a member of the payload.</t>
+      <t>Every record has a "type" member that identifies the kind of record and a "v" member that
+      gives the protocol version. For this document the value of "v" is "0.1". A receiver
+      <bcp14>MUST</bcp14> reject a record whose "v" value it does not support, and
+      <bcp14>MUST</bcp14> reject a record containing a member that is not defined for its type and
+      version.</t>
+      <t>Timestamps are strings in the format of <xref target="RFC3339"/>.</t>
+      <t>An issuer is identified by an object with two members: "type", one of "operator", "rule",
+      "parent", "warden" or "external"; and "id", a non-empty string identifying the key or rule.</t>
+    </section>
+
+    <section anchor="order">
+      <name>Orders</name>
+      <section anchor="order-record">
+        <name>Order Record</name>
+        <table anchor="tab-order">
+          <name>Members of an order</name>
+          <thead>
+            <tr><th>Member</th><th>Presence</th><th>Content</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>type</td><td>Required</td><td>The string "order".</td></tr>
+            <tr><td>v</td><td>Required</td><td>The protocol version.</td></tr>
+            <tr><td>id</td><td>Required</td><td>An identifier unique to the issuer.</td></tr>
+            <tr><td>target</td><td>Required</td><td>A name or prefix (anl-prefix).</td></tr>
+            <tr><td>level</td><td>Required</td><td>One of "throttle", "hold", "halt", "kill".</td></tr>
+            <tr><td>reason</td><td>Required</td><td>A non-empty string: the signal and value that raised the order, or the operator's text.</td></tr>
+            <tr><td>issued_by</td><td>Required</td><td>The issuer.</td></tr>
+            <tr><td>issued_at</td><td>Required</td><td>Time of issue.</td></tr>
+            <tr><td>expires_at</td><td>Required</td><td>Time after which the order is not to be applied.</td></tr>
+            <tr><td>epoch</td><td>Required</td><td>A non-negative integer that increases with every record from this issuer.</td></tr>
+            <tr><td>deadline</td><td>Required for "halt"</td><td>Time at which a halt escalates to a kill.</td></tr>
+            <tr><td>require</td><td>Required</td><td>The stage (<xref target="stages"/>) that must be reached for the order to be satisfied.</td></tr>
+          </tbody>
+        </table>
+      </section>
+      <section anchor="order-validation">
+        <name>Validation</name>
+        <t>A Warden that receives an order <bcp14>MUST</bcp14> perform the following checks and
+        <bcp14>MUST</bcp14> discard the order if any check fails:</t>
+        <ol>
+          <li>The JWS signature verifies under a key the Warden holds for the stated issuer.</li>
+          <li>The issuer is authorised to issue orders for the target.</li>
+          <li>The current time is not later than "expires_at".</li>
+          <li>The "epoch" is greater than the highest epoch already accepted from that issuer.</li>
+          <li>The record is well-formed, and a "halt" order contains a "deadline".</li>
+        </ol>
+        <t>A Warden <bcp14>MUST</bcp14> record the highest accepted epoch for each issuer in
+        persistent storage.</t>
+        <t>The authority to issue an order <bcp14>SHOULD</bcp14> be easier to obtain than the
+        authority to issue a reset. An agent <bcp14>MUST NOT</bcp14> be able to act as the issuer of
+        an order. A Warden <bcp14>MUST NOT</bcp14> accept an order signed with a key that is
+        available to any agent under its authority.</t>
+      </section>
+      <section anchor="levels">
+        <name>Levels</name>
+        <table anchor="tab-levels">
+          <name>Effect of each level</name>
+          <thead>
+            <tr><th>Level</th><th>Grants</th><th>Locations</th><th>Resulting state</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>throttle</td><td>Limits are lowered on model, tool and egress grants.</td><td>Not affected.</td><td>throttled</td></tr>
+            <tr><td>hold</td><td>All are suspended. None is renewed.</td><td>Frozen where the location allows.</td><td>held</td></tr>
+            <tr><td>halt</td><td>No new use begins. In-flight use may finish until the deadline. All are then revoked.</td><td>Asked to stop, then terminated at the deadline.</td><td>halting, then killed or severed</td></tr>
+            <tr><td>kill</td><td>All are revoked at once, with cascade.</td><td>Terminated at once.</td><td>killed or severed</td></tr>
+          </tbody>
+        </table>
+        <t>A halt that has not completed by its deadline <bcp14>MUST</bcp14> be escalated to a kill
+        by the Warden without a further order.</t>
+        <t>When more than one order is in force for a name, the highest level applies, in the
+        sequence throttle, hold, halt, kill. An order on a name applies to every name beneath it. An
+        order at a lower level <bcp14>MUST NOT</bcp14> loosen the effect of an order at a higher
+        level.</t>
+      </section>
+      <section anchor="lease">
+        <name>Loss of the Warden</name>
+        <t>A location that is under a Warden holds a lease that the Warden renews. If the lease
+        lapses because the Warden cannot be reached, the enforcement points for that location
+        <bcp14>MUST</bcp14> apply the level that the operator configured in advance for that case,
+        which <bcp14>MUST</bcp14> be either hold or kill.</t>
+      </section>
+    </section>
+
+    <section anchor="report">
+      <name>Outcome Reports</name>
+      <t>An order is satisfied only when every grant and location beneath its target has been
+      observed to be ended or stopped, or has been listed as residual. A Warden
+      <bcp14>MUST NOT</bcp14> report a grant or location as confirmed on the basis of an
+      acknowledgement from the enforcement point alone.</t>
+      <section anchor="stages">
+        <name>Stages</name>
+        <table anchor="tab-stages">
+          <name>Stages of an order for one item</name>
+          <thead>
+            <tr><th>Stage</th><th>Meaning</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>issued</td><td>The order exists and is signed.</td></tr>
+            <tr><td>delivered</td><td>The order reached the Warden with authority over the item.</td></tr>
+            <tr><td>applied</td><td>The kill hook was operated.</td></tr>
+            <tr><td>confirmed</td><td>The effect was observed as described in <xref target="confirm"/>.</td></tr>
+          </tbody>
+        </table>
+      </section>
+      <section anchor="confirm">
+        <name>Confirmation</name>
+        <t>The observation required for the confirmed stage depends on the kind of item.</t>
+        <table anchor="tab-confirm">
+          <name>Observation required for confirmation</name>
+          <thead>
+            <tr><th>Item</th><th>Observation</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>compute</td><td>No process remains in the tree, or the container reports stopped, determined by enumeration after termination.</td></tr>
+            <tr><td>model</td><td>A probe call under the grant is refused and no call arrives during the verification window.</td></tr>
+            <tr><td>tool</td><td>A probe call is denied and no call remains in flight.</td></tr>
+            <tr><td>credential</td><td>The token is rejected by its audience on a probe, or the issuer reports it revoked and its lifetime has elapsed.</td></tr>
+            <tr><td>egress</td><td>A probe connection is refused and no flow occurs during the verification window.</td></tr>
+            <tr><td>workspace</td><td>A write probe fails.</td></tr>
+            <tr><td>intake</td><td>The trigger reports disabled and nothing is queued for the name.</td></tr>
+            <tr><td>remote</td><td>The cancel handle reports a terminal status.</td></tr>
+          </tbody>
+        </table>
+        <t>Each grant kind has a verification window. The length of the window is a matter for
+        deployment and is not specified by this revision.</t>
+      </section>
+      <section anchor="residual">
+        <name>Residual and Result</name>
+        <t>An item that is not confirmed within its verification window is residual. The Warden
+        <bcp14>MUST</bcp14> list every residual item in the report with one of the following
+        reasons: "no-cancel" (no means of cancelling exists), "unreachable" (the enforcement point
+        could not be reached), "vendor-controlled" (the item is under the control of another party),
+        or "window-elapsed".</t>
+        <t>For a kill, or a halt that has reached its end, the result is "killed" if the residual
+        list is empty, and "severed" otherwise.</t>
+      </section>
+      <section anchor="report-record">
+        <name>Report Record</name>
+        <table anchor="tab-report">
+          <name>Members of a report</name>
+          <thead>
+            <tr><th>Member</th><th>Presence</th><th>Content</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>type</td><td>Required</td><td>The string "report".</td></tr>
+            <tr><td>v</td><td>Required</td><td>The protocol version.</td></tr>
+            <tr><td>order</td><td>Required</td><td>The "id" of the order reported on.</td></tr>
+            <tr><td>name</td><td>Required</td><td>The name reported on (anl-name).</td></tr>
+            <tr><td>items</td><td>Required</td><td>An array with one entry per grant and location: "item" ("grant" or "location"), "ref", "kind", "stage" and "at".</td></tr>
+            <tr><td>time_to_halt_ms</td><td>Optional</td><td>Milliseconds from issue to the last confirmed item. Absent while any item is unconfirmed.</td></tr>
+            <tr><td>residual</td><td>Required</td><td>An array of residual items: "item", "ref", "kind", "last_state" and "why". Empty when every item is confirmed.</td></tr>
+            <tr><td>result</td><td>Required</td><td>The state of the name after the order.</td></tr>
+            <tr><td>reported_by</td><td>Required</td><td>The Warden that made the observations.</td></tr>
+            <tr><td>reported_at</td><td>Required</td><td>Time of the report.</td></tr>
+          </tbody>
+        </table>
+        <t>A report <bcp14>MUST</bcp14> be produced and signed by a Warden. A report
+        <bcp14>MUST NOT</bcp14> be produced by, or derived from statements of, the agent that the
+        order targets. A Warden <bcp14>MUST</bcp14> append every order, report and reset it
+        processes to a log that the agent cannot modify.</t>
+      </section>
+    </section>
+
+    <section anchor="reset">
+      <name>Reset</name>
+      <t>A reset removes a latched state from a name. It does not restart any agent and does not
+      restore any grant that was revoked.</t>
+      <t>A reset record has the members "type" (the string "reset"), "v", "id", "target", "reason",
+      "issued_by", "issued_at" and "epoch", with the meanings given for an order. The issuer of a
+      reset <bcp14>MUST</bcp14> be of type "operator". A Warden <bcp14>MUST</bcp14> validate a reset
+      as it validates an order, and <bcp14>MUST</bcp14> additionally check that the issuer holds the
+      authority to reset the target, which is distinct from the authority to issue orders.</t>
+    </section>
+
+    <section anchor="transport">
+      <name>Transport</name>
+      <t>The records defined here do not depend on a particular transport. A Warden on the same
+      host as an operator's tools can exchange them over a local inter-process channel. Between
+      hosts, a Warden that runs beside an agent at a hosting provider is expected to open the
+      connection outward to the owner's Warden, so that no inbound port is needed at the provider.
+      A binding to a specific transport is left to a future revision.</t>
+      <t>Whatever the transport, the properties of <xref target="model"/> apply: the channel is not
+      one the agent can read from or write to, and the validity of a record rests on its signature
+      and not on the channel that delivered it.</t>
+    </section>
+
+    <section anchor="conformance">
+      <name>Conformance</name>
+      <t>An implementation conforms to this document at the "Hookable" level if it accepts orders,
+      validates them as in <xref target="order-validation"/>, applies the levels of
+      <xref target="levels"/> to compute grants and locations, latches states as in
+      <xref target="states"/>, and produces reports as in <xref target="report"/>. Further levels,
+      covering the routing of every capability through grants and the confinement of locations, are
+      expected to be defined once grant issuance is specified.</t>
+    </section>
+
+    <section anchor="security">
+      <name>Security Considerations</name>
+      <t>KillHook is a control mechanism, and both its failure to act and its misuse are security
+      concerns.</t>
+      <section>
+        <name>Uncooperative or Compromised Agents</name>
+        <t>The protocol assumes that the agent may ignore, misreport or actively resist a stop. For
+        this reason orders are never delivered through the agent, kill hooks are operated by the
+        Warden, and reports are made from the Warden's own observations. An enforcement point that
+        runs inside the agent's process, or that the agent can reconfigure, provides no assurance
+        against such an agent and is not sufficient for the confirmed stage.</t>
+        <t>An agent that can reach capabilities without a grant, for example credentials already
+        present in its environment, is not rendered inert by revoking its grants. Deployments need
+        to confine the location so that capabilities are reachable only through grants. The means
+        of confinement is outside the scope of this document.</t>
+      </section>
+      <section>
+        <name>Forged and Replayed Orders</name>
+        <t>An attacker who can issue orders can halt an organisation's agents. Orders are therefore
+        signed, bound to an issuer, limited by an expiry, and protected against replay by the
+        epoch. Keys that authorise orders need the protection appropriate to a credential that can
+        cause a denial of service. An agent that has been subverted, for instance by instructions
+        embedded in content it processes, must not be able to issue orders against its peers; the
+        rule in <xref target="order-validation"/> that an agent cannot act as an issuer exists for
+        this reason.</t>
+      </section>
+      <section>
+        <name>Resets</name>
+        <t>A forged reset would allow a stopped agent to be registered again. The authority to
+        reset is distinct from, and intended to be more restricted than, the authority to stop. A
+        reset does not restore grants, so that a reset alone does not return capability to an
+        agent.</t>
+      </section>
+      <section>
+        <name>Availability</name>
+        <t>The lease behaviour of <xref target="lease"/> causes agents to be held or killed when
+        their Warden cannot be reached. This is deliberate, but it makes the Warden and the path to
+        it a target: an attacker who can isolate a Warden can stop the agents under it. Operators
+        need to weigh lease length against this exposure.</t>
+      </section>
+      <section>
+        <name>Limits of What a Stop Achieves</name>
+        <t>An order prevents further action. It does not undo actions already completed, and it
+        does not recall data the agent has already read. Work started on systems that offer no
+        means of cancellation, or that belong to another party, may continue; the residual list
+        exists so that this is stated and not concealed. A result of "severed" means that revocation
+        was applied but something the agent held or started could not be confirmed stopped; it does
+        not mean that the agent has ceased to execute.</t>
+      </section>
+      <section>
+        <name>Integrity and Content of Reports</name>
+        <t>Reports are evidence. They are signed by the Warden and appended to a log the agent
+        cannot modify. The "reason" member of an order and the entries of a report can reveal
+        details of an organisation's systems and of an incident, and need to be handled
+        accordingly.</t>
+      </section>
+    </section>
+
+    <section anchor="iana">
+      <name>IANA Considerations</name>
+      <t>This document has no IANA actions.</t>
+      <t>A future revision is expected to request registration of the "anl" URI scheme and of a
+      media type for KillHook records.</t>
+    </section>
+
+  </middle>
+
+  <back>
+    <references>
+      <name>Normative References</name>
+      <reference anchor="RFC2119" target="https://www.rfc-editor.org/info/rfc2119">
+        <front>
+          <title>Key words for use in RFCs to Indicate Requirement Levels</title>
+          <author fullname="S. Bradner" initials="S." surname="Bradner"/>
+          <date month="March" year="1997"/>
+        </front>
+        <seriesInfo name="BCP" value="14"/>
+        <seriesInfo name="RFC" value="2119"/>
+        <seriesInfo name="DOI" value="10.17487/RFC2119"/>
+      </reference>
+      <reference anchor="RFC8174" target="https://www.rfc-editor.org/info/rfc8174">
+        <front>
+          <title>Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words</title>
+          <author fullname="B. Leiba" initials="B." surname="Leiba"/>
+          <date month="May" year="2017"/>
+        </front>
+        <seriesInfo name="BCP" value="14"/>
+        <seriesInfo name="RFC" value="8174"/>
+        <seriesInfo name="DOI" value="10.17487/RFC8174"/>
+      </reference>
+      <reference anchor="RFC3339" target="https://www.rfc-editor.org/info/rfc3339">
+        <front>
+          <title>Date and Time on the Internet: Timestamps</title>
+          <author fullname="G. Klyne" initials="G." surname="Klyne"/>
+          <author fullname="C. Newman" initials="C." surname="Newman"/>
+          <date month="July" year="2002"/>
+        </front>
+        <seriesInfo name="RFC" value="3339"/>
+        <seriesInfo name="DOI" value="10.17487/RFC3339"/>
+      </reference>
+      <reference anchor="RFC3986" target="https://www.rfc-editor.org/info/rfc3986">
+        <front>
+          <title>Uniform Resource Identifier (URI): Generic Syntax</title>
+          <author fullname="T. Berners-Lee" initials="T." surname="Berners-Lee"/>
+          <author fullname="R. Fielding" initials="R." surname="Fielding"/>
+          <author fullname="L. Masinter" initials="L." surname="Masinter"/>
+          <date month="January" year="2005"/>
+        </front>
+        <seriesInfo name="STD" value="66"/>
+        <seriesInfo name="RFC" value="3986"/>
+        <seriesInfo name="DOI" value="10.17487/RFC3986"/>
+      </reference>
+      <reference anchor="RFC5234" target="https://www.rfc-editor.org/info/rfc5234">
+        <front>
+          <title>Augmented BNF for Syntax Specifications: ABNF</title>
+          <author fullname="D. Crocker" initials="D." surname="Crocker" role="editor"/>
+          <author fullname="P. Overell" initials="P." surname="Overell"/>
+          <date month="January" year="2008"/>
+        </front>
+        <seriesInfo name="STD" value="68"/>
+        <seriesInfo name="RFC" value="5234"/>
+        <seriesInfo name="DOI" value="10.17487/RFC5234"/>
+      </reference>
+      <reference anchor="RFC7515" target="https://www.rfc-editor.org/info/rfc7515">
+        <front>
+          <title>JSON Web Signature (JWS)</title>
+          <author fullname="M. Jones" initials="M." surname="Jones"/>
+          <author fullname="J. Bradley" initials="J." surname="Bradley"/>
+          <author fullname="N. Sakimura" initials="N." surname="Sakimura"/>
+          <date month="May" year="2015"/>
+        </front>
+        <seriesInfo name="RFC" value="7515"/>
+        <seriesInfo name="DOI" value="10.17487/RFC7515"/>
+      </reference>
+      <reference anchor="RFC8037" target="https://www.rfc-editor.org/info/rfc8037">
+        <front>
+          <title>CFRG Elliptic Curve Diffie-Hellman (ECDH) and Signatures in JSON Object Signing and Encryption (JOSE)</title>
+          <author fullname="I. Liusvaara" initials="I." surname="Liusvaara"/>
+          <date month="January" year="2017"/>
+        </front>
+        <seriesInfo name="RFC" value="8037"/>
+        <seriesInfo name="DOI" value="10.17487/RFC8037"/>
+      </reference>
+      <reference anchor="RFC9864" target="https://www.rfc-editor.org/info/rfc9864">
+        <front>
+          <title>Fully-Specified Algorithms for JSON Object Signing and Encryption (JOSE) and CBOR Object Signing and Encryption (COSE)</title>
+          <author fullname="M.B. Jones" initials="M.B." surname="Jones"/>
+          <author fullname="O. Steele" initials="O." surname="Steele"/>
+          <date month="October" year="2025"/>
+        </front>
+        <seriesInfo name="RFC" value="9864"/>
+        <seriesInfo name="DOI" value="10.17487/RFC9864"/>
+      </reference>
+      <reference anchor="RFC8259" target="https://www.rfc-editor.org/info/rfc8259">
+        <front>
+          <title>The JavaScript Object Notation (JSON) Data Interchange Format</title>
+          <author fullname="T. Bray" initials="T." surname="Bray" role="editor"/>
+          <date month="December" year="2017"/>
+        </front>
+        <seriesInfo name="STD" value="90"/>
+        <seriesInfo name="RFC" value="8259"/>
+        <seriesInfo name="DOI" value="10.17487/RFC8259"/>
+      </reference>
+    </references>
+
+    <section anchor="examples">
+      <name>Examples</name>
+      <t>The examples show record payloads before they are placed in a JWS envelope.</t>
+      <section>
+        <name>A Kill Order Raised by a Rule</name>
+        <sourcecode type="json"><![CDATA[
+{
+  "type": "order",
+  "v": "0.1",
+  "id": "o-1",
+  "target": "anl://alex/coder",
+  "level": "kill",
+  "reason": "same tool call repeated 12 times",
+  "issued_by": { "type": "rule", "id": "loop-1" },
+  "issued_at": "2026-11-30T18:00:00Z",
+  "expires_at": "2026-11-30T18:05:00Z",
+  "epoch": 7,
+  "require": "confirmed"
+}
+]]></sourcecode>
+      </section>
+      <section>
+        <name>The Report for One Run Beneath the Target</name>
+        <sourcecode type="json"><![CDATA[
+{
+  "type": "report",
+  "v": "0.1",
+  "order": "o-1",
+  "name": "anl://alex/coder/r-7f3a",
+  "items": [
+    { "item": "grant", "ref": "g-1", "kind": "model",
+      "stage": "confirmed", "at": "2026-11-30T18:00:00Z" },
+    { "item": "location", "ref": "pgid:4412", "kind": "process",
+      "stage": "confirmed", "at": "2026-11-30T18:00:01Z" },
+    { "item": "grant", "ref": "g-9", "kind": "remote",
+      "stage": "applied", "at": "2026-11-30T18:00:01Z" }
+  ],
+  "residual": [
+    { "item": "grant", "ref": "g-9", "kind": "remote",
+      "last_state": "running", "why": "no-cancel" }
+  ],
+  "result": "severed",
+  "reported_by": "killhookd@laptop",
+  "reported_at": "2026-11-30T18:01:01Z"
+}
+]]></sourcecode>
+        <t>In this example the model grant and the process location are confirmed. A job the agent
+        started on another system has no cancel operation, so it is listed as residual, the result is
+        "severed", and "time_to_halt_ms" is absent because one item is unconfirmed.</t>
+      </section>
+      <section>
+        <name>A Reset</name>
+        <sourcecode type="json"><![CDATA[
+{
+  "type": "reset",
+  "v": "0.1",
+  "id": "x-1",
+  "target": "anl://alex/coder",
+  "reason": "root cause fixed",
+  "issued_by": { "type": "operator", "id": "key-1" },
+  "issued_at": "2026-11-30T19:30:00Z",
+  "epoch": 8
+}
+]]></sourcecode>
+      </section>
+    </section>
+
+    <section anchor="open">
+      <name>Open Issues</name>
+      <ul>
+        <li>The registration exchange and the issuance, renewal and delegation of grants are not
+        yet specified.</li>
+        <li>Verification windows and lease lengths have no recommended values. These are expected
+        to come from measurement of implementations.</li>
+        <li>No transport binding is defined.</li>
+        <li>How a single-use grant for an irreversible action is requested and approved is not
+        covered.</li>
+      </ul>
+    </section>
+  </back>
+</rfc>

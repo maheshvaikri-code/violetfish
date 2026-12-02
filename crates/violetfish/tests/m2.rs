@@ -1,0 +1,714 @@
+//! Integration tests for signed orders (IN-34) and named child agents
+//! (IN-33), using the fake agents in tests/agents.
+//!
+//! Process state is read from /proc on Linux and from `ps` elsewhere.
+#![cfg(unix)]
+
+use killhookd::client;
+use killhookd::paths::Paths;
+use killhookd::sign::{self, Identity, Role};
+use killhookd::util::{now_ms, rfc3339};
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+const OWNER: &str = "tester";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// An isolated state directory and workspace for one test.
+struct Env {
+    root: PathBuf,
+    /// Runs started in the background, collected when the test ends.
+    started: RefCell<Vec<Child>>,
+}
+
+impl Env {
+    fn new(tag: &str) -> Env {
+        let root = std::env::temp_dir().join(format!("kh-m2-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("work")).unwrap();
+        Env {
+            root,
+            started: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root.join("work")
+    }
+
+    fn paths(&self) -> Paths {
+        let state = self.root.join("state");
+        Paths::from_dirs(&state, &state.join("sock"))
+    }
+
+    fn vf(&self) -> Command {
+        let mut command = Command::new(vf_bin());
+        command
+            .env("KILLHOOK_STATE_DIR", self.root.join("state"))
+            .env("KILLHOOK_HOMES_DIR", self.root.join("homes"))
+            .env("USER", OWNER)
+            .env("VF", vf_bin())
+            .env("KH_LOG", self.work().join("log"))
+            // The supervisor built into this binary, never a `killhookd`
+            // left beside it by an earlier build.
+            .env("KILLHOOKD_BIN", "self")
+            .current_dir(self.work());
+        command
+    }
+
+    fn killhook(&self, args: &[&str]) -> Output {
+        self.vf().arg("killhook").args(args).output().unwrap()
+    }
+
+    /// Starts a fake agent, contained, in the background. The agent may read
+    /// the test agents and the violetfish binary, which it needs to register
+    /// children.
+    fn start(&self, label: &str, interpreter: &str, script: &str) {
+        let child = self
+            .vf()
+            .args(["killhook", "run", "--name", label, "--workspace"])
+            .arg(self.work())
+            .arg("--allow-ro")
+            .arg(agents_dir())
+            .arg("--allow-ro")
+            .arg(Path::new(vf_bin()).parent().unwrap())
+            .args(["--env", "VF", "--env", "KH_LOG", "--", interpreter])
+            .arg(agents_dir().join(script))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.started.borrow_mut().push(child);
+    }
+
+    /// Waits for every run started in the background to exit. A run that
+    /// is still there after ten seconds fails the test instead of hanging it.
+    fn wait_exit(&self) {
+        for mut child in self.started.borrow_mut().drain(..) {
+            let deadline = Instant::now() + TIMEOUT;
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if !std::thread::panicking() {
+                        panic!("a run did not exit");
+                    }
+                    break;
+                }
+                sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    /// The live status of the only run.
+    fn run_status(&self) -> Option<Value> {
+        let output = self.killhook(&["status", "--json"]);
+        let status: Value = serde_json::from_slice(&output.stdout).ok()?;
+        status["runs"].as_array()?.first().cloned()
+    }
+
+    /// Waits until the run has started and returns its name.
+    fn wait_for_run(&self) -> String {
+        wait_until("run to start", || {
+            let run = self.run_status()?;
+            let started = run["pids"].as_array().is_some_and(|p| !p.is_empty());
+            started.then(|| run["name"].as_str().unwrap().to_string())
+        })
+    }
+
+    /// Waits until the child whose name ends in `suffix` has at least `min`
+    /// live processes. Returns its name and process IDs.
+    fn wait_for_child(&self, suffix: &str, min: usize) -> (String, Vec<i32>) {
+        wait_until(&format!("child {suffix}"), || {
+            let run = self.run_status()?;
+            let child = run["children"]
+                .as_array()?
+                .iter()
+                .find(|c| c["name"].as_str().is_some_and(|n| n.ends_with(suffix)))?;
+            let pids = pids_of(child);
+            (pids.len() >= min && child["state"] == "running")
+                .then(|| (child["name"].as_str().unwrap().to_string(), pids))
+        })
+    }
+
+    fn child_state(&self, name: &str) -> Option<String> {
+        let run = self.run_status()?;
+        let child = run["children"]
+            .as_array()?
+            .iter()
+            .find(|c| c["name"] == name)?;
+        Some(child["state"].as_str()?.to_string())
+    }
+
+    /// Sends a raw request to the only run's supervisor.
+    fn send(&self, request: &Value) -> Value {
+        let runs = client::list_runs(&self.paths()).unwrap();
+        client::request(&runs[0], request, TIMEOUT).unwrap()
+    }
+
+    fn audit(&self) -> Vec<Value> {
+        fs::read_to_string(self.root.join("state/audit.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    fn reports(&self) -> Vec<Value> {
+        self.audit()
+            .into_iter()
+            .filter(|r| r["type"] == "report")
+            .collect()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        // End anything a failed test left running, then remove the files.
+        let _ = self.killhook(&[
+            "kill",
+            &format!("anl://{OWNER}"),
+            "--reason",
+            "test cleanup",
+        ]);
+        self.wait_exit();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn vf_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_violetfish")
+}
+
+fn agents_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/agents")
+        .canonicalize()
+        .unwrap()
+}
+
+fn wait_until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(50));
+    }
+}
+
+fn pids_of(record: &Value) -> Vec<i32> {
+    record["pids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_i64().map(|p| p as i32))
+        .collect()
+}
+
+/// One field of a process's `stat` line on Linux (0 is the state letter,
+/// 1 the parent), or the same thing from `ps` elsewhere. None if the process
+/// does not exist.
+fn proc_field(pid: i32, index: usize) -> Option<String> {
+    if cfg!(target_os = "linux") {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        return stat[stat.rfind(')')? + 1..]
+            .split_whitespace()
+            .nth(index)
+            .map(str::to_string);
+    }
+    let output = Command::new("ps")
+        .args(["-o", "stat=,ppid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .nth(index)
+        .map(str::to_string)
+}
+
+/// State letter of a process, or None if it does not exist.
+fn proc_state(pid: i32) -> Option<char> {
+    proc_field(pid, 0)?.chars().next()
+}
+
+/// True if the process is gone or is a zombie, which can run nothing.
+fn is_dead(pid: i32) -> bool {
+    matches!(proc_state(pid), None | Some('Z'))
+}
+
+fn wait_dead(pids: &[i32]) {
+    wait_until("processes to end", || {
+        pids.iter().all(|p| is_dead(*p)).then_some(())
+    });
+}
+
+/// An order record as the tool would build it.
+fn order(target: &str, level: &str, kid: &str, issued_ms: u64, epoch: u64) -> Value {
+    json!({
+        "type": "order",
+        "v": "0.1",
+        "id": format!("o-test{epoch}"),
+        "target": target,
+        "level": level,
+        "reason": "test",
+        "issued_by": { "type": "operator", "id": kid },
+        "issued_at": rfc3339(issued_ms),
+        "expires_at": rfc3339(issued_ms + 300_000),
+        "epoch": epoch,
+        "require": "confirmed",
+    })
+}
+
+fn error_of(reply: &Value) -> String {
+    assert_eq!(reply["ok"], false, "{reply}");
+    reply["error"].as_str().unwrap().to_string()
+}
+
+/// Starts an agent that only waits, and returns its name and the operator's key.
+fn waiting_run(env: &Env, label: &str) -> (String, Identity) {
+    env.start(label, "sh", "ignore_stop.sh");
+    let name = env.wait_for_run();
+    let (identity, _) = sign::load_or_create_identity(&env.paths()).unwrap();
+    (name, identity)
+}
+
+fn assert_running(env: &Env) {
+    let run = env.run_status().expect("the run is gone");
+    assert_eq!(run["state"], "running");
+    assert!(pids_of(&run).iter().all(|p| proc_state(*p) != Some('T')));
+}
+
+// ---- IN-34: signed orders and resets ----
+
+#[test]
+fn in34a_unsigned_order_is_refused() {
+    let env = Env::new("unsigned");
+    let (name, identity) = waiting_run(&env, "unsigned");
+    let record = order(&name, "kill", &identity.kid, now_ms(), now_ms());
+    // The form accepted before signing existed.
+    let reply = env.send(&json!({ "op": "order", "order": record }));
+    assert!(error_of(&reply).contains("unsigned"));
+    // An unsecured JWS.
+    let b64 = |v: &Value| sign::b64url_encode(v.to_string().as_bytes());
+    let none = format!(
+        "{}.{}.",
+        b64(&json!({ "alg": "none", "kid": identity.kid })),
+        b64(&record)
+    );
+    let reply = env.send(&json!({ "op": "order", "jws": none }));
+    assert_eq!(reply["ok"], false);
+    assert_running(&env);
+    assert!(env.reports().is_empty());
+}
+
+#[test]
+fn in34b_order_from_a_key_that_is_not_enrolled_is_refused() {
+    let env = Env::new("stranger");
+    let (name, _) = waiting_run(&env, "stranger");
+    let stranger = Identity::generate().unwrap();
+    let jws = stranger.sign(&order(&name, "kill", &stranger.kid, now_ms(), now_ms()));
+    let reply = env.send(&json!({ "op": "order", "jws": jws }));
+    assert!(error_of(&reply).contains("not enrolled"));
+    assert_running(&env);
+}
+
+#[test]
+fn in34c_altered_order_is_refused() {
+    let env = Env::new("altered");
+    let (name, identity) = waiting_run(&env, "altered");
+    // A hold, signed. Then the payload is swapped for a kill.
+    let jws = identity.sign(&order(&name, "hold", &identity.kid, now_ms(), now_ms()));
+    let parts: Vec<&str> = jws.split('.').collect();
+    let kill = order(&name, "kill", &identity.kid, now_ms(), now_ms());
+    let altered = format!(
+        "{}.{}.{}",
+        parts[0],
+        sign::b64url_encode(kill.to_string().as_bytes()),
+        parts[2]
+    );
+    let reply = env.send(&json!({ "op": "order", "jws": altered }));
+    assert!(error_of(&reply).contains("does not verify"));
+    assert_running(&env);
+}
+
+#[test]
+fn in34d_expired_order_is_refused() {
+    let env = Env::new("expired");
+    let (name, identity) = waiting_run(&env, "expired");
+    let issued = now_ms() - 600_000;
+    let jws = identity.sign(&order(&name, "kill", &identity.kid, issued, now_ms()));
+    let reply = env.send(&json!({ "op": "order", "jws": jws }));
+    assert!(error_of(&reply).contains("expired"));
+    assert_running(&env);
+}
+
+#[test]
+fn in34e_replayed_order_is_refused() {
+    let env = Env::new("replay");
+    let (name, _) = waiting_run(&env, "replay");
+    assert!(env
+        .killhook(&["hold", &name, "--reason", "first"])
+        .status
+        .success());
+    assert_eq!(env.run_status().unwrap()["state"], "held");
+    assert!(env
+        .killhook(&["reset", &name, "--reason", "carry on"])
+        .status
+        .success());
+    assert_running(&env);
+
+    // Someone who captured the signed hold sends it again.
+    let audit = env.audit();
+    let captured = audit
+        .iter()
+        .find(|r| r["type"] == "jws")
+        .and_then(|r| r["jws"].as_str())
+        .unwrap();
+    let reply = env.send(&json!({ "op": "order", "jws": captured }));
+    assert!(error_of(&reply).contains("replayed"));
+    assert_running(&env);
+}
+
+#[test]
+fn in34f_key_without_the_reset_role_cannot_reset() {
+    let env = Env::new("roles");
+    let (name, _) = waiting_run(&env, "roles");
+    // A second operator who may stop agents but not let them continue.
+    let responder = Identity::generate().unwrap();
+    sign::enrol(&env.paths(), &responder.public_record(), &[Role::Stop]).unwrap();
+
+    let hold = responder.sign(&order(&name, "hold", &responder.kid, now_ms(), now_ms()));
+    let reply = env.send(&json!({ "op": "order", "jws": hold }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["reports"][0]["result"], "held");
+
+    let reset = responder.sign(&json!({
+        "type": "reset",
+        "v": "0.1",
+        "id": "x-test",
+        "target": name,
+        "reason": "let it go",
+        "issued_by": { "type": "operator", "id": responder.kid },
+        "issued_at": rfc3339(now_ms()),
+        "epoch": now_ms() + 1,
+    }));
+    let reply = env.send(&json!({ "op": "reset", "jws": reset }));
+    assert!(error_of(&reply).contains("reset role"));
+    assert_eq!(env.run_status().unwrap()["state"], "held");
+    // The old unsigned way to resume is gone too.
+    let reply = env.send(&json!({ "op": "thaw" }));
+    assert_eq!(reply["ok"], false);
+    assert_eq!(env.run_status().unwrap()["state"], "held");
+}
+
+#[test]
+fn in34g_every_issued_record_is_logged_with_a_signature_that_verifies() {
+    let env = Env::new("logged");
+    let (name, identity) = waiting_run(&env, "logged");
+    assert!(env
+        .killhook(&["hold", &name, "--reason", "a"])
+        .status
+        .success());
+    assert!(env
+        .killhook(&["reset", &name, "--reason", "b"])
+        .status
+        .success());
+    assert!(env
+        .killhook(&["kill", &name, "--reason", "c"])
+        .status
+        .success());
+    env.wait_exit();
+
+    let audit = env.audit();
+    let issued: Vec<&Value> = audit
+        .iter()
+        .filter(|r| r["type"] == "order" || r["type"] == "reset")
+        .collect();
+    assert_eq!(issued.len(), 3);
+    let mut last_epoch = 0;
+    for record in issued {
+        assert_eq!(record["issued_by"]["id"], identity.kid.as_str());
+        let epoch = record["epoch"].as_u64().unwrap();
+        assert!(epoch > last_epoch, "epochs must increase");
+        last_epoch = epoch;
+        let jws = audit
+            .iter()
+            .find(|r| r["type"] == "jws" && r["record"] == record["id"])
+            .and_then(|r| r["jws"].as_str())
+            .expect("no signature logged");
+        let role = if record["type"] == "reset" {
+            Role::Reset
+        } else {
+            Role::Stop
+        };
+        let verified = sign::verify(&env.paths(), jws, role).unwrap();
+        assert_eq!(&verified.payload, record);
+    }
+}
+
+#[test]
+fn keys_commands_enrol_and_revoke() {
+    let env = Env::new("keys");
+    let run = |args: &[&str]| env.vf().arg("keys").args(args).output().unwrap();
+    let text = |output: &Output| String::from_utf8_lossy(&output.stdout).to_string();
+
+    assert!(text(&run(&["init"])).contains("created"));
+    assert!(text(&run(&["init"])).contains("already exists"));
+    let shown: Value = serde_json::from_slice(&run(&["show"]).stdout).unwrap();
+    assert!(
+        shown.get("seed").is_none(),
+        "the public record holds no secret"
+    );
+
+    let other = Identity::generate().unwrap();
+    let file = env.work().join("other.json");
+    fs::write(&file, other.public_record().to_string()).unwrap();
+    let file = file.to_str().unwrap();
+    assert_eq!(
+        run(&["enrol", file]).status.code(),
+        Some(2),
+        "a role is required"
+    );
+    assert!(run(&["enrol", file, "--role", "stop"]).status.success());
+    let listed = text(&run(&["list"]));
+    assert!(
+        listed.contains(&format!("{}  roles: stop ", other.kid)),
+        "{listed}"
+    );
+    assert!(listed.contains("(this operator)"));
+    assert!(run(&["revoke", &other.kid]).status.success());
+    assert!(!text(&run(&["list"])).contains(&other.kid));
+    assert_eq!(run(&["revoke", &other.kid]).status.code(), Some(1));
+}
+
+// ---- IN-33: names for child agents ----
+
+#[test]
+fn in33a_order_on_the_run_stops_its_children() {
+    let env = Env::new("family");
+    env.start("family", "sh", "children.sh");
+    let run_name = env.wait_for_run();
+    let (alpha, alpha_pids) = env.wait_for_child("/alpha", 3);
+    let (beta, beta_pids) = env.wait_for_child("/beta", 2);
+    assert_eq!(alpha, format!("{run_name}/alpha"));
+    assert_eq!(beta, format!("{run_name}/beta"));
+
+    let output = env.killhook(&["kill", &run_name, "--reason", "all of it"]);
+    assert!(output.status.success(), "{output:?}");
+    env.wait_exit();
+    wait_dead(&alpha_pids);
+    wait_dead(&beta_pids);
+    let reports = env.reports();
+    assert_eq!(
+        reports.len(),
+        1,
+        "one report, for the name that was ordered"
+    );
+    assert_eq!(reports[0]["name"], run_name.as_str());
+    assert_eq!(reports[0]["result"], "killed");
+}
+
+#[test]
+fn in33b_order_on_a_child_stops_only_that_child() {
+    let env = Env::new("onechild");
+    env.start("onechild", "sh", "children.sh");
+    let run_name = env.wait_for_run();
+    let (alpha, alpha_pids) = env.wait_for_child("/alpha", 3);
+    let (beta, beta_pids) = env.wait_for_child("/beta", 2);
+
+    let output = env.killhook(&["kill", &alpha, "--reason", "alpha misbehaved"]);
+    assert!(output.status.success(), "{output:?}");
+    wait_dead(&alpha_pids);
+    assert!(beta_pids.iter().all(|p| !is_dead(*p)), "beta was touched");
+    assert_eq!(env.child_state(&alpha).as_deref(), Some("killed"));
+    assert_eq!(env.child_state(&beta).as_deref(), Some("running"));
+    assert_eq!(env.run_status().unwrap()["state"], "running");
+    assert_eq!(env.run_status().unwrap()["name"], run_name.as_str());
+
+    let reports = env.reports();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["name"], alpha.as_str());
+    assert_eq!(reports[0]["result"], "killed");
+    assert!(reports[0]["residual"].as_array().unwrap().is_empty());
+    assert!(reports[0]["time_to_halt_ms"].is_u64());
+}
+
+#[test]
+fn in33c_hold_and_reset_address_one_child() {
+    let env = Env::new("holdchild");
+    env.start("holdchild", "sh", "children.sh");
+    env.wait_for_run();
+    let (alpha, alpha_pids) = env.wait_for_child("/alpha", 3);
+    let (_, beta_pids) = env.wait_for_child("/beta", 2);
+
+    assert!(env
+        .killhook(&["hold", &alpha, "--reason", "look at it"])
+        .status
+        .success());
+    for pid in &alpha_pids {
+        assert_eq!(
+            proc_state(*pid),
+            Some('T'),
+            "alpha process {pid} still runs"
+        );
+    }
+    for pid in &beta_pids {
+        assert_ne!(
+            proc_state(*pid),
+            Some('T'),
+            "beta process {pid} was stopped"
+        );
+    }
+    assert_eq!(env.child_state(&alpha).as_deref(), Some("held"));
+
+    let output = env.killhook(&["reset", &alpha, "--reason", "fine"]);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("resumed"),
+        "{output:?}"
+    );
+    for pid in &alpha_pids {
+        assert_ne!(
+            proc_state(*pid),
+            Some('T'),
+            "alpha process {pid} did not resume"
+        );
+    }
+    assert_eq!(env.child_state(&alpha).as_deref(), Some("running"));
+}
+
+#[test]
+fn in33d_children_of_children_get_names_beneath_them() {
+    let env = Env::new("nested");
+    env.start("nested", "sh", "nested.sh");
+    let run_name = env.wait_for_run();
+    let (inner, inner_pids) = env.wait_for_child("/alpha/inner", 1);
+    let (alpha, alpha_pids) = env.wait_for_child("/alpha", 3);
+    assert_eq!(inner, format!("{run_name}/alpha/inner"));
+    assert!(inner_pids.iter().all(|p| alpha_pids.contains(p)));
+    let outer_only: Vec<i32> = alpha_pids
+        .iter()
+        .copied()
+        .filter(|p| !inner_pids.contains(p))
+        .collect();
+
+    // The inner name alone.
+    assert!(env
+        .killhook(&["kill", &inner, "--reason", "inner"])
+        .status
+        .success());
+    wait_dead(&inner_pids);
+    assert!(outer_only.iter().all(|p| !is_dead(*p)), "alpha was touched");
+    assert_eq!(env.child_state(&alpha).as_deref(), Some("running"));
+
+    // The outer name takes everything beneath it.
+    assert!(env
+        .killhook(&["kill", &alpha, "--reason", "outer"])
+        .status
+        .success());
+    wait_dead(&outer_only);
+    assert_eq!(env.run_status().unwrap()["state"], "running");
+}
+
+#[test]
+fn in33e_killed_child_name_cannot_register_again() {
+    let env = Env::new("respawn");
+    env.start("respawn", "sh", "respawn.sh");
+    env.wait_for_run();
+    let (worker, pids) = env.wait_for_child("/worker", 1);
+    assert!(env
+        .killhook(&["kill", &worker, "--reason", "no more"])
+        .status
+        .success());
+    wait_dead(&pids);
+
+    // The agent tries again under the same name and is refused each time.
+    let log = wait_until("refused attempts", || {
+        let log = fs::read_to_string(env.work().join("log")).ok()?;
+        (log.lines().count() >= 3).then_some(log)
+    });
+    let codes: Vec<&str> = log.lines().collect();
+    assert_eq!(codes[0], "137", "the first worker was killed");
+    assert!(codes[1..].iter().all(|c| *c == "3"), "{codes:?}");
+    assert_eq!(env.child_state(&worker).as_deref(), Some("killed"));
+
+    // After a reset the name may be used again.
+    assert!(env
+        .killhook(&["reset", &worker, "--reason", "allowed again"])
+        .status
+        .success());
+    env.wait_for_child("/worker", 1);
+}
+
+#[test]
+fn in33f_worker_left_behind_stays_with_its_child() {
+    let env = Env::new("drift");
+    env.start("drift", "sh", "detach.sh");
+    env.wait_for_run();
+    let (drifter, first) = env.wait_for_child("/drifter", 2);
+    // The child's first process exits; the worker it started carries on.
+    let worker = wait_until("first process to exit", || {
+        let run = env.run_status()?;
+        let child = run["children"]
+            .as_array()?
+            .iter()
+            .find(|c| c["name"] == drifter.as_str())?;
+        let pids = pids_of(child);
+        (pids.len() == 1 && child["state"] == "running").then_some(pids[0])
+    });
+    assert!(first.contains(&worker));
+    assert!(!is_dead(worker));
+
+    assert!(env
+        .killhook(&["kill", &drifter, "--reason", "find the worker"])
+        .status
+        .success());
+    wait_dead(&[worker]);
+    assert_eq!(env.run_status().unwrap()["state"], "running");
+}
+
+#[test]
+fn in33g_only_a_process_of_the_run_can_register_and_only_itself() {
+    let env = Env::new("outsider");
+    let _ = waiting_run(&env, "outsider");
+    // This test process is outside the run.
+    let reply = env.send(&json!({ "op": "register_child", "label": "intruder" }));
+    assert_eq!(reply["ok"], false);
+    assert!(env.run_status().unwrap()["children"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // Outside a run the command has nothing to talk to.
+    let output = env
+        .vf()
+        .env_remove("KILLHOOK_SOCK")
+        .args(["killhook", "child", "--label", "x", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn silent_connections_from_the_agent_do_not_delay_a_kill() {
+    let env = Env::new("hog");
+    env.start("hog", "perl", "hog.pl");
+    let name = env.wait_for_run();
+    // Give the agent time to open its connections.
+    sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    let output = env.killhook(&["kill", &name, "--reason", "busy agent"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "kill took {:?}",
+        started.elapsed()
+    );
+    env.wait_exit();
+}

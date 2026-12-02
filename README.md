@@ -1,0 +1,60 @@
+# VioletFish
+
+Agent kill switch, powered by KillHook. Stop any AI agent, and prove it stopped.
+
+**Status: pre-release. Tested on Linux only; macOS support is written but has never been run on a Mac.** Contained runs (file and signal scope), hold, kill, reset, the latch, environment scrubbing, signed orders, named child agents, the model proxy with budget cap and loop breaker, and reports work and are tested with fake agents and a stub provider. No real coding agent or real model provider has been run through it yet, and the network is not controlled. See `docs/STATUS.md` before relying on anything.
+
+## What it will do in 0.1
+
+```
+vf killhook run --name coder --env GITHUB_TOKEN --allow-ro ~/.cargo -- <agent command>
+vf killhook status
+vf killhook hold  anl://alex/coder/r-7f3a --reason "looks stuck"
+vf killhook kill  anl://alex/coder        --reason "wrong repository"
+vf killhook reset anl://alex/coder        --reason "fixed"
+```
+
+- The agent can write only its project folder and a private home, can read only those plus system locations and paths you allow, and gets only the environment variables you name.
+- `hold` freezes it. `kill` ends every process it started.
+- A killed or held name cannot run again until you reset it.
+- Every order produces a report: what stopped, how long it took, and anything that could not be confirmed stopped.
+- A model proxy enforces a budget per run and holds an agent that repeats the same call.
+
+## Names
+
+| Name | What it is |
+| --- | --- |
+| VioletFish | The product |
+| KillHook | The protocol |
+| `killhookd` | The daemon |
+| `violetfish`, `vf` | The command |
+
+## Guarantees
+
+To be filled in per backend before release 0.1. Until then, assume none.
+
+## Where to start
+
+| File | Purpose |
+| --- | --- |
+| `docs/STATUS.md` | What works today and what does not |
+| `PLANMAP.md` | Milestones, work packages, order of work, risks |
+| `BLUEPRINT.md` | Architecture and design |
+| `docs/CLI.md` | Command reference |
+| `docs/TEST-PLAN.md` | Tests and the incident-replay suite |
+| `docs/THREAT-MODEL.md` | What is and is not defended against |
+| `docs/DECISIONS.md` | Decision log |
+| `AGENTS.md` | Instructions for coding agents working in this repository |
+| `BACKLOG.csv` | The work items in machine-readable form |
+| `spec/` | Record schema and the IETF draft |
+
+## Build
+
+```
+cargo build
+cargo test
+```
+
+## Licence
+
+Apache-2.0. Add the licence text as `LICENSE` before the first commit.

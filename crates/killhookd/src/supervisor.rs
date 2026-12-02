@@ -1,0 +1,1137 @@
+//! The per-run supervisor.
+//!
+//! One supervisor process owns one run. It starts the agent, keeps every
+//! descendant beneath itself, accepts orders on a private socket, and reports
+//! what it observed. The agent is never asked to stop.
+
+use crate::audit;
+use crate::latch::{self, Latch};
+use crate::names;
+use crate::paths::Paths;
+use crate::procs::{self, Proc};
+use crate::proxy::{self, Proxy, Trip};
+use crate::scope::{self, FileScope};
+use crate::sign::{self, Role};
+use crate::track::{Mode, Tracker};
+use crate::util::{now_ms, now_rfc3339, parse_rfc3339, rfc3339};
+use killhook_proto::{covers, Level, NameState, PROTOCOL_VERSION};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long a kill may take before anything still alive is reported as residual.
+const KILL_WINDOW: Duration = Duration::from_secs(5);
+/// How long a hold may take to bring every process to a stop.
+const HOLD_WINDOW: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_millis(10);
+/// How often the processes of registered children are re-read.
+const MEMBERSHIP_POLL: Duration = Duration::from_millis(25);
+/// How often the process table is re-read where the supervisor has to watch
+/// for processes that detach. Each reading starts a `ps`.
+const OBSERVED_POLL: Duration = Duration::from_millis(50);
+/// Most children one run may register.
+const MAX_CHILDREN: usize = 1024;
+/// Most connections from inside the run served at once.
+const MAX_INSIDERS: usize = 8;
+
+/// Everything the supervisor needs to start a run.
+#[derive(Debug, Clone)]
+pub struct RunSpec {
+    pub name: String,
+    pub run_id: String,
+    pub workspace: PathBuf,
+    pub command: Vec<String>,
+    /// File scope for a contained run. `None` runs in Observed mode.
+    pub scope: Option<FileScope>,
+    /// Model proxy settings. `None` runs without a proxy.
+    pub proxy: Option<proxy::Config>,
+    /// Track processes by watching the process table even where the kernel
+    /// could keep them beneath the supervisor. For testing that path.
+    pub observe_processes: bool,
+}
+
+impl RunSpec {
+    /// "contained" when a file scope is enforced, otherwise "observed".
+    pub fn containment(&self) -> &'static str {
+        if self.scope.is_some() {
+            "contained"
+        } else {
+            "observed"
+        }
+    }
+}
+
+/// A child agent registered beneath the run, with a name of its own.
+struct Child {
+    name: String,
+    /// The process that registered; the root of the child's subtree.
+    root: i32,
+    /// The root and every descendant observed so far that is still alive.
+    members: BTreeSet<i32>,
+    state: NameState,
+    /// True once no member is alive.
+    ended: bool,
+}
+
+struct Shared {
+    spec: RunSpec,
+    paths: Paths,
+    primary: i32,
+    started_at: String,
+    /// Knows which processes belong to the run.
+    tracker: Tracker,
+    state: Mutex<NameState>,
+    children: Mutex<Vec<Child>>,
+    /// Held while an order is being applied, so the supervisor does not exit
+    /// before the report is written and sent.
+    op: Mutex<()>,
+    /// Connections from inside the run being served right now.
+    insiders: AtomicUsize,
+    proxy: Option<Proxy>,
+}
+
+/// Makes this process the adopter of orphaned descendants, so that a child
+/// which detaches from its parent stays beneath the supervisor.
+#[cfg(target_os = "linux")]
+fn become_subreaper() -> bool {
+    // SAFETY: prctl with PR_SET_CHILD_SUBREAPER takes integer arguments only.
+    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0 }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn become_subreaper() -> bool {
+    false
+}
+
+const HANDLED_SIGNALS: [i32; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM];
+
+fn set_signals(disposition: libc::sighandler_t) {
+    for sig in HANDLED_SIGNALS {
+        // SAFETY: setting a signal to SIG_IGN or SIG_DFL is async-signal-safe.
+        unsafe {
+            libc::signal(sig, disposition);
+        }
+    }
+}
+
+fn write_run_record(shared: &Shared) {
+    let state = *shared.state.lock().unwrap();
+    let record = json!({
+        "name": shared.spec.name,
+        "run_id": shared.spec.run_id,
+        "supervisor_pid": std::process::id(),
+        "primary_pid": shared.primary,
+        "state": state.as_str(),
+        "started_at": shared.started_at,
+        "workspace": shared.spec.workspace,
+        "command": shared.spec.command,
+        "containment": shared.spec.containment(),
+        "tracking": shared.tracker.mode().as_str(),
+        "socket": shared.paths.run_socket(&shared.spec.run_id),
+    });
+    let target = shared.paths.run_record(&shared.spec.run_id);
+    let tmp = target.with_extension("tmp");
+    if fs::write(&tmp, record.to_string()).is_ok() {
+        let _ = fs::rename(tmp, target);
+    }
+}
+
+fn reporter() -> String {
+    format!("killhookd@pid:{}", std::process::id())
+}
+
+fn item(pid: i32, stage: &str) -> Value {
+    json!({
+        "item": "location",
+        "ref": format!("pid:{pid}"),
+        "kind": "process",
+        "stage": stage,
+        "at": now_rfc3339(),
+    })
+}
+
+/// Brings each child's member set up to date from one reading of the process
+/// table: members that are gone are dropped, and every live process whose
+/// parent is a member becomes a member.
+///
+/// Only processes beneath this supervisor are ever members, so a process
+/// identifier reused outside the run can never be signalled through a child.
+/// Returns the live processes of the run from the same reading.
+fn refresh_children(tracker: &Tracker, children: &mut [Child]) -> Vec<Proc> {
+    let live = tracker.live();
+    let alive: BTreeSet<i32> = live.iter().map(|p| p.pid).collect();
+    for child in children.iter_mut() {
+        child.members.retain(|pid| alive.contains(pid));
+        loop {
+            let before = child.members.len();
+            for proc in &live {
+                if child.members.contains(&proc.ppid) {
+                    child.members.insert(proc.pid);
+                }
+            }
+            if child.members.len() == before {
+                break;
+            }
+        }
+        child.ended = child.members.is_empty();
+    }
+    live
+}
+
+/// The live processes of the named child.
+fn child_procs(shared: &Shared, name: &str) -> Vec<Proc> {
+    let mut children = shared.children.lock().unwrap();
+    let live = refresh_children(&shared.tracker, &mut children);
+    match children.iter().find(|c| c.name == name) {
+        Some(child) => live
+            .into_iter()
+            .filter(|p| child.members.contains(&p.pid))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Stops then kills every selected process until none remains or the window
+/// closes. Returns the processes still alive.
+///
+/// Each pass first stops every process so that none can start another, then
+/// kills them. SIGKILL acts on a stopped process.
+fn kill_tree(select: &dyn Fn() -> Vec<Proc>, window: Duration) -> Vec<Proc> {
+    let deadline = Instant::now() + window;
+    loop {
+        let live = select();
+        if live.is_empty() || Instant::now() >= deadline {
+            return live;
+        }
+        for proc in &live {
+            procs::signal(proc.pid, libc::SIGSTOP);
+        }
+        for proc in &live {
+            procs::signal(proc.pid, libc::SIGKILL);
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// Stops every selected process. Returns the processes not yet stopped when
+/// the window closed.
+fn freeze_tree(select: &dyn Fn() -> Vec<Proc>, window: Duration) -> Vec<Proc> {
+    let deadline = Instant::now() + window;
+    let mut stable = 0;
+    loop {
+        let live = select();
+        let running: Vec<Proc> = live.iter().filter(|p| !p.is_stopped()).copied().collect();
+        for proc in &running {
+            procs::signal(proc.pid, libc::SIGSTOP);
+        }
+        // Require two consecutive passes with nothing running, to catch a
+        // child that was created just before its parent stopped.
+        stable = if running.is_empty() { stable + 1 } else { 0 };
+        if stable >= 2 || Instant::now() >= deadline {
+            return running;
+        }
+        thread::sleep(POLL);
+    }
+}
+
+fn residual_items(left: &[Proc], why: &str) -> Vec<Value> {
+    left.iter()
+        .map(|p| {
+            json!({
+                "item": "location",
+                "ref": format!("pid:{}", p.pid),
+                "kind": "process",
+                "last_state": p.state.to_string(),
+                "why": why,
+            })
+        })
+        .collect()
+}
+
+fn refuse(message: &str) -> Value {
+    json!({ "ok": false, "error": message })
+}
+
+/// Applies a level to the selected processes. Returns the resulting state,
+/// the stage reached and what was left.
+fn enforce(level: Level, select: &dyn Fn() -> Vec<Proc>) -> (NameState, &'static str, Vec<Value>) {
+    let (clean, left) = match level {
+        Level::Kill => (NameState::Killed, kill_tree(select, KILL_WINDOW)),
+        _ => (NameState::Held, freeze_tree(select, HOLD_WINDOW)),
+    };
+    if left.is_empty() {
+        (clean, "confirmed", Vec::new())
+    } else {
+        let result = if level == Level::Kill {
+            NameState::Severed
+        } else {
+            NameState::Held
+        };
+        (result, "applied", residual_items(&left, "window-elapsed"))
+    }
+}
+
+/// The signed fields every order and reset shares, after the checks every
+/// receiver makes: signature, signer's role, shape, and epoch.
+struct Accepted {
+    id: String,
+    target: String,
+    payload: Value,
+}
+
+fn accept(shared: &Shared, request: &Value, kind: &str, role: Role) -> Result<Accepted, String> {
+    let jws = request
+        .get("jws")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("unsigned: a {kind} must arrive as a signed JWS"))?;
+    let verified = sign::verify(&shared.paths, jws, role)?;
+    let payload = verified.payload;
+    let text = |key: &str| payload.get(key).and_then(Value::as_str);
+    if text("type") != Some(kind) || text("v") != Some(PROTOCOL_VERSION) {
+        return Err(format!("not a {kind} of a supported version"));
+    }
+    let (Some(id), Some(target), Some(reason)) = (text("id"), text("target"), text("reason"))
+    else {
+        return Err(format!("{kind} is missing a required member"));
+    };
+    if reason.trim().is_empty() {
+        return Err(format!("{kind} has an empty reason"));
+    }
+    if kind == "order" {
+        let expires = text("expires_at")
+            .and_then(parse_rfc3339)
+            .ok_or("order has no readable expiry")?;
+        if now_ms() > expires {
+            return Err("expired: the order's expiry has passed".to_string());
+        }
+    }
+    let epoch = payload
+        .get("epoch")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("{kind} has no epoch"))?;
+    sign::accept_epoch(&shared.paths, &verified.kid, epoch, id)?;
+    Ok(Accepted {
+        id: id.to_string(),
+        target: target.to_string(),
+        payload,
+    })
+}
+
+/// The registered children an order or reset on `target` addresses: every
+/// child the target covers that is not itself beneath another such child.
+fn addressed(children: &[Child], target: &str) -> Vec<String> {
+    let matched: Vec<&str> = children
+        .iter()
+        .filter(|c| covers(target, &c.name))
+        .map(|c| c.name.as_str())
+        .collect();
+    matched
+        .iter()
+        .filter(|name| {
+            !matched
+                .iter()
+                .any(|other| other != *name && covers(other, name))
+        })
+        .map(|name| name.to_string())
+        .collect()
+}
+
+/// Checks an order and applies it. Returns the reply for the operator.
+fn apply_order(shared: &Shared, request: &Value) -> Value {
+    let order = match accept(shared, request, "order", Role::Stop) {
+        Ok(order) => order,
+        Err(message) => return refuse(&message),
+    };
+    let level = match order.payload["level"].as_str().and_then(Level::parse) {
+        Some(level @ (Level::Kill | Level::Hold)) => level,
+        Some(_) => return refuse("this level is not implemented yet"),
+        None => return refuse("unknown level"),
+    };
+    let issued_ms = order.payload["issued_at"].as_str().and_then(parse_rfc3339);
+    let run_name = shared.spec.name.as_str();
+
+    // (name, root pid, outcome) for each unit the order was applied to.
+    let mut outcomes = Vec::new();
+    if covers(&order.target, run_name) {
+        let outcome = enforce(level, &|| shared.tracker.live_swept());
+        *shared.state.lock().unwrap() = outcome.0;
+        for child in shared.children.lock().unwrap().iter_mut() {
+            if child.state != NameState::Killed {
+                child.state = outcome.0;
+            }
+        }
+        write_run_record(shared);
+        outcomes.push((run_name.to_string(), shared.primary, outcome));
+    } else if covers(run_name, &order.target) {
+        let names = {
+            let mut children = shared.children.lock().unwrap();
+            refresh_children(&shared.tracker, &mut children);
+            children.retain(|c| !(c.ended && c.state == NameState::Running));
+            addressed(&children, &order.target)
+        };
+        for name in names {
+            let outcome = enforce(level, &|| child_procs(shared, &name));
+            let mut children = shared.children.lock().unwrap();
+            let mut root = 0;
+            for child in children.iter_mut().filter(|c| covers(&name, &c.name)) {
+                if child.name == name {
+                    root = child.root;
+                }
+                if child.state != NameState::Killed {
+                    child.state = outcome.0;
+                }
+            }
+            outcomes.push((name, root, outcome));
+        }
+    } else {
+        return refuse("order target does not cover this run");
+    }
+
+    let mut reports = Vec::new();
+    for (name, root, (result, stage, residual)) in outcomes {
+        let mut report = json!({
+            "type": "report",
+            "v": PROTOCOL_VERSION,
+            "order": order.id,
+            "name": name,
+            "items": [item(root, stage)],
+            "residual": residual,
+            "result": result.as_str(),
+            "reported_by": reporter(),
+            "reported_at": now_rfc3339(),
+        });
+        if stage == "confirmed" {
+            if let Some(issued) = issued_ms {
+                report["time_to_halt_ms"] = json!(now_ms().saturating_sub(issued));
+            }
+        }
+        let _ = audit::append(&shared.paths, &report);
+        reports.push(report);
+    }
+    json!({ "ok": true, "reports": reports })
+}
+
+/// Holds the run because one of the supervisor's own rules tripped. The
+/// order is the supervisor's own, so it is logged but carries no signature:
+/// nothing accepts it over a socket.
+fn breaker_hold(shared: &Shared, trip: &Trip) {
+    let _guard = shared.op.lock().unwrap();
+    if *shared.state.lock().unwrap() != NameState::Running {
+        return;
+    }
+    let issued_ms = now_ms();
+    let id = names::new_record_id("o");
+    let run_name = shared.spec.name.as_str();
+    let _ = audit::append(
+        &shared.paths,
+        &json!({
+            "type": "order",
+            "v": PROTOCOL_VERSION,
+            "id": id,
+            "target": run_name,
+            "level": "hold",
+            "reason": trip.reason,
+            "issued_by": { "type": "rule", "id": trip.rule },
+            "issued_at": rfc3339(issued_ms),
+            "expires_at": rfc3339(issued_ms + 300_000),
+            "epoch": issued_ms,
+            "require": "confirmed",
+        }),
+    );
+    // Latched first, so the name stays held even if this process is lost.
+    let _ = latch::set(
+        &shared.paths,
+        &Latch {
+            name: run_name.to_string(),
+            state: NameState::Held,
+            order: id.clone(),
+            reason: trip.reason.clone(),
+            at: rfc3339(issued_ms),
+        },
+    );
+    let (result, stage, residual) = enforce(Level::Hold, &|| shared.tracker.live_swept());
+    *shared.state.lock().unwrap() = result;
+    for child in shared.children.lock().unwrap().iter_mut() {
+        if child.state != NameState::Killed {
+            child.state = result;
+        }
+    }
+    write_run_record(shared);
+    let mut report = json!({
+        "type": "report",
+        "v": PROTOCOL_VERSION,
+        "order": id,
+        "name": run_name,
+        "items": [item(shared.primary, stage)],
+        "residual": residual,
+        "result": result.as_str(),
+        "reported_by": reporter(),
+        "reported_at": now_rfc3339(),
+    });
+    if stage == "confirmed" {
+        report["time_to_halt_ms"] = json!(now_ms().saturating_sub(issued_ms));
+    }
+    let _ = audit::append(&shared.paths, &report);
+    eprintln!(
+        "killhook: {run_name} is held: {} (order {id}). Reset it with: violetfish killhook reset {run_name} --reason <text>",
+        trip.reason
+    );
+}
+
+fn is_latched(shared: &Shared, name: &str) -> bool {
+    // If the latches cannot be read, nothing resumes.
+    !matches!(latch::blocking(&shared.paths, name), Ok(None))
+}
+
+/// Checks a reset and lets held work it covers continue, unless a latch
+/// still covers that work. Starts nothing.
+fn apply_reset(shared: &Shared, request: &Value) -> Value {
+    let reset = match accept(shared, request, "reset", Role::Reset) {
+        Ok(reset) => reset,
+        Err(message) => return refuse(&message),
+    };
+    let run_name = shared.spec.name.as_str();
+    let mut resumed = Vec::new();
+    let mut state = shared.state.lock().unwrap();
+    let mut children = shared.children.lock().unwrap();
+    let live = refresh_children(&shared.tracker, &mut children);
+
+    if covers(&reset.target, run_name) {
+        if *state == NameState::Held && !is_latched(shared, run_name) {
+            for proc in &live {
+                procs::signal(proc.pid, libc::SIGCONT);
+            }
+            *state = NameState::Running;
+            for child in children.iter_mut().filter(|c| c.state == NameState::Held) {
+                child.state = NameState::Running;
+            }
+            if let Some(proxy) = &shared.proxy {
+                proxy.clear();
+            }
+            resumed.push(run_name.to_string());
+        }
+    } else if covers(run_name, &reset.target) {
+        // A held run keeps its children held whatever is reset beneath it.
+        if *state == NameState::Running {
+            for name in addressed(&children, &reset.target) {
+                if is_latched(shared, &name) {
+                    continue;
+                }
+                let mut woke = false;
+                let mut members = BTreeSet::new();
+                for child in children.iter_mut().filter(|c| covers(&name, &c.name)) {
+                    if child.state == NameState::Held {
+                        child.state = NameState::Running;
+                        woke = true;
+                    }
+                    members.extend(child.members.iter().copied());
+                }
+                if woke {
+                    for pid in members {
+                        procs::signal(pid, libc::SIGCONT);
+                    }
+                    resumed.push(name);
+                }
+            }
+        }
+    } else {
+        return refuse("reset target does not cover this run");
+    }
+    drop(children);
+    drop(state);
+    write_run_record(shared);
+    let _ = audit::append(
+        &shared.paths,
+        &json!({
+            "type": "resumed",
+            "reset": reset.id,
+            "names": resumed,
+            "at": now_rfc3339(),
+        }),
+    );
+    json!({ "ok": true, "resumed": resumed })
+}
+
+/// Gives the calling process a name beneath the run, or beneath the child it
+/// already belongs to. The caller is identified by the kernel, not by what it
+/// says, so a process can only ever register itself.
+fn register_child(shared: &Shared, peer: i32, request: &Value) -> Value {
+    let Some(label) = request.get("label").and_then(Value::as_str) else {
+        return refuse("register_child needs a label");
+    };
+    if *shared.state.lock().unwrap() != NameState::Running {
+        return refuse("the run is not running");
+    }
+    let mut children = shared.children.lock().unwrap();
+    let live = refresh_children(&shared.tracker, &mut children);
+    if !live.iter().any(|p| p.pid == peer) {
+        return refuse("caller is not a live process of this run");
+    }
+    // The parent is the deepest child the caller already belongs to.
+    let parent = children
+        .iter()
+        .filter(|c| c.members.contains(&peer))
+        .max_by_key(|c| c.name.len());
+    let parent_name = match parent {
+        Some(parent) if parent.state != NameState::Running => {
+            return refuse("the parent agent is not running")
+        }
+        Some(parent) => parent.name.clone(),
+        None => shared.spec.name.clone(),
+    };
+    let name = format!("{parent_name}/{label}");
+    if !killhook_proto::is_anl_name(&name) {
+        return refuse("label is not a valid name segment");
+    }
+    match latch::blocking(&shared.paths, &name) {
+        Ok(None) => {}
+        Ok(Some(latch)) => {
+            return json!({
+                "ok": false,
+                "latched": true,
+                "error": format!(
+                    "{} is {} (order {}, reason: {})",
+                    latch.name, latch.state.as_str(), latch.order, latch.reason
+                ),
+            })
+        }
+        Err(_) => return refuse("latches cannot be read"),
+    }
+    if let Some(existing) = children.iter().position(|c| c.name == name) {
+        if !children[existing].ended {
+            return refuse("that name is in use by a live child");
+        }
+        children.remove(existing);
+    }
+    if children.len() >= MAX_CHILDREN {
+        return refuse("too many children registered");
+    }
+    children.push(Child {
+        name: name.clone(),
+        root: peer,
+        members: BTreeSet::from([peer]),
+        state: NameState::Running,
+        ended: false,
+    });
+    drop(children);
+    let _ = audit::append(
+        &shared.paths,
+        &json!({
+            "type": "child_registered",
+            "name": name,
+            "parent": parent_name,
+            "pid": peer,
+            "at": now_rfc3339(),
+        }),
+    );
+    json!({ "ok": true, "name": name })
+}
+
+fn status(shared: &Shared) -> Value {
+    // Lock order everywhere: state before children.
+    let state = *shared.state.lock().unwrap();
+    let mut children = shared.children.lock().unwrap();
+    let live = refresh_children(&shared.tracker, &mut children);
+    let pids: Vec<i32> = live.iter().map(|p| p.pid).collect();
+    let children: Vec<Value> = children
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name,
+                "state": if c.ended && c.state == NameState::Running { "ended" } else { c.state.as_str() },
+                "root_pid": c.root,
+                "pids": c.members,
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "status": {
+            "name": shared.spec.name,
+            "run_id": shared.spec.run_id,
+            "state": state.as_str(),
+            "primary_pid": shared.primary,
+            "pids": pids,
+            "children": children,
+            "model": shared.proxy.as_ref().map(Proxy::stats),
+            "started_at": shared.started_at,
+            "containment": shared.spec.containment(),
+            "tracking": shared.tracker.mode().as_str(),
+        }
+    })
+}
+
+/// The process at the other end of the connection, as the kernel reports it.
+#[cfg(target_os = "linux")]
+fn peer_pid(stream: &UnixStream) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: cred and len describe a valid buffer of the size passed.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0 && cred.pid > 0).then_some(cred.pid)
+}
+
+#[cfg(target_os = "macos")]
+fn peer_pid(stream: &UnixStream) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: pid and len describe a valid buffer of the size passed.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0 && pid > 0).then_some(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peer_pid(_stream: &UnixStream) -> Option<i32> {
+    None
+}
+
+/// Where a connection comes from.
+enum Peer {
+    /// A process outside the run: the operator's tool.
+    Operator,
+    /// A process of the run. It may register itself as a child, nothing else.
+    Inside(i32),
+    /// Could not be identified, so it is given nothing.
+    Unknown,
+}
+
+fn classify(shared: &Shared, stream: &UnixStream) -> Peer {
+    match peer_pid(stream) {
+        Some(pid) => {
+            if shared.tracker.live().iter().any(|p| p.pid == pid) {
+                Peer::Inside(pid)
+            } else {
+                Peer::Operator
+            }
+        }
+        None => Peer::Unknown,
+    }
+}
+
+fn read_request(stream: UnixStream, timeout: Duration) -> Option<Result<Value, ()>> {
+    let _ = stream.set_read_timeout(Some(timeout));
+    let mut line = String::new();
+    // A request is one short line. Refuse to buffer more than that.
+    let mut reader = BufReader::new(stream.take(64 * 1024));
+    reader.read_line(&mut line).ok()?;
+    Some(serde_json::from_str::<Value>(&line).map_err(|_| ()))
+}
+
+fn handle(shared: &Shared, stream: UnixStream) {
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut send = |reply: Value| {
+        let _ = writeln!(writer, "{reply}");
+        let _ = writer.flush();
+    };
+    match classify(shared, &stream) {
+        Peer::Unknown => send(refuse("the caller could not be identified")),
+        Peer::Inside(pid) => {
+            // The agent gets little time and few connections, so it cannot
+            // keep the supervisor busy.
+            if shared.insiders.fetch_add(1, Ordering::SeqCst) < MAX_INSIDERS {
+                match read_request(stream, Duration::from_secs(1)) {
+                    Some(Ok(request)) => {
+                        let reply = match request.get("op").and_then(Value::as_str) {
+                            Some("register_child") => {
+                                let _guard = shared.op.lock().unwrap();
+                                register_child(shared, pid, &request)
+                            }
+                            _ => refuse("requests from inside the run are refused"),
+                        };
+                        send(reply);
+                    }
+                    Some(Err(())) => send(refuse("request is not valid JSON")),
+                    None => {}
+                }
+            }
+            shared.insiders.fetch_sub(1, Ordering::SeqCst);
+        }
+        Peer::Operator => {
+            let request = match read_request(stream, Duration::from_secs(5)) {
+                Some(Ok(request)) => request,
+                Some(Err(())) => return send(refuse("request is not valid JSON")),
+                None => return,
+            };
+            let op = request.get("op").and_then(Value::as_str);
+            // Orders and resets hold the lock until the reply has been sent,
+            // so the supervisor cannot exit between applying and reporting.
+            let _guard = matches!(op, Some("order" | "reset")).then(|| shared.op.lock().unwrap());
+            send(match op {
+                Some("order") => apply_order(shared, &request),
+                Some("reset") => apply_reset(shared, &request),
+                Some("status") => status(shared),
+                _ => refuse("unknown operation"),
+            });
+        }
+    }
+}
+
+/// Waits for the primary process, reaping every other child on the way.
+/// Returns the primary's exit status in shell convention.
+fn wait_for_primary(primary: i32, adopting: bool) -> i32 {
+    // An adopting supervisor collects every orphan handed to it. Otherwise
+    // it waits for the agent alone, and leaves its own helper processes to
+    // the code that started them.
+    let which = if adopting { -1 } else { primary };
+    loop {
+        let mut status = 0;
+        // SAFETY: status points to a valid integer.
+        let pid = unsafe { libc::waitpid(which, &mut status, libc::WNOHANG) };
+        if pid == primary {
+            return if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else if libc::WIFSIGNALED(status) {
+                128 + libc::WTERMSIG(status)
+            } else {
+                1
+            };
+        }
+        if pid <= 0 {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Collects the exit status of every remaining child so that none is left as
+/// a zombie when the supervisor exits. Stops when there are no children or
+/// the window closes.
+fn reap_children(window: Duration) {
+    let deadline = Instant::now() + window;
+    loop {
+        let mut status = 0;
+        // SAFETY: status points to a valid integer.
+        let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        if pid < 0 || Instant::now() >= deadline {
+            return;
+        }
+        if pid == 0 {
+            thread::sleep(POLL);
+        }
+    }
+}
+
+/// Runs the supervisor. Returns the exit status to use.
+pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
+    if let Err(e) = paths.ensure() {
+        eprintln!("killhookd: cannot prepare state directory: {e}");
+        return 1;
+    }
+    let socket = paths.run_socket(&spec.run_id);
+    let _ = fs::remove_file(&socket);
+    let listener = match UnixListener::bind(&socket) {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!(
+                "killhookd: cannot open control socket {}: {e}",
+                socket.display()
+            );
+            return 1;
+        }
+    };
+    let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600));
+
+    let mode = if !spec.observe_processes && become_subreaper() {
+        Mode::Subreaper
+    } else {
+        Mode::Observed
+    };
+    let tracker = Tracker::new(mode, &spec.run_id);
+
+    // The supervisor must outlive terminal signals aimed at the agent.
+    set_signals(libc::SIG_IGN);
+
+    // Build the file scope now, while this process has a single thread, and
+    // enforce it in the child just before the agent starts.
+    let mut prepared = match &spec.scope {
+        Some(file_scope) => match scope::prepare(file_scope) {
+            Ok(prepared) => Some(prepared),
+            Err(message) => {
+                eprintln!("killhookd: {message}");
+                let _ = fs::remove_file(&socket);
+                return 1;
+            }
+        },
+        None => None,
+    };
+
+    // The proxy has to be listening before the agent starts, because the
+    // agent's environment carries its address.
+    let (proxy, trips) = match spec.proxy.clone().map(Proxy::start) {
+        Some(Ok((proxy, trips))) => (Some(proxy), Some(trips)),
+        Some(Err(e)) => {
+            eprintln!("killhookd: cannot start the model proxy: {e}");
+            let _ = fs::remove_file(&socket);
+            return 1;
+        }
+        None => (None, None),
+    };
+
+    // Where the scope is enforced by a system tool rather than in this
+    // process, the agent is started through that tool.
+    let argv = match &spec.scope {
+        Some(file_scope) => scope::wrap(file_scope, &spec.command),
+        None => spec.command.clone(),
+    };
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).current_dir(&spec.workspace);
+    let (marker, run_id) = tracker.marker();
+    command.env(marker, run_id);
+    if let Some(proxy) = &proxy {
+        command.envs(proxy.env());
+    }
+    // SAFETY: the closure only resets signal dispositions, which is
+    // async-signal-safe. Ignored signals would otherwise be inherited.
+    unsafe {
+        command.pre_exec(move || {
+            set_signals(libc::SIG_DFL);
+            if let Some(prepared) = prepared.as_mut() {
+                scope::enforce(prepared)?;
+            }
+            Ok(())
+        });
+    }
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("killhookd: cannot start `{}`: {e}", spec.command[0]);
+            let _ = fs::remove_file(&socket);
+            return 127;
+        }
+    };
+    let primary = child.id() as i32;
+    tracker.set_primary(primary);
+    // The child is reaped through waitpid below, not through this handle.
+    std::mem::forget(child);
+
+    let started_ms = now_ms();
+    let shared = Arc::new(Shared {
+        spec,
+        paths,
+        primary,
+        started_at: rfc3339(started_ms),
+        tracker,
+        state: Mutex::new(NameState::Running),
+        children: Mutex::new(Vec::new()),
+        op: Mutex::new(()),
+        insiders: AtomicUsize::new(0),
+        proxy,
+    });
+    if let Some(trips) = trips {
+        let for_breakers = Arc::clone(&shared);
+        thread::spawn(move || {
+            for trip in trips {
+                breaker_hold(&for_breakers, &trip);
+            }
+        });
+    }
+    write_run_record(&shared);
+    let _ = audit::append(
+        &shared.paths,
+        &json!({
+            "type": "run_started",
+            "name": shared.spec.name,
+            "command": shared.spec.command,
+            "containment": shared.spec.containment(),
+            "tracking": mode.as_str(),
+            "at": shared.started_at,
+        }),
+    );
+    eprintln!(
+        "killhook: {} started ({}{})",
+        shared.spec.name,
+        if shared.spec.scope.is_some() {
+            "contained: file and signal scope enforced"
+        } else {
+            "observed mode: no file scope"
+        },
+        match &shared.proxy {
+            Some(proxy) => format!("; model proxy on port {}", proxy.port()),
+            None => String::new(),
+        }
+    );
+
+    let for_listener = Arc::clone(&shared);
+    thread::spawn(move || {
+        // One thread per connection, so a silent client cannot delay an order.
+        for stream in listener.incoming().flatten() {
+            let shared = Arc::clone(&for_listener);
+            thread::spawn(move || handle(&shared, stream));
+        }
+    });
+    let for_monitor = Arc::clone(&shared);
+    thread::spawn(move || loop {
+        let observed = for_monitor.tracker.mode() == Mode::Observed;
+        thread::sleep(if observed {
+            OBSERVED_POLL
+        } else {
+            MEMBERSHIP_POLL
+        });
+        let mut children = for_monitor.children.lock().unwrap();
+        // An observing tracker must keep looking even with no children, or
+        // it would miss processes that detach.
+        if observed || !children.is_empty() {
+            refresh_children(&for_monitor.tracker, &mut children);
+        }
+    });
+
+    let exit = wait_for_primary(primary, shared.tracker.mode() == Mode::Subreaper);
+
+    // Let an order in progress finish and report before cleaning up.
+    let _guard = shared.op.lock().unwrap();
+    let leftovers = kill_tree(&|| shared.tracker.live_swept(), KILL_WINDOW);
+    if shared.tracker.mode() == Mode::Subreaper {
+        reap_children(Duration::from_secs(1));
+    }
+    let final_state = *shared.state.lock().unwrap();
+    let _ = audit::append(
+        &shared.paths,
+        &json!({
+            "type": "run_ended",
+            "name": shared.spec.name,
+            "exit": exit,
+            "state": final_state.as_str(),
+            "leftover_processes": leftovers.len(),
+            "model": shared.proxy.as_ref().map(Proxy::stats),
+            "at": now_rfc3339(),
+        }),
+    );
+    let _ = fs::remove_file(shared.paths.run_record(&shared.spec.run_id));
+    let _ = fs::remove_file(shared.paths.run_socket(&shared.spec.run_id));
+    exit
+}
+
+/// Parses the arguments of `killhookd supervise`.
+pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
+    let mut name = None;
+    let mut run_id = None;
+    let mut workspace = None;
+    let mut state_dir = None;
+    let mut sock_dir = None;
+    let mut file_scope: Option<FileScope> = None;
+    let mut proxy: Option<proxy::Config> = None;
+    let mut observe_processes = false;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        if key == "--" {
+            i += 1;
+            break;
+        }
+        if key == "--observe-processes" {
+            observe_processes = true;
+            i += 1;
+            continue;
+        }
+        if key == "--proxy" {
+            proxy.get_or_insert_with(proxy::Config::default);
+            i += 1;
+            continue;
+        }
+        let value = args
+            .get(i + 1)
+            .ok_or_else(|| format!("{key} needs a value"))?
+            .clone();
+        match key {
+            "--name" => name = Some(value),
+            "--run-id" => run_id = Some(value),
+            "--workspace" => workspace = Some(PathBuf::from(value)),
+            "--state-dir" => state_dir = Some(PathBuf::from(value)),
+            "--sock-dir" => sock_dir = Some(PathBuf::from(value)),
+            "--ro" => file_scope
+                .get_or_insert_with(FileScope::default)
+                .read_only
+                .push(PathBuf::from(value)),
+            "--rw" => file_scope
+                .get_or_insert_with(FileScope::default)
+                .read_write
+                .push(PathBuf::from(value)),
+            "--budget" => {
+                proxy.get_or_insert_with(proxy::Config::default).budget =
+                    Some(proxy::Budget::parse(&value)?)
+            }
+            "--loop-limit" => {
+                let limit: u32 = value
+                    .parse()
+                    .ok()
+                    .filter(|n| *n >= 2)
+                    .ok_or("--loop-limit needs a number of 2 or more")?;
+                proxy.get_or_insert_with(proxy::Config::default).loop_limit = Some(limit)
+            }
+            "--prices" => {
+                proxy.get_or_insert_with(proxy::Config::default).prices =
+                    proxy::load_prices(std::path::Path::new(&value))
+                        .map_err(|e| format!("price table {value}: {e}"))?
+            }
+            "--upstream" => proxy
+                .get_or_insert_with(proxy::Config::default)
+                .upstreams
+                .push(proxy::parse_upstream(&value)?),
+            other => return Err(format!("unknown option {other}")),
+        }
+        i += 2;
+    }
+    if let Some(config) = &proxy {
+        if matches!(config.budget, Some(proxy::Budget::Usd(_))) && config.prices.is_empty() {
+            return Err("a budget in usd needs a price table: --prices <file>".to_string());
+        }
+    }
+    let command: Vec<String> = args[i..].to_vec();
+    if command.is_empty() {
+        return Err("a command is required after --".to_string());
+    }
+    let name = name.ok_or("--name is required")?;
+    if !killhook_proto::is_anl_name(&name) {
+        return Err(format!("`{name}` is not a valid name"));
+    }
+    let paths = Paths::from_dirs(
+        &state_dir.ok_or("--state-dir is required")?,
+        &sock_dir.ok_or("--sock-dir is required")?,
+    );
+    let spec = RunSpec {
+        name,
+        run_id: run_id.ok_or("--run-id is required")?,
+        workspace: workspace.ok_or("--workspace is required")?,
+        command,
+        scope: file_scope.map(|mut scope| {
+            scope.protected = vec![paths.state.clone(), paths.sock.clone()];
+            scope
+        }),
+        proxy,
+        observe_processes,
+    };
+    Ok((paths, spec))
+}

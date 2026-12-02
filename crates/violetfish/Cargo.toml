@@ -1,0 +1,15 @@
+[package]
+name = "violetfish"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VioletFish command-line tool"
+
+[[bin]]
+name = "violetfish"
+path = "src/main.rs"
+
+[dependencies]
+killhook-proto = { path = "../killhook-proto" }
+killhookd = { version = "0.0.1", path = "../killhookd" }
+serde_json = "1.0.154"

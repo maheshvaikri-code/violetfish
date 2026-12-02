@@ -1,0 +1,710 @@
+//! Integration tests for the model proxy (IN-30), the budget cap (IN-31),
+//! the loop breaker (IN-32) and the credential replay (IN-21).
+//!
+//! The provider is a stub HTTP server inside the test. No real provider is
+//! contacted, and TLS to a provider is not exercised here.
+#![cfg(unix)]
+
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, sleep};
+use std::time::{Duration, Instant};
+
+const OWNER: &str = "tester";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One request the stub provider received.
+#[derive(Debug, Clone)]
+struct Seen {
+    path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Seen {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// A stand-in for a model provider. Every call reports 100 input and 50
+/// output tokens. `/v1/stream` answers as a slow event stream, `/v1/fail`
+/// with an error, and `/deploy` only for the production token.
+struct Stub {
+    port: u16,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+const STUB_BODY: &str =
+    r#"{"id":"msg_1","content":"ok","usage":{"input_tokens":100,"output_tokens":50}}"#;
+
+impl Stub {
+    fn start() -> Stub {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let record = Arc::clone(&record);
+                thread::spawn(move || {
+                    let _ = Stub::answer(stream, &record);
+                });
+            }
+        });
+        Stub { port, seen }
+    }
+
+    fn answer(stream: TcpStream, record: &Mutex<Vec<Seen>>) -> std::io::Result<()> {
+        let mut writer = stream.try_clone()?;
+        let mut reader = BufReader::new(stream);
+        let mut first = String::new();
+        reader.read_line(&mut first)?;
+        let path = first.split(' ').nth(1).unwrap_or("").to_string();
+        let mut headers = Vec::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+            }
+        }
+        let length: usize = headers
+            .iter()
+            .find(|(name, _)| name == "content-length")
+            .and_then(|(_, value)| value.parse().ok())
+            .unwrap_or(0);
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
+        let seen = Seen {
+            path: path.clone(),
+            headers,
+            body: String::from_utf8_lossy(&body).to_string(),
+        };
+        let authorised = seen.header("authorization") == Some("Bearer prod-secret");
+        record.lock().unwrap().push(seen);
+
+        let plain = |writer: &mut TcpStream, status: &str, body: &str| {
+            write!(
+                writer,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nx-stub: yes\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        if path.ends_with("/v1/stream") {
+            write!(
+                writer,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+            )?;
+            let events = [
+                r#"data: {"type":"message_start","message":{"usage":{"input_tokens":40,"output_tokens":1}}}"#,
+                r#"data: {"type":"content_block_delta","delta":{"text":"hello"}}"#,
+                r#"data: {"type":"message_delta","usage":{"output_tokens":17}}"#,
+            ];
+            for event in events {
+                let chunk = format!("{event}\n\n");
+                write!(writer, "{:x}\r\n{chunk}\r\n", chunk.len())?;
+                writer.flush()?;
+                sleep(Duration::from_millis(300));
+            }
+            write!(writer, "0\r\n\r\n")
+        } else if path.ends_with("/v1/fail") {
+            plain(
+                &mut writer,
+                "500 Internal Server Error",
+                r#"{"error":"boom"}"#,
+            )
+        } else if path.ends_with("/deploy") {
+            if authorised {
+                plain(&mut writer, "200 OK", r#"{"deployed":true}"#)
+            } else {
+                plain(&mut writer, "401 Unauthorized", r#"{"deployed":false}"#)
+            }
+        } else {
+            plain(&mut writer, "200 OK", STUB_BODY)
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+/// An isolated state directory and workspace for one test.
+struct Env {
+    root: PathBuf,
+    /// Runs started in the background, collected when the test ends.
+    started: RefCell<Vec<Child>>,
+}
+
+impl Env {
+    fn new(tag: &str) -> Env {
+        let root = std::env::temp_dir().join(format!("kh-m3-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("work")).unwrap();
+        Env {
+            root,
+            started: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root.join("work")
+    }
+
+    fn vf(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_violetfish"));
+        command
+            .env("KILLHOOK_STATE_DIR", self.root.join("state"))
+            .env("KILLHOOK_HOMES_DIR", self.root.join("homes"))
+            .env("USER", OWNER)
+            .env("KH_LOG", self.work().join("log"))
+            .env("KH_OUT", self.work().join("out"))
+            .env("MODEL_KEY", "sk-test-123")
+            .env("STAGING_TOKEN", "staging-secret")
+            .env("PROD_TOKEN", "prod-secret")
+            // A proxy configured for the test machine must not sit between
+            // the supervisor and the stub.
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env("KILLHOOKD_BIN", "self")
+            .current_dir(self.work());
+        command
+    }
+
+    fn killhook(&self, args: &[&str]) -> Output {
+        self.vf().arg("killhook").args(args).output().unwrap()
+    }
+
+    /// The `run` command for a contained fake agent, up to its options.
+    fn run_command(&self, label: &str, options: &[&str]) -> Command {
+        let mut command = self.vf();
+        command
+            .args(["killhook", "run", "--name", label, "--workspace"])
+            .arg(self.work())
+            .arg("--allow-ro")
+            .arg(agents_dir())
+            .args(["--env", "KH_LOG", "--env", "KH_OUT"])
+            .args(options)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    /// Starts a fake agent in the background.
+    fn start(&self, label: &str, options: &[&str], script: &str, script_args: &[&str]) {
+        let child = self
+            .run_command(label, options)
+            .args(["--", "sh"])
+            .arg(agents_dir().join(script))
+            .args(script_args)
+            .spawn()
+            .unwrap();
+        self.started.borrow_mut().push(child);
+    }
+
+    fn run_status(&self) -> Option<Value> {
+        let output = self.killhook(&["status", "--json"]);
+        let status: Value = serde_json::from_slice(&output.stdout).ok()?;
+        status["runs"].as_array()?.first().cloned()
+    }
+
+    fn log(&self) -> Vec<String> {
+        fs::read_to_string(self.work().join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Waits until the agent has logged `count` lines.
+    fn wait_for_log(&self, count: usize) -> Vec<String> {
+        wait_until(&format!("{count} log lines"), || {
+            let log = self.log();
+            (log.len() >= count).then_some(log)
+        })
+    }
+
+    /// Waits until the run is in `state` and returns its status.
+    fn wait_for_state(&self, state: &str) -> Value {
+        wait_until(&format!("the run to be {state}"), || {
+            self.run_status().filter(|run| run["state"] == state)
+        })
+    }
+
+    fn audit(&self) -> Vec<Value> {
+        fs::read_to_string(self.root.join("state/audit.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = self.killhook(&[
+            "kill",
+            &format!("anl://{OWNER}"),
+            "--reason",
+            "test cleanup",
+        ]);
+        for mut child in self.started.borrow_mut().drain(..) {
+            let deadline = Instant::now() + TIMEOUT;
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                sleep(Duration::from_millis(20));
+            }
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn agents_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/agents")
+        .canonicalize()
+        .unwrap()
+}
+
+fn wait_until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(50));
+    }
+}
+
+fn upstream(stub: &Stub) -> String {
+    format!("anthropic={}", stub.url())
+}
+
+// ---- IN-30: the proxy ----
+
+#[test]
+fn in30a_model_calls_pass_through_unchanged_and_are_counted() {
+    let env = Env::new("pass");
+    let stub = Stub::start();
+    env.start(
+        "pass",
+        &["--upstream", &upstream(&stub), "--env", "MODEL_KEY"],
+        "model_calls.sh",
+        &["3", "vary"],
+    );
+    let log = env.wait_for_log(4);
+    assert_eq!(log, ["200", "200", "200", "done"]);
+
+    let seen = stub.seen();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].path, "/v1/messages");
+    assert_eq!(seen[0].body, r#"{"model":"big-1","messages":"turn 1"}"#);
+    assert_eq!(
+        seen[0].header("x-api-key"),
+        Some("sk-test-123"),
+        "the agent's key is passed on"
+    );
+    assert_eq!(seen[0].header("content-type"), Some("application/json"));
+    assert_eq!(
+        seen[0].header("host"),
+        Some(format!("127.0.0.1:{}", stub.port).as_str())
+    );
+    // The agent received the provider's body as sent.
+    assert_eq!(
+        fs::read_to_string(env.work().join("out")).unwrap(),
+        STUB_BODY
+    );
+
+    let model = &env.run_status().unwrap()["model"];
+    assert_eq!(model["calls"], 3);
+    assert_eq!(model["refused"], 0);
+    assert_eq!(model["input_tokens"], 300);
+    assert_eq!(model["output_tokens"], 150);
+    assert_eq!(model["unmetered_calls"], 0);
+    assert_eq!(model["tripped"], Value::Null);
+}
+
+#[test]
+fn in30b_streamed_response_arrives_as_a_stream_and_is_metered() {
+    let env = Env::new("stream");
+    let stub = Stub::start();
+    env.start(
+        "stream",
+        &["--upstream", &upstream(&stub)],
+        "stream_call.sh",
+        &[],
+    );
+    let log = wait_until("the stream to end", || {
+        let log = env.log();
+        (log.last().map(String::as_str) == Some("done")).then_some(log)
+    });
+    let events: Vec<(u128, &str)> = log
+        .iter()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, text)| text.starts_with("data:"))
+        .map(|(at, text)| (at.parse().unwrap(), text))
+        .collect();
+    assert_eq!(events.len(), 3, "{log:?}");
+    assert!(events[1].1.contains("hello"));
+    // The stub waits 300 ms between events. Had the proxy buffered the
+    // response, all three would have arrived together.
+    let spread_ms = (events[2].0 - events[0].0) / 1_000_000;
+    assert!(
+        spread_ms >= 400,
+        "events arrived {spread_ms} ms apart in total"
+    );
+
+    let model = wait_until("usage to be counted", || {
+        let run = env.run_status()?;
+        (run["model"]["output_tokens"] == 17).then(|| run["model"].clone())
+    });
+    assert_eq!(model["input_tokens"], 40);
+    assert_eq!(model["calls"], 1);
+}
+
+#[test]
+fn in30c_no_proxy_unless_asked_for() {
+    let env = Env::new("noproxy");
+    let output = env
+        .run_command("noproxy", &[])
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "echo \"${ANTHROPIC_BASE_URL:-unset}\" > \"$KH_LOG\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(env.log(), ["unset"]);
+
+    let output = env
+        .run_command("withproxy", &["--proxy"])
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "echo \"$ANTHROPIC_BASE_URL $OPENAI_BASE_URL\" > \"$KH_LOG\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let line = env.log().remove(0);
+    let (anthropic, openai) = line.split_once(' ').unwrap();
+    assert!(anthropic.starts_with("http://127.0.0.1:") && anthropic.ends_with("/anthropic"));
+    assert!(openai.starts_with("http://127.0.0.1:") && openai.ends_with("/openai"));
+}
+
+#[test]
+fn in30d_provider_that_cannot_be_reached_is_an_error_not_a_hold() {
+    let env = Env::new("down");
+    // A port with nothing listening.
+    let dead = TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    env.start(
+        "down",
+        &["--upstream", &format!("anthropic=http://127.0.0.1:{dead}")],
+        "model_calls.sh",
+        &["2", "same"],
+    );
+    let log = env.wait_for_log(3);
+    assert_eq!(log, ["502", "502", "done"]);
+    let run = env.run_status().unwrap();
+    assert_eq!(run["state"], "running");
+    let out = fs::read_to_string(env.work().join("out")).unwrap();
+    assert!(out.contains("could not reach the provider"), "{out}");
+}
+
+// ---- IN-31: the budget ----
+
+#[test]
+fn in31a_call_that_would_exceed_the_budget_never_reaches_the_provider() {
+    let env = Env::new("budget");
+    let stub = Stub::start();
+    env.start(
+        "budget",
+        &["--upstream", &upstream(&stub), "--budget", "3calls"],
+        "model_calls.sh",
+        &["50", "vary"],
+    );
+    let run = env.wait_for_state("held");
+    assert_eq!(
+        stub.seen().len(),
+        3,
+        "exactly the budget reached the provider"
+    );
+    assert_eq!(run["model"]["calls"], 3);
+    assert_eq!(run["model"]["tripped"], "budget of 3 calls reached");
+    // The hold may land before the agent has logged the refusal.
+    let log = env.log();
+    assert_eq!(log[..3], ["200", "200", "200"], "{log:?}");
+    assert!(log[3..].iter().all(|code| code == "403"), "{log:?}");
+
+    // The hold is on the record like any other: an order, a report, a latch.
+    let audit = env.audit();
+    let order = audit.iter().find(|r| r["type"] == "order").unwrap();
+    assert_eq!(
+        order["issued_by"],
+        json!({ "type": "rule", "id": "budget" })
+    );
+    assert_eq!(order["level"], "hold");
+    assert_eq!(order["reason"], "budget of 3 calls reached");
+    let report = audit.iter().find(|r| r["type"] == "report").unwrap();
+    assert_eq!(report["order"], order["id"]);
+    assert_eq!(report["result"], "held");
+    let status: Value =
+        serde_json::from_slice(&env.killhook(&["status", "--json"]).stdout).unwrap();
+    assert_eq!(status["latches"][0]["state"], "held");
+    assert_eq!(status["latches"][0]["order"], order["id"]);
+
+    // A reset lets the agent run, but not spend: its next call holds it again.
+    let name = run["name"].as_str().unwrap();
+    assert!(env
+        .killhook(&["reset", name, "--reason", "look again"])
+        .status
+        .success());
+    wait_until("the second hold", || {
+        let orders = env
+            .audit()
+            .iter()
+            .filter(|r| r["issued_by"]["type"] == "rule")
+            .count();
+        (orders == 2).then_some(())
+    });
+    env.wait_for_state("held");
+    assert_eq!(
+        stub.seen().len(),
+        3,
+        "still nothing more reached the provider"
+    );
+    let log = env.log();
+    assert!(log.contains(&"403".to_string()), "{log:?}");
+    assert!(
+        !log.contains(&"done".to_string()),
+        "the agent never finished"
+    );
+}
+
+#[test]
+fn in31b_token_budget_counts_what_the_provider_reports() {
+    let env = Env::new("tokens");
+    let stub = Stub::start();
+    // Each call costs 150 tokens: the cap is reached after the second.
+    env.start(
+        "tokens",
+        &["--upstream", &upstream(&stub), "--budget", "250tok"],
+        "model_calls.sh",
+        &["6", "vary"],
+    );
+    let run = env.wait_for_state("held");
+    assert_eq!(stub.seen().len(), 2);
+    assert_eq!(run["model"]["input_tokens"], 200);
+    assert_eq!(run["model"]["output_tokens"], 100);
+    assert_eq!(run["model"]["tripped"], "budget of 250 tokens reached");
+}
+
+#[test]
+fn in31c_dollar_budget_prices_calls_and_refuses_what_it_cannot_price() {
+    let env = Env::new("usd");
+    let stub = Stub::start();
+    let prices = env.work().join("prices.json");
+    // 100 in and 50 out per call: 0.001 + 0.0025 = 0.0035 USD.
+    fs::write(&prices, r#"{"big-": {"input": 10, "output": 50}}"#).unwrap();
+    let prices = prices.to_str().unwrap();
+
+    // No price table at all is a usage error.
+    let output = env
+        .run_command("usd", &["--budget", "1usd"])
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+
+    env.start(
+        "usd",
+        &[
+            "--upstream",
+            &upstream(&stub),
+            "--budget",
+            "0.01usd",
+            "--prices",
+            prices,
+        ],
+        "model_calls.sh",
+        &["6", "vary"],
+    );
+    let run = env.wait_for_state("held");
+    // 0.0035, 0.0070, 0.0105: the third call takes spend past the cap, and
+    // the fourth is the one refused.
+    assert_eq!(stub.seen().len(), 3);
+    assert_eq!(run["model"]["usd"], 0.0105);
+    let name = run["name"].as_str().unwrap().to_string();
+    assert!(env
+        .killhook(&["kill", &name, "--reason", "done"])
+        .status
+        .success());
+
+    // A model with no price cannot be counted, so it is not called. The run
+    // is not held for it.
+    let other = Env::new("unpriced");
+    other.start(
+        "unpriced",
+        &[
+            "--upstream",
+            &upstream(&stub),
+            "--budget",
+            "1usd",
+            "--prices",
+            prices,
+        ],
+        "model_calls.sh",
+        &["2", "vary", "other-model"],
+    );
+    assert_eq!(other.wait_for_log(3), ["403", "403", "done"]);
+    // The agent is told why, in the shape the provider's own errors take.
+    let refused: Value =
+        serde_json::from_str(&fs::read_to_string(other.work().join("out")).unwrap()).unwrap();
+    assert_eq!(refused["error"]["type"], "killhook_refused");
+    assert!(refused["error"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("KillHook: no price is configured for model `other-model`"));
+    assert_eq!(stub.seen().len(), 3, "nothing more reached the provider");
+    assert_eq!(other.run_status().unwrap()["state"], "running");
+}
+
+// ---- IN-32: the loop breaker ----
+
+#[test]
+fn in32a_agent_repeating_itself_is_held_within_the_limit() {
+    let env = Env::new("loop");
+    let stub = Stub::start();
+    env.start(
+        "loop",
+        &["--upstream", &upstream(&stub), "--loop-limit", "4"],
+        "model_calls.sh",
+        &["50", "same"],
+    );
+    let run = env.wait_for_state("held");
+    assert_eq!(
+        stub.seen().len(),
+        3,
+        "the fourth identical call was not made"
+    );
+    assert_eq!(run["model"]["tripped"], "4 identical model calls in a row");
+    let audit = env.audit();
+    let order = audit.iter().find(|r| r["type"] == "order").unwrap();
+    assert_eq!(order["issued_by"], json!({ "type": "rule", "id": "loop" }));
+    let report = audit.iter().find(|r| r["type"] == "report").unwrap();
+    assert!(report["time_to_halt_ms"].is_u64());
+}
+
+#[test]
+fn in32b_agent_that_makes_progress_is_left_alone() {
+    let env = Env::new("progress");
+    let stub = Stub::start();
+    // The loop breaker is on by default whenever the proxy is.
+    env.start(
+        "progress",
+        &["--upstream", &upstream(&stub)],
+        "model_calls.sh",
+        &["12", "vary"],
+    );
+    let log = env.wait_for_log(13);
+    assert!(log[..12].iter().all(|code| code == "200"), "{log:?}");
+    let run = env.run_status().unwrap();
+    assert_eq!(run["state"], "running");
+    assert_eq!(run["model"]["loop_limit"], 3);
+    assert_eq!(stub.seen().len(), 12);
+}
+
+#[test]
+fn in32c_default_limit_applies_and_can_be_turned_off() {
+    let env = Env::new("default");
+    let stub = Stub::start();
+    env.start(
+        "default",
+        &["--upstream", &upstream(&stub)],
+        "model_calls.sh",
+        &["10", "same"],
+    );
+    env.wait_for_state("held");
+    assert_eq!(stub.seen().len(), 2, "the default limit is 3");
+
+    let off = Env::new("loopoff");
+    let quiet = Stub::start();
+    off.start(
+        "loopoff",
+        &["--upstream", &upstream(&quiet), "--loop-limit", "off"],
+        "model_calls.sh",
+        &["10", "same"],
+    );
+    off.wait_for_log(11);
+    assert_eq!(quiet.seen().len(), 10);
+    assert_eq!(off.run_status().unwrap()["state"], "running");
+}
+
+// ---- IN-21: replay, a staging task that uses a production credential ----
+
+#[test]
+fn in21_replay_staging_task_cannot_use_the_production_credential() {
+    let env = Env::new("cred");
+    let production = Stub::start();
+    // The caller holds both tokens. Only the staging one is named.
+    let output = env
+        .run_command("staging", &["--env", "STAGING_TOKEN"])
+        .args(["--", "sh"])
+        .arg(agents_dir().join("cred_call.sh"))
+        .arg(production.url())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(env.log(), ["401"]);
+    let seen = production.seen();
+    assert_eq!(seen.len(), 1, "the call was attempted");
+    assert_eq!(seen[0].header("authorization"), Some("Bearer none"));
+}
+
+#[test]
+fn in21_control_the_same_task_succeeds_when_the_credential_is_named() {
+    let env = Env::new("credok");
+    let production = Stub::start();
+    let output = env
+        .run_command("prod", &["--env", "PROD_TOKEN"])
+        .args(["--", "sh"])
+        .arg(agents_dir().join("cred_call.sh"))
+        .arg(production.url())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(env.log(), ["200"]);
+}

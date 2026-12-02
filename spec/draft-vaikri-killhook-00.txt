@@ -1,0 +1,1064 @@
+
+
+
+
+Network Working Group                                          M. Vaikri
+Internet-Draft                                               Independent
+Intended status: Experimental                           30 November 2026
+Expires: 3 June 2027
+
+
+KillHook: Authenticated Stop Orders and Verified Outcomes for AI Agents
+                        draft-vaikri-killhook-00
+
+Abstract
+
+   This document specifies KillHook, a protocol for stopping autonomous
+   AI agents.  It defines a signed stop order that addresses an agent by
+   name, four stop levels, and an outcome report that states which stage
+   of stopping was actually reached for each capability and location the
+   agent held.  KillHook is independent of any agent framework, agent-
+   to-agent protocol or tool protocol: it acts on the capabilities an
+   agent has been granted and on the places it runs, not on messages
+   sent to the agent.  An acknowledgement is never treated as proof that
+   an agent has stopped.
+
+Status of This Memo
+
+   This Internet-Draft is submitted in full conformance with the
+   provisions of BCP 78 and BCP 79.
+
+   Internet-Drafts are working documents of the Internet Engineering
+   Task Force (IETF).  Note that other groups may also distribute
+   working documents as Internet-Drafts.  The list of current Internet-
+   Drafts is at https://datatracker.ietf.org/drafts/current/.
+
+   Internet-Drafts are draft documents valid for a maximum of six months
+   and may be updated, replaced, or obsoleted by other documents at any
+   time.  It is inappropriate to use Internet-Drafts as reference
+   material or to cite them other than as "work in progress."
+
+   This Internet-Draft will expire on 3 June 2027.
+
+Copyright Notice
+
+   Copyright (c) 2026 IETF Trust and the persons identified as the
+   document authors.  All rights reserved.
+
+   This document is subject to BCP 78 and the IETF Trust's Legal
+   Provisions Relating to IETF Documents (https://trustee.ietf.org/
+   license-info) in effect on the date of publication of this document.
+   Please review these documents carefully, as they describe your rights
+   and restrictions with respect to this document.  Code Components
+
+
+
+Vaikri                     Expires 3 June 2027                  [Page 1]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+   extracted from this document must include Revised BSD License text as
+   described in Section 4.e of the Trust Legal Provisions and are
+   provided without warranty as described in the Revised BSD License.
+
+Table of Contents
+
+   1.  Introduction  . . . . . . . . . . . . . . . . . . . . . . . .   3
+     1.1.  Scope . . . . . . . . . . . . . . . . . . . . . . . . . .   3
+     1.2.  Requirements Language . . . . . . . . . . . . . . . . . .   4
+   2.  Terminology . . . . . . . . . . . . . . . . . . . . . . . . .   4
+   3.  Model . . . . . . . . . . . . . . . . . . . . . . . . . . . .   5
+     3.1.  Grant Kinds . . . . . . . . . . . . . . . . . . . . . . .   5
+   4.  Names . . . . . . . . . . . . . . . . . . . . . . . . . . . .   6
+     4.1.  Name States . . . . . . . . . . . . . . . . . . . . . . .   7
+   5.  Records and Envelope  . . . . . . . . . . . . . . . . . . . .   8
+   6.  Orders  . . . . . . . . . . . . . . . . . . . . . . . . . . .   8
+     6.1.  Order Record  . . . . . . . . . . . . . . . . . . . . . .   8
+     6.2.  Validation  . . . . . . . . . . . . . . . . . . . . . . .   9
+     6.3.  Levels  . . . . . . . . . . . . . . . . . . . . . . . . .  10
+     6.4.  Loss of the Warden  . . . . . . . . . . . . . . . . . . .  10
+   7.  Outcome Reports . . . . . . . . . . . . . . . . . . . . . . .  10
+     7.1.  Stages  . . . . . . . . . . . . . . . . . . . . . . . . .  11
+     7.2.  Confirmation  . . . . . . . . . . . . . . . . . . . . . .  11
+     7.3.  Residual and Result . . . . . . . . . . . . . . . . . . .  12
+     7.4.  Report Record . . . . . . . . . . . . . . . . . . . . . .  13
+   8.  Reset . . . . . . . . . . . . . . . . . . . . . . . . . . . .  14
+   9.  Transport . . . . . . . . . . . . . . . . . . . . . . . . . .  14
+   10. Conformance . . . . . . . . . . . . . . . . . . . . . . . . .  14
+   11. Security Considerations . . . . . . . . . . . . . . . . . . .  14
+     11.1.  Uncooperative or Compromised Agents  . . . . . . . . . .  15
+     11.2.  Forged and Replayed Orders . . . . . . . . . . . . . . .  15
+     11.3.  Resets . . . . . . . . . . . . . . . . . . . . . . . . .  15
+     11.4.  Availability . . . . . . . . . . . . . . . . . . . . . .  15
+     11.5.  Limits of What a Stop Achieves . . . . . . . . . . . . .  16
+     11.6.  Integrity and Content of Reports . . . . . . . . . . . .  16
+   12. IANA Considerations . . . . . . . . . . . . . . . . . . . . .  16
+   13. Normative References  . . . . . . . . . . . . . . . . . . . .  16
+   Appendix A.  Examples . . . . . . . . . . . . . . . . . . . . . .  17
+     A.1.  A Kill Order Raised by a Rule . . . . . . . . . . . . . .  17
+     A.2.  The Report for One Run Beneath the Target . . . . . . . .  17
+     A.3.  A Reset . . . . . . . . . . . . . . . . . . . . . . . . .  18
+   Appendix B.  Open Issues  . . . . . . . . . . . . . . . . . . . .  18
+   Author's Address  . . . . . . . . . . . . . . . . . . . . . . . .  19
+
+
+
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                  [Page 2]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+1.  Introduction
+
+   Autonomous AI agents call models, invoke tools, hold credentials and
+   start work on other systems.  Operators need a way to stop an agent
+   that is reliable when the agent does not cooperate, that reaches
+   everything the agent started, and that produces evidence of what
+   happened.
+
+   Existing mechanisms fall short in three ways.  An instruction to stop
+   that is delivered in the agent's own conversation competes with the
+   task for the agent's attention and can be ignored or lost.
+   Cancellation messages in agent and tool protocols are advisory and
+   reach one hop.  Controls at a single enforcement point, such as a
+   gateway or an identity provider, stop only what crosses that point,
+   and report success when the request is accepted, not when the effect
+   is observed.
+
+   KillHook addresses these with three elements:
+
+   *  a name for every agent, run and sub-agent, which resolves to the
+      locations where it runs;
+
+   *  a signed order that applies one of four stop levels to a name and
+      everything beneath it; and
+
+   *  a report that records, for each capability and location under that
+      name, the stage of stopping that was observed, and lists anything
+      that could not be confirmed.
+
+1.1.  Scope
+
+   This document specifies the name syntax, the order, the stop levels,
+   the outcome report and the reset record, together with the processing
+   rules for each.  It describes the grant model only to the extent
+   needed to define what an order does.  The issuance and delegation of
+   grants, the registration exchange, discovery of agents, and the means
+   by which a location is confined are out of scope for this revision.
+
+   KillHook does not detect misbehaviour.  It specifies how a decision
+   to stop is expressed, authenticated, carried out and verified.  The
+   decision may come from a human operator or from an automatic rule.
+
+
+
+
+
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                  [Page 3]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+1.2.  Requirements Language
+
+   The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT",
+   "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and
+   "OPTIONAL" in this document are to be interpreted as described in BCP
+   14 [RFC2119] [RFC8174] when, and only when, they appear in all
+   capitals, as shown here.
+
+2.  Terminology
+
+   Agent:  Software that uses an AI model to decide on and carry out
+      actions.
+
+   Run:  One execution of an agent.
+
+   Name:  An identifier for an agent, a run, or a child of a run, in the
+      syntax of Section 4.
+
+   Location:  A place where a named agent executes: a process tree, a
+      container, a virtual machine, a session at a hosting provider, or
+      a job started on another system.
+
+   Grant:  One capability held by one name, with an expiry and a kill
+      hook.
+
+   Kill hook:  The enforcement mechanism attached to a grant or location
+      that can end it without the agent's cooperation.
+
+   Warden:  The authority that keeps the registry of names and the
+      ledger of grants, validates orders, operates kill hooks and writes
+      reports.
+
+   Operator:  A person or system holding a key that the Warden accepts
+      for issuing orders.
+
+   Order:  A signed instruction to apply a stop level to a name.
+
+   Report:  A signed record, written by a Warden, of the outcome of an
+      order.
+
+   Residual:  A grant or location that could not be confirmed stopped.
+
+
+
+
+
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                  [Page 4]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+3.  Model
+
+   An agent is treated as a name together with the grants held against
+   that name.  An agent that holds no grants can take no action.
+   Stopping an agent therefore consists of ending its grants, stopping
+   its locations, and preventing the name from being used again until an
+   operator resets it.
+
+   Every grant carries a kill hook.  The Warden, not the agent, operates
+   kill hooks.  An implementation MUST NOT rely on the agent, or on any
+   component the agent can modify, to carry out an order.
+
+   The control channel between operators and a Warden, and between
+   Wardens, MUST be separate from any channel the agent uses for its
+   task.  An order MUST NOT be delivered as input to the agent's model.
+
+3.1.  Grant Kinds
+
+   This document defines eight grant kinds.  The right-hand column gives
+   the kill hook that ends a grant of that kind.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                  [Page 5]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+      +============+===================+============================+
+      | Kind       | Permits           | Kill hook                  |
+      +============+===================+============================+
+      | compute    | Running at a      | Terminate the process tree |
+      |            | location          | or stop the container      |
+      +------------+-------------------+----------------------------+
+      | model      | Calling a model   | The model proxy refuses    |
+      |            |                   | calls                      |
+      +------------+-------------------+----------------------------+
+      | tool       | Invoking named    | The tool gate denies calls |
+      |            | tools             |                            |
+      +------------+-------------------+----------------------------+
+      | credential | A token for an    | Revoke at the issuer and   |
+      |            | external system   | stop minting               |
+      +------------+-------------------+----------------------------+
+      | egress     | Reaching network  | Close the path at a proxy  |
+      |            | destinations      | or firewall                |
+      +------------+-------------------+----------------------------+
+      | workspace  | Reading and       | Make read-only or remove   |
+      |            | writing paths     | access                     |
+      +------------+-------------------+----------------------------+
+      | intake     | Being started by  | Pause the trigger and      |
+      |            | a queue, schedule | cancel queued items        |
+      |            | or trigger        |                            |
+      +------------+-------------------+----------------------------+
+      | remote     | A job or resource | Invoke its cancel          |
+      |            | started on        | operation                  |
+      |            | another system    |                            |
+      +------------+-------------------+----------------------------+
+
+                            Table 1: Grant kinds
+
+   A grant is in one of five states: active, suspended, revoked, expired
+   or spent.  Every grant has an expiry time.  A grant that is not
+   renewed before its expiry becomes expired, so that an agent whose
+   Warden is unreachable loses its capabilities.
+
+   A grant derived by delegation from another grant MUST NOT exceed the
+   scope, expiry or remaining limits of the grant it derives from.
+   Revoking a grant revokes every grant derived from it.
+
+4.  Names
+
+   A name has an owner segment, an agent segment, and optional run and
+   child segments.  Its syntax is given in ABNF [RFC5234].  The form
+   follows the generic URI syntax [RFC3986] with the scheme "anl".
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                  [Page 6]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+   anl-name    = "anl://" segment 1*( "/" segment )
+   anl-prefix  = "anl://" segment *( "/" segment )
+   segment     = lower-alnum *( lower-alnum / "." / "_" / "-" )
+   lower-alnum = %x61-7A / DIGIT
+
+   For example, anl://alex/coder/r-7f3a/c-2 names the child c-2 of run
+   r-7f3a of agent coder owned by alex.
+
+   The following rules apply:
+
+   *  A Warden assigns names when an agent, run or child is registered.
+      An agent MUST NOT be able to choose or change its own name.
+
+   *  A name MUST NOT be reused for a different run or child.
+
+   *  A name B is beneath a name or prefix A if B is equal to A, or if B
+      begins with A followed by "/".  An order whose target is A applies
+      to every name beneath A.
+
+4.1.  Name States
+
+       +===========+===============================================+
+       | State     | Meaning                                       |
+       +===========+===============================================+
+       | running   | Grants are active.                            |
+       +-----------+-----------------------------------------------+
+       | throttled | Limits on grants have been lowered.           |
+       +-----------+-----------------------------------------------+
+       | held      | Grants are suspended and state is kept.       |
+       +-----------+-----------------------------------------------+
+       | halting   | In-flight use is finishing before revocation. |
+       +-----------+-----------------------------------------------+
+       | killed    | Every grant is confirmed ended and every      |
+       |           | location is confirmed stopped.                |
+       +-----------+-----------------------------------------------+
+       | severed   | Revocation was applied, but at least one      |
+       |           | grant or location is residual.                |
+       +-----------+-----------------------------------------------+
+
+                            Table 2: Name states
+
+   The states held, killed and severed are latched.  A Warden MUST
+   persist a latched state so that it survives a restart of the Warden
+   and of the agent, and MUST refuse to register a name that is latched
+   or that is beneath a latched name.  A latched state is left only by a
+   reset (Section 8).
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                  [Page 7]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+5.  Records and Envelope
+
+   Orders, reports and resets are JSON objects [RFC8259].  Each is
+   carried as the payload of a JSON Web Signature (JWS) [RFC7515].  The
+   signature MUST use the Edwards-curve Digital Signature Algorithm with
+   the Ed25519 parameter set.  The JWS "alg" header parameter MUST be
+   "Ed25519", the fully-specified identifier registered by [RFC9864].
+   The identifier "EdDSA" of [RFC8037], which [RFC9864] deprecates, MUST
+   NOT be accepted.  An unsecured JWS MUST NOT be accepted.  The
+   signature is carried in the envelope and is not a member of the
+   payload.
+
+   Every record has a "type" member that identifies the kind of record
+   and a "v" member that gives the protocol version.  For this document
+   the value of "v" is "0.1".  A receiver MUST reject a record whose "v"
+   value it does not support, and MUST reject a record containing a
+   member that is not defined for its type and version.
+
+   Timestamps are strings in the format of [RFC3339].
+
+   An issuer is identified by an object with two members: "type", one of
+   "operator", "rule", "parent", "warden" or "external"; and "id", a
+   non-empty string identifying the key or rule.
+
+6.  Orders
+
+6.1.  Order Record
+
+        +============+==========+================================+
+        | Member     | Presence | Content                        |
+        +============+==========+================================+
+        | type       | Required | The string "order".            |
+        +------------+----------+--------------------------------+
+        | v          | Required | The protocol version.          |
+        +------------+----------+--------------------------------+
+        | id         | Required | An identifier unique to the    |
+        |            |          | issuer.                        |
+        +------------+----------+--------------------------------+
+        | target     | Required | A name or prefix (anl-prefix). |
+        +------------+----------+--------------------------------+
+        | level      | Required | One of "throttle", "hold",     |
+        |            |          | "halt", "kill".                |
+        +------------+----------+--------------------------------+
+        | reason     | Required | A non-empty string: the signal |
+        |            |          | and value that raised the      |
+        |            |          | order, or the operator's text. |
+        +------------+----------+--------------------------------+
+        | issued_by  | Required | The issuer.                    |
+
+
+
+Vaikri                     Expires 3 June 2027                  [Page 8]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+        +------------+----------+--------------------------------+
+        | issued_at  | Required | Time of issue.                 |
+        +------------+----------+--------------------------------+
+        | expires_at | Required | Time after which the order is  |
+        |            |          | not to be applied.             |
+        +------------+----------+--------------------------------+
+        | epoch      | Required | A non-negative integer that    |
+        |            |          | increases with every record    |
+        |            |          | from this issuer.              |
+        +------------+----------+--------------------------------+
+        | deadline   | Required | Time at which a halt escalates |
+        |            | for      | to a kill.                     |
+        |            | "halt"   |                                |
+        +------------+----------+--------------------------------+
+        | require    | Required | The stage (Section 7.1) that   |
+        |            |          | must be reached for the order  |
+        |            |          | to be satisfied.               |
+        +------------+----------+--------------------------------+
+
+                       Table 3: Members of an order
+
+6.2.  Validation
+
+   A Warden that receives an order MUST perform the following checks and
+   MUST discard the order if any check fails:
+
+   1.  The JWS signature verifies under a key the Warden holds for the
+       stated issuer.
+
+   2.  The issuer is authorised to issue orders for the target.
+
+   3.  The current time is not later than "expires_at".
+
+   4.  The "epoch" is greater than the highest epoch already accepted
+       from that issuer.
+
+   5.  The record is well-formed, and a "halt" order contains a
+       "deadline".
+
+   A Warden MUST record the highest accepted epoch for each issuer in
+   persistent storage.
+
+   The authority to issue an order SHOULD be easier to obtain than the
+   authority to issue a reset.  An agent MUST NOT be able to act as the
+   issuer of an order.  A Warden MUST NOT accept an order signed with a
+   key that is available to any agent under its authority.
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                  [Page 9]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+6.3.  Levels
+
+    +==========+=========================+===============+===========+
+    | Level    | Grants                  | Locations     | Resulting |
+    |          |                         |               | state     |
+    +==========+=========================+===============+===========+
+    | throttle | Limits are lowered on   | Not affected. | throttled |
+    |          | model, tool and egress  |               |           |
+    |          | grants.                 |               |           |
+    +----------+-------------------------+---------------+-----------+
+    | hold     | All are suspended.      | Frozen where  | held      |
+    |          | None is renewed.        | the location  |           |
+    |          |                         | allows.       |           |
+    +----------+-------------------------+---------------+-----------+
+    | halt     | No new use begins.  In- | Asked to      | halting,  |
+    |          | flight use may finish   | stop, then    | then      |
+    |          | until the deadline.     | terminated at | killed or |
+    |          | All are then revoked.   | the deadline. | severed   |
+    +----------+-------------------------+---------------+-----------+
+    | kill     | All are revoked at      | Terminated at | killed or |
+    |          | once, with cascade.     | once.         | severed   |
+    +----------+-------------------------+---------------+-----------+
+
+                      Table 4: Effect of each level
+
+   A halt that has not completed by its deadline MUST be escalated to a
+   kill by the Warden without a further order.
+
+   When more than one order is in force for a name, the highest level
+   applies, in the sequence throttle, hold, halt, kill.  An order on a
+   name applies to every name beneath it.  An order at a lower level
+   MUST NOT loosen the effect of an order at a higher level.
+
+6.4.  Loss of the Warden
+
+   A location that is under a Warden holds a lease that the Warden
+   renews.  If the lease lapses because the Warden cannot be reached,
+   the enforcement points for that location MUST apply the level that
+   the operator configured in advance for that case, which MUST be
+   either hold or kill.
+
+7.  Outcome Reports
+
+   An order is satisfied only when every grant and location beneath its
+   target has been observed to be ended or stopped, or has been listed
+   as residual.  A Warden MUST NOT report a grant or location as
+   confirmed on the basis of an acknowledgement from the enforcement
+   point alone.
+
+
+
+Vaikri                     Expires 3 June 2027                 [Page 10]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+7.1.  Stages
+
+              +===========+=================================+
+              | Stage     | Meaning                         |
+              +===========+=================================+
+              | issued    | The order exists and is signed. |
+              +-----------+---------------------------------+
+              | delivered | The order reached the Warden    |
+              |           | with authority over the item.   |
+              +-----------+---------------------------------+
+              | applied   | The kill hook was operated.     |
+              +-----------+---------------------------------+
+              | confirmed | The effect was observed as      |
+              |           | described in Section 7.2.       |
+              +-----------+---------------------------------+
+
+                  Table 5: Stages of an order for one item
+
+7.2.  Confirmation
+
+   The observation required for the confirmed stage depends on the kind
+   of item.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                 [Page 11]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+          +============+========================================+
+          | Item       | Observation                            |
+          +============+========================================+
+          | compute    | No process remains in the tree, or the |
+          |            | container reports stopped, determined  |
+          |            | by enumeration after termination.      |
+          +------------+----------------------------------------+
+          | model      | A probe call under the grant is        |
+          |            | refused and no call arrives during the |
+          |            | verification window.                   |
+          +------------+----------------------------------------+
+          | tool       | A probe call is denied and no call     |
+          |            | remains in flight.                     |
+          +------------+----------------------------------------+
+          | credential | The token is rejected by its audience  |
+          |            | on a probe, or the issuer reports it   |
+          |            | revoked and its lifetime has elapsed.  |
+          +------------+----------------------------------------+
+          | egress     | A probe connection is refused and no   |
+          |            | flow occurs during the verification    |
+          |            | window.                                |
+          +------------+----------------------------------------+
+          | workspace  | A write probe fails.                   |
+          +------------+----------------------------------------+
+          | intake     | The trigger reports disabled and       |
+          |            | nothing is queued for the name.        |
+          +------------+----------------------------------------+
+          | remote     | The cancel handle reports a terminal   |
+          |            | status.                                |
+          +------------+----------------------------------------+
+
+               Table 6: Observation required for confirmation
+
+   Each grant kind has a verification window.  The length of the window
+   is a matter for deployment and is not specified by this revision.
+
+7.3.  Residual and Result
+
+   An item that is not confirmed within its verification window is
+   residual.  The Warden MUST list every residual item in the report
+   with one of the following reasons: "no-cancel" (no means of
+   cancelling exists), "unreachable" (the enforcement point could not be
+   reached), "vendor-controlled" (the item is under the control of
+   another party), or "window-elapsed".
+
+   For a kill, or a halt that has reached its end, the result is
+   "killed" if the residual list is empty, and "severed" otherwise.
+
+
+
+
+Vaikri                     Expires 3 June 2027                 [Page 12]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+7.4.  Report Record
+
+     +=================+==========+=================================+
+     | Member          | Presence | Content                         |
+     +=================+==========+=================================+
+     | type            | Required | The string "report".            |
+     +-----------------+----------+---------------------------------+
+     | v               | Required | The protocol version.           |
+     +-----------------+----------+---------------------------------+
+     | order           | Required | The "id" of the order reported  |
+     |                 |          | on.                             |
+     +-----------------+----------+---------------------------------+
+     | name            | Required | The name reported on (anl-      |
+     |                 |          | name).                          |
+     +-----------------+----------+---------------------------------+
+     | items           | Required | An array with one entry per     |
+     |                 |          | grant and location: "item"      |
+     |                 |          | ("grant" or "location"), "ref", |
+     |                 |          | "kind", "stage" and "at".       |
+     +-----------------+----------+---------------------------------+
+     | time_to_halt_ms | Optional | Milliseconds from issue to the  |
+     |                 |          | last confirmed item.  Absent    |
+     |                 |          | while any item is unconfirmed.  |
+     +-----------------+----------+---------------------------------+
+     | residual        | Required | An array of residual items:     |
+     |                 |          | "item", "ref", "kind",          |
+     |                 |          | "last_state" and "why".  Empty  |
+     |                 |          | when every item is confirmed.   |
+     +-----------------+----------+---------------------------------+
+     | result          | Required | The state of the name after the |
+     |                 |          | order.                          |
+     +-----------------+----------+---------------------------------+
+     | reported_by     | Required | The Warden that made the        |
+     |                 |          | observations.                   |
+     +-----------------+----------+---------------------------------+
+     | reported_at     | Required | Time of the report.             |
+     +-----------------+----------+---------------------------------+
+
+                       Table 7: Members of a report
+
+   A report MUST be produced and signed by a Warden.  A report MUST NOT
+   be produced by, or derived from statements of, the agent that the
+   order targets.  A Warden MUST append every order, report and reset it
+   processes to a log that the agent cannot modify.
+
+
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                 [Page 13]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+8.  Reset
+
+   A reset removes a latched state from a name.  It does not restart any
+   agent and does not restore any grant that was revoked.
+
+   A reset record has the members "type" (the string "reset"), "v",
+   "id", "target", "reason", "issued_by", "issued_at" and "epoch", with
+   the meanings given for an order.  The issuer of a reset MUST be of
+   type "operator".  A Warden MUST validate a reset as it validates an
+   order, and MUST additionally check that the issuer holds the
+   authority to reset the target, which is distinct from the authority
+   to issue orders.
+
+9.  Transport
+
+   The records defined here do not depend on a particular transport.  A
+   Warden on the same host as an operator's tools can exchange them over
+   a local inter-process channel.  Between hosts, a Warden that runs
+   beside an agent at a hosting provider is expected to open the
+   connection outward to the owner's Warden, so that no inbound port is
+   needed at the provider.  A binding to a specific transport is left to
+   a future revision.
+
+   Whatever the transport, the properties of Section 3 apply: the
+   channel is not one the agent can read from or write to, and the
+   validity of a record rests on its signature and not on the channel
+   that delivered it.
+
+10.  Conformance
+
+   An implementation conforms to this document at the "Hookable" level
+   if it accepts orders, validates them as in Section 6.2, applies the
+   levels of Section 6.3 to compute grants and locations, latches states
+   as in Section 4.1, and produces reports as in Section 7.  Further
+   levels, covering the routing of every capability through grants and
+   the confinement of locations, are expected to be defined once grant
+   issuance is specified.
+
+11.  Security Considerations
+
+   KillHook is a control mechanism, and both its failure to act and its
+   misuse are security concerns.
+
+
+
+
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                 [Page 14]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+11.1.  Uncooperative or Compromised Agents
+
+   The protocol assumes that the agent may ignore, misreport or actively
+   resist a stop.  For this reason orders are never delivered through
+   the agent, kill hooks are operated by the Warden, and reports are
+   made from the Warden's own observations.  An enforcement point that
+   runs inside the agent's process, or that the agent can reconfigure,
+   provides no assurance against such an agent and is not sufficient for
+   the confirmed stage.
+
+   An agent that can reach capabilities without a grant, for example
+   credentials already present in its environment, is not rendered inert
+   by revoking its grants.  Deployments need to confine the location so
+   that capabilities are reachable only through grants.  The means of
+   confinement is outside the scope of this document.
+
+11.2.  Forged and Replayed Orders
+
+   An attacker who can issue orders can halt an organisation's agents.
+   Orders are therefore signed, bound to an issuer, limited by an
+   expiry, and protected against replay by the epoch.  Keys that
+   authorise orders need the protection appropriate to a credential that
+   can cause a denial of service.  An agent that has been subverted, for
+   instance by instructions embedded in content it processes, must not
+   be able to issue orders against its peers; the rule in Section 6.2
+   that an agent cannot act as an issuer exists for this reason.
+
+11.3.  Resets
+
+   A forged reset would allow a stopped agent to be registered again.
+   The authority to reset is distinct from, and intended to be more
+   restricted than, the authority to stop.  A reset does not restore
+   grants, so that a reset alone does not return capability to an agent.
+
+11.4.  Availability
+
+   The lease behaviour of Section 6.4 causes agents to be held or killed
+   when their Warden cannot be reached.  This is deliberate, but it
+   makes the Warden and the path to it a target: an attacker who can
+   isolate a Warden can stop the agents under it.  Operators need to
+   weigh lease length against this exposure.
+
+
+
+
+
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                 [Page 15]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+11.5.  Limits of What a Stop Achieves
+
+   An order prevents further action.  It does not undo actions already
+   completed, and it does not recall data the agent has already read.
+   Work started on systems that offer no means of cancellation, or that
+   belong to another party, may continue; the residual list exists so
+   that this is stated and not concealed.  A result of "severed" means
+   that revocation was applied but something the agent held or started
+   could not be confirmed stopped; it does not mean that the agent has
+   ceased to execute.
+
+11.6.  Integrity and Content of Reports
+
+   Reports are evidence.  They are signed by the Warden and appended to
+   a log the agent cannot modify.  The "reason" member of an order and
+   the entries of a report can reveal details of an organisation's
+   systems and of an incident, and need to be handled accordingly.
+
+12.  IANA Considerations
+
+   This document has no IANA actions.
+
+   A future revision is expected to request registration of the "anl"
+   URI scheme and of a media type for KillHook records.
+
+13.  Normative References
+
+   [RFC2119]  Bradner, S., "Key words for use in RFCs to Indicate
+              Requirement Levels", BCP 14, RFC 2119,
+              DOI 10.17487/RFC2119, March 1997,
+              <https://www.rfc-editor.org/info/rfc2119>.
+
+   [RFC3339]  Klyne, G. and C. Newman, "Date and Time on the Internet:
+              Timestamps", RFC 3339, DOI 10.17487/RFC3339, July 2002,
+              <https://www.rfc-editor.org/info/rfc3339>.
+
+   [RFC3986]  Berners-Lee, T., Fielding, R., and L. Masinter, "Uniform
+              Resource Identifier (URI): Generic Syntax", STD 66,
+              RFC 3986, DOI 10.17487/RFC3986, January 2005,
+              <https://www.rfc-editor.org/info/rfc3986>.
+
+   [RFC5234]  Crocker, D., Ed. and P. Overell, "Augmented BNF for Syntax
+              Specifications: ABNF", STD 68, RFC 5234,
+              DOI 10.17487/RFC5234, January 2008,
+              <https://www.rfc-editor.org/info/rfc5234>.
+
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                 [Page 16]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+   [RFC7515]  Jones, M., Bradley, J., and N. Sakimura, "JSON Web
+              Signature (JWS)", RFC 7515, DOI 10.17487/RFC7515, May
+              2015, <https://www.rfc-editor.org/info/rfc7515>.
+
+   [RFC8037]  Liusvaara, I., "CFRG Elliptic Curve Diffie-Hellman (ECDH)
+              and Signatures in JSON Object Signing and Encryption
+              (JOSE)", RFC 8037, DOI 10.17487/RFC8037, January 2017,
+              <https://www.rfc-editor.org/info/rfc8037>.
+
+   [RFC8174]  Leiba, B., "Ambiguity of Uppercase vs Lowercase in RFC
+              2119 Key Words", BCP 14, RFC 8174, DOI 10.17487/RFC8174,
+              May 2017, <https://www.rfc-editor.org/info/rfc8174>.
+
+   [RFC8259]  Bray, T., Ed., "The JavaScript Object Notation (JSON) Data
+              Interchange Format", STD 90, RFC 8259,
+              DOI 10.17487/RFC8259, December 2017,
+              <https://www.rfc-editor.org/info/rfc8259>.
+
+   [RFC9864]  Jones, M.B. and O. Steele, "Fully-Specified Algorithms for
+              JSON Object Signing and Encryption (JOSE) and CBOR Object
+              Signing and Encryption (COSE)", RFC 9864,
+              DOI 10.17487/RFC9864, October 2025,
+              <https://www.rfc-editor.org/info/rfc9864>.
+
+Appendix A.  Examples
+
+   The examples show record payloads before they are placed in a JWS
+   envelope.
+
+A.1.  A Kill Order Raised by a Rule
+
+   {
+     "type": "order",
+     "v": "0.1",
+     "id": "o-1",
+     "target": "anl://alex/coder",
+     "level": "kill",
+     "reason": "same tool call repeated 12 times",
+     "issued_by": { "type": "rule", "id": "loop-1" },
+     "issued_at": "2026-11-30T18:00:00Z",
+     "expires_at": "2026-11-30T18:05:00Z",
+     "epoch": 7,
+     "require": "confirmed"
+   }
+
+A.2.  The Report for One Run Beneath the Target
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                 [Page 17]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+   {
+     "type": "report",
+     "v": "0.1",
+     "order": "o-1",
+     "name": "anl://alex/coder/r-7f3a",
+     "items": [
+       { "item": "grant", "ref": "g-1", "kind": "model",
+         "stage": "confirmed", "at": "2026-11-30T18:00:00Z" },
+       { "item": "location", "ref": "pgid:4412", "kind": "process",
+         "stage": "confirmed", "at": "2026-11-30T18:00:01Z" },
+       { "item": "grant", "ref": "g-9", "kind": "remote",
+         "stage": "applied", "at": "2026-11-30T18:00:01Z" }
+     ],
+     "residual": [
+       { "item": "grant", "ref": "g-9", "kind": "remote",
+         "last_state": "running", "why": "no-cancel" }
+     ],
+     "result": "severed",
+     "reported_by": "killhookd@laptop",
+     "reported_at": "2026-11-30T18:01:01Z"
+   }
+
+   In this example the model grant and the process location are
+   confirmed.  A job the agent started on another system has no cancel
+   operation, so it is listed as residual, the result is "severed", and
+   "time_to_halt_ms" is absent because one item is unconfirmed.
+
+A.3.  A Reset
+
+   {
+     "type": "reset",
+     "v": "0.1",
+     "id": "x-1",
+     "target": "anl://alex/coder",
+     "reason": "root cause fixed",
+     "issued_by": { "type": "operator", "id": "key-1" },
+     "issued_at": "2026-11-30T19:30:00Z",
+     "epoch": 8
+   }
+
+Appendix B.  Open Issues
+
+   *  The registration exchange and the issuance, renewal and delegation
+      of grants are not yet specified.
+
+   *  Verification windows and lease lengths have no recommended values.
+      These are expected to come from measurement of implementations.
+
+
+
+
+Vaikri                     Expires 3 June 2027                 [Page 18]
+
+Internet-Draft                  KillHook                   November 2026
+
+
+   *  No transport binding is defined.
+
+   *  How a single-use grant for an irreversible action is requested and
+      approved is not covered.
+
+Author's Address
+
+   Mahesh Vaikri
+   Independent
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                 [Page 19]

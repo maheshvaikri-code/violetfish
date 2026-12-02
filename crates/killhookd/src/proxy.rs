@@ -1,0 +1,1034 @@
+//! The model proxy: a loopback HTTP server, one per run, that forwards the
+//! agent's model calls to the provider and counts them on the way.
+//!
+//! It is where the two breakers live. Before a call is forwarded the proxy
+//! checks the run's budget and whether the agent is repeating itself. A call
+//! that fails either check is answered locally, never reaches the provider,
+//! and trips a hold on the run.
+//!
+//! The proxy stores no keys: the agent's own authorisation header is passed
+//! through. An agent that does not use the base-URL variables is not metered.
+
+use serde_json::{json, Value};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+/// Identical consecutive calls that trip the loop breaker when the operator
+/// asks for it without giving a number.
+pub const DEFAULT_LOOP_LIMIT: u32 = 3;
+
+const MAX_HEAD: usize = 64 * 1024;
+const MAX_REQUEST_BODY: usize = 64 * 1024 * 1024;
+/// How much of a non-streamed response is kept to read its usage from.
+const MAX_USAGE_BODY: usize = 8 * 1024 * 1024;
+
+/// The providers the proxy forwards to unless told otherwise:
+/// (route name, upstream base URL, variable the agent reads).
+const DEFAULT_UPSTREAMS: [(&str, &str); 2] = [
+    ("anthropic", "https://api.anthropic.com"),
+    ("openai", "https://api.openai.com/v1"),
+];
+
+/// A limit on what one run may spend on model calls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Budget {
+    /// Number of calls forwarded.
+    Calls(u64),
+    /// Input plus output tokens reported by the provider.
+    Tokens(u64),
+    /// US dollars, worked out from a price table.
+    Usd(f64),
+}
+
+impl Budget {
+    /// Parses `40calls`, `250000tok` or `5usd` (also `2.50usd`).
+    pub fn parse(text: &str) -> Result<Budget, String> {
+        let bad = || format!("`{text}` is not a budget: use <n>calls, <n>tok or <amount>usd");
+        if let Some(n) = text.strip_suffix("calls") {
+            return n.parse().map(Budget::Calls).map_err(|_| bad());
+        }
+        if let Some(n) = text.strip_suffix("tok") {
+            return n.parse().map(Budget::Tokens).map_err(|_| bad());
+        }
+        if let Some(n) = text.strip_suffix("usd") {
+            return match n.parse::<f64>() {
+                Ok(amount) if amount.is_finite() && amount >= 0.0 => Ok(Budget::Usd(amount)),
+                _ => Err(bad()),
+            };
+        }
+        Err(bad())
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Budget::Calls(n) => format!("{n} calls"),
+            Budget::Tokens(n) => format!("{n} tokens"),
+            Budget::Usd(amount) => format!("{amount:.2} USD"),
+        }
+    }
+}
+
+/// The price of one family of models, in US dollars per million tokens.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Price {
+    /// A model matches if its name starts with this. The longest match wins.
+    pub prefix: String,
+    pub input: f64,
+    pub output: f64,
+}
+
+/// Parses a price table: `{"<model prefix>": {"input": 3.0, "output": 15.0}}`.
+pub fn parse_prices(text: &str) -> Result<Vec<Price>, String> {
+    let table: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let entries = table
+        .as_object()
+        .ok_or("the price table must be an object")?;
+    let mut prices = Vec::new();
+    for (prefix, entry) in entries {
+        let rate = |key: &str| {
+            entry
+                .get(key)
+                .and_then(Value::as_f64)
+                .filter(|rate| rate.is_finite() && *rate >= 0.0)
+                .ok_or_else(|| format!("`{prefix}` needs a number for `{key}`"))
+        };
+        prices.push(Price {
+            prefix: prefix.clone(),
+            input: rate("input")?,
+            output: rate("output")?,
+        });
+    }
+    Ok(prices)
+}
+
+pub fn load_prices(path: &Path) -> Result<Vec<Price>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    parse_prices(&text)
+}
+
+/// Parses `name=url` for `--upstream`.
+pub fn parse_upstream(text: &str) -> Result<(String, String), String> {
+    let (name, url) = text
+        .split_once('=')
+        .ok_or_else(|| format!("`{text}` is not name=url"))?;
+    let name_ok = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !name_ok {
+        return Err(format!(
+            "upstream name `{name}` must be lower-case letters and digits"
+        ));
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(format!(
+            "upstream `{url}` must start with http:// or https://"
+        ));
+    }
+    Ok((name.to_string(), url.trim_end_matches('/').to_string()))
+}
+
+/// What the operator asked of the proxy for one run.
+#[derive(Debug, Clone, Default)]
+pub struct Config {
+    /// Extra or replacement upstreams, by route name.
+    pub upstreams: Vec<(String, String)>,
+    pub budget: Option<Budget>,
+    pub prices: Vec<Price>,
+    pub loop_limit: Option<u32>,
+}
+
+impl Config {
+    /// The routes in force: the defaults, with the operator's on top.
+    fn routes(&self) -> Vec<(String, String)> {
+        let mut routes: Vec<(String, String)> = DEFAULT_UPSTREAMS
+            .iter()
+            .map(|(name, url)| (name.to_string(), url.to_string()))
+            .collect();
+        for (name, url) in &self.upstreams {
+            match routes.iter_mut().find(|(existing, _)| existing == name) {
+                Some(route) => route.1 = url.clone(),
+                None => routes.push((name.clone(), url.clone())),
+            }
+        }
+        routes
+    }
+
+    fn price_for(&self, model: &str) -> Option<&Price> {
+        self.prices
+            .iter()
+            .filter(|price| model.starts_with(&price.prefix))
+            .max_by_key(|price| price.prefix.len())
+    }
+}
+
+/// A breaker has tripped: the run is to be held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trip {
+    /// "budget" or "loop".
+    pub rule: &'static str,
+    pub reason: String,
+}
+
+/// Why a call was not forwarded.
+#[derive(Debug, PartialEq, Eq)]
+struct Refusal {
+    message: String,
+    /// Set when this refusal is the one that trips the breaker.
+    trip: Option<Trip>,
+}
+
+/// Tokens a provider reported for one call.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Usage {
+    input: u64,
+    output: u64,
+}
+
+/// The counters for one run, and the breakers' state.
+#[derive(Debug, Default)]
+struct Meter {
+    /// Set when a breaker has tripped; every call is refused until a reset.
+    tripped: Option<String>,
+    calls: u64,
+    refused: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    usd: f64,
+    /// Calls whose response carried no usage the proxy could read.
+    unmetered: u64,
+    last_hash: Option<u64>,
+    /// Whether the call with `last_hash` came back successfully.
+    last_ok: bool,
+    streak: u32,
+}
+
+impl Meter {
+    /// Decides whether a call may be forwarded, and counts it if so.
+    /// `hash` identifies the request for the loop breaker; `model` is the
+    /// model it names, if any.
+    fn admit(
+        &mut self,
+        config: &Config,
+        hash: Option<u64>,
+        model: Option<&str>,
+    ) -> Result<(), Refusal> {
+        let outcome = self.check(config, hash, model);
+        match &outcome {
+            Ok(()) => self.calls += 1,
+            Err(refusal) => {
+                self.refused += 1;
+                if let Some(trip) = &refusal.trip {
+                    self.tripped = Some(trip.reason.clone());
+                }
+            }
+        }
+        outcome
+    }
+
+    fn check(
+        &mut self,
+        config: &Config,
+        hash: Option<u64>,
+        model: Option<&str>,
+    ) -> Result<(), Refusal> {
+        if let Some(reason) = &self.tripped {
+            return Err(Refusal {
+                message: format!("this run is held: {reason}"),
+                trip: None,
+            });
+        }
+        let over = match config.budget {
+            Some(Budget::Calls(cap)) => self.calls >= cap,
+            Some(Budget::Tokens(cap)) => self.input_tokens + self.output_tokens >= cap,
+            Some(Budget::Usd(cap)) => self.usd >= cap,
+            None => false,
+        };
+        if over {
+            let budget = config.budget.map(|b| b.describe()).unwrap_or_default();
+            let reason = format!("budget of {budget} reached");
+            return Err(Refusal {
+                message: reason.clone(),
+                trip: Some(Trip {
+                    rule: "budget",
+                    reason,
+                }),
+            });
+        }
+        // Under a dollar budget, a call that cannot be priced cannot be
+        // counted, so it is not made.
+        if matches!(config.budget, Some(Budget::Usd(_))) {
+            if let Some(model) = model {
+                if config.price_for(model).is_none() {
+                    return Err(Refusal {
+                        message: format!(
+                            "no price is configured for model `{model}`, so the call cannot be counted against the budget"
+                        ),
+                        trip: None,
+                    });
+                }
+            }
+        }
+        if let (Some(limit), Some(hash)) = (config.loop_limit, hash) {
+            // A repeat counts only if the same request already succeeded.
+            // Sending a failed request again is a retry, not a loop.
+            self.streak = if self.last_hash == Some(hash) && self.last_ok {
+                self.streak + 1
+            } else {
+                1
+            };
+            self.last_hash = Some(hash);
+            self.last_ok = false;
+            if self.streak >= limit {
+                let reason = format!("{limit} identical model calls in a row");
+                return Err(Refusal {
+                    message: reason.clone(),
+                    trip: Some(Trip {
+                        rule: "loop",
+                        reason,
+                    }),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Records how a forwarded call ended.
+    fn complete(
+        &mut self,
+        config: &Config,
+        hash: Option<u64>,
+        ok: bool,
+        usage: Option<Usage>,
+        model: Option<&str>,
+    ) {
+        if hash.is_some() && self.last_hash == hash {
+            self.last_ok = ok;
+        }
+        match usage {
+            Some(usage) => {
+                self.input_tokens += usage.input;
+                self.output_tokens += usage.output;
+                if let Some(price) = model.and_then(|m| config.price_for(m)) {
+                    self.usd += (usage.input as f64 * price.input
+                        + usage.output as f64 * price.output)
+                        / 1_000_000.0;
+                }
+            }
+            None if ok => self.unmetered += 1,
+            None => {}
+        }
+    }
+
+    fn stats(&self) -> Value {
+        json!({
+            "calls": self.calls,
+            "refused": self.refused,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "usd": (self.usd * 1_000_000.0).round() / 1_000_000.0,
+            "unmetered_calls": self.unmetered,
+            "tripped": self.tripped,
+        })
+    }
+}
+
+/// Reads token counts out of one JSON object from a provider: a whole
+/// response, or one event of a stream. Cached input counts as input.
+fn usage_in(value: &Value) -> Option<Usage> {
+    let usage = [
+        &value["usage"],
+        &value["message"]["usage"],
+        &value["response"]["usage"],
+    ]
+    .into_iter()
+    .find(|usage| usage.is_object())?;
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64);
+    let input = match count("prompt_tokens") {
+        Some(prompt) => Some(prompt),
+        None => {
+            let parts = [
+                count("input_tokens"),
+                count("cache_creation_input_tokens"),
+                count("cache_read_input_tokens"),
+            ];
+            parts
+                .iter()
+                .any(Option::is_some)
+                .then(|| parts.iter().flatten().sum())
+        }
+    };
+    let output = count("completion_tokens").or_else(|| count("output_tokens"));
+    (input.is_some() || output.is_some()).then(|| Usage {
+        input: input.unwrap_or(0),
+        output: output.unwrap_or(0),
+    })
+}
+
+/// Follows a response as it is passed through and picks out its usage.
+struct UsageScanner {
+    is_stream: bool,
+    buffer: Vec<u8>,
+    overflow: bool,
+    found: Option<Usage>,
+}
+
+impl UsageScanner {
+    fn new(content_type: &str) -> UsageScanner {
+        UsageScanner {
+            is_stream: content_type.contains("text/event-stream"),
+            buffer: Vec::new(),
+            overflow: false,
+            found: None,
+        }
+    }
+
+    /// Counts in a stream are running totals, so the largest seen wins.
+    fn merge(&mut self, usage: Usage) {
+        let seen = self.found.unwrap_or_default();
+        self.found = Some(Usage {
+            input: seen.input.max(usage.input),
+            output: seen.output.max(usage.output),
+        });
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if !self.is_stream {
+            if self.buffer.len() + bytes.len() > MAX_USAGE_BODY {
+                self.overflow = true;
+                self.buffer.clear();
+            } else if !self.overflow {
+                self.buffer.extend_from_slice(bytes);
+            }
+            return;
+        }
+        self.buffer.extend_from_slice(bytes);
+        while let Some(end) = self.buffer.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=end).collect();
+            self.line(&line);
+        }
+        if self.buffer.len() > MAX_USAGE_BODY {
+            self.buffer.clear();
+        }
+    }
+
+    fn line(&mut self, line: &[u8]) {
+        let Some(data) = line.strip_prefix(b"data:") else {
+            return;
+        };
+        if let Ok(event) = serde_json::from_slice::<Value>(data) {
+            if let Some(usage) = usage_in(&event) {
+                self.merge(usage);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Option<Usage> {
+        if self.is_stream {
+            let rest = std::mem::take(&mut self.buffer);
+            self.line(&rest);
+        } else if let Ok(body) = serde_json::from_slice::<Value>(&self.buffer) {
+            if let Some(usage) = usage_in(&body) {
+                self.merge(usage);
+            }
+        }
+        self.found
+    }
+}
+
+struct State {
+    config: Config,
+    routes: Vec<(String, String)>,
+    meter: Mutex<Meter>,
+    trips: Mutex<Sender<Trip>>,
+    agent: ureq::Agent,
+}
+
+/// A running proxy.
+pub struct Proxy {
+    port: u16,
+    state: Arc<State>,
+}
+
+impl Proxy {
+    /// Starts listening on a loopback port chosen by the system. Trips are
+    /// delivered on the returned channel.
+    pub fn start(config: Config) -> io::Result<(Proxy, Receiver<Trip>)> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let (sender, receiver) = mpsc::channel();
+        // Requests are passed on as the agent wrote them: no headers added,
+        // no redirects followed, and an error status is a response like any
+        // other.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .user_agent(ureq::config::AutoHeaderValue::None)
+            .accept(ureq::config::AutoHeaderValue::None)
+            .accept_encoding(ureq::config::AutoHeaderValue::None)
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .build()
+            .into();
+        let state = Arc::new(State {
+            routes: config.routes(),
+            config,
+            meter: Mutex::new(Meter::default()),
+            trips: Mutex::new(sender),
+            agent,
+        });
+        let for_listener = Arc::clone(&state);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let state = Arc::clone(&for_listener);
+                thread::spawn(move || {
+                    let _ = serve(&state, stream);
+                });
+            }
+        });
+        Ok((Proxy { port, state }, receiver))
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The variables that point an agent's model calls at this proxy.
+    pub fn env(&self) -> Vec<(String, String)> {
+        let base = format!("http://127.0.0.1:{}", self.port);
+        let mut vars = vec![("KILLHOOK_PROXY_URL".to_string(), base.clone())];
+        for (name, _) in &self.state.routes {
+            let variable = match name.as_str() {
+                "anthropic" => "ANTHROPIC_BASE_URL".to_string(),
+                "openai" => "OPENAI_BASE_URL".to_string(),
+                other => format!("KILLHOOK_PROXY_{}", other.to_ascii_uppercase()),
+            };
+            vars.push((variable, format!("{base}/{name}")));
+        }
+        vars
+    }
+
+    pub fn stats(&self) -> Value {
+        let mut stats = self.state.meter.lock().unwrap().stats();
+        stats["budget"] = json!(self.state.config.budget.map(|b| b.describe()));
+        stats["loop_limit"] = json!(self.state.config.loop_limit);
+        stats
+    }
+
+    /// Lets calls through again after a reset. The counters stay, so a run
+    /// held for its budget is held again on its next call.
+    pub fn clear(&self) {
+        let mut meter = self.state.meter.lock().unwrap();
+        meter.tripped = None;
+        meter.last_hash = None;
+        meter.streak = 0;
+    }
+}
+
+struct Request {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+}
+
+fn read_line(reader: &mut impl BufRead, budget: &mut usize) -> io::Result<String> {
+    let mut line = Vec::new();
+    reader
+        .by_ref()
+        .take(*budget as u64 + 1)
+        .read_until(b'\n', &mut line)?;
+    if line.len() > *budget || !line.ends_with(b"\n") {
+        return Err(invalid("request head is too long or cut short"));
+    }
+    *budget -= line.len();
+    String::from_utf8(line)
+        .map(|text| text.trim_end_matches(['\r', '\n']).to_string())
+        .map_err(|_| invalid("request head is not text"))
+}
+
+fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
+    let mut budget = MAX_HEAD;
+    let first = read_line(reader, &mut budget)?;
+    let mut parts = first.split(' ');
+    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid("malformed request line"));
+    };
+    if !version.starts_with("HTTP/1.") {
+        return Err(invalid("only HTTP/1.x is spoken here"));
+    }
+    let mut headers = Vec::new();
+    loop {
+        let line = read_line(reader, &mut budget)?;
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| invalid("malformed header"))?;
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+    }
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let mut body = Vec::new();
+    if header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
+        loop {
+            let mut small = 128;
+            let size_line = read_line(reader, &mut small)?;
+            let size = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16)
+                .map_err(|_| invalid("malformed chunk size"))?;
+            if body.len() + size > MAX_REQUEST_BODY {
+                return Err(invalid("request body is too large"));
+            }
+            if size == 0 {
+                // Trailers, if any, up to the blank line.
+                let mut trailers = 4096;
+                while !read_line(reader, &mut trailers)?.is_empty() {}
+                break;
+            }
+            let start = body.len();
+            body.resize(start + size, 0);
+            reader.read_exact(&mut body[start..])?;
+            let mut crlf = 8;
+            read_line(reader, &mut crlf)?;
+        }
+    } else if let Some(length) = header("content-length") {
+        let length: usize = length
+            .parse()
+            .map_err(|_| invalid("malformed content-length"))?;
+        if length > MAX_REQUEST_BODY {
+            return Err(invalid("request body is too large"));
+        }
+        body.resize(length, 0);
+        reader.read_exact(&mut body)?;
+    }
+    Ok(Request {
+        method: method.to_string(),
+        target: target.to_string(),
+        headers,
+        body,
+    })
+}
+
+fn respond_json(stream: &mut TcpStream, status: &str, kind: &str, message: &str) -> io::Result<()> {
+    // Shaped so that the common SDKs show the message to the agent.
+    let body = json!({
+        "type": "error",
+        "error": { "type": kind, "message": format!("KillHook: {message}") },
+    })
+    .to_string();
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    stream.flush()
+}
+
+/// Headers that belong to one connection and are not passed on.
+const HOP_BY_HOP: [&str; 9] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    let mut writer = stream.try_clone()?;
+    let request = match read_request(&mut BufReader::new(stream)) {
+        Ok(request) => request,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            return respond_json(
+                &mut writer,
+                "400 Bad Request",
+                "invalid_request",
+                &e.to_string(),
+            );
+        }
+        Err(e) => return Err(e),
+    };
+
+    // "/<route>/<rest>" goes to "<upstream>/<rest>".
+    let path = request.target.trim_start_matches('/');
+    let (route, rest) = path.split_once('/').unwrap_or((path, ""));
+    let Some((_, upstream)) = state.routes.iter().find(|(name, _)| name == route) else {
+        return respond_json(
+            &mut writer,
+            "404 Not Found",
+            "not_found",
+            &format!("no upstream is configured for `/{route}`"),
+        );
+    };
+    let url = format!("{upstream}/{rest}");
+
+    let parsed = serde_json::from_slice::<Value>(&request.body).ok();
+    let model = parsed
+        .as_ref()
+        .and_then(|body| body["model"].as_str())
+        .map(str::to_string);
+    // Only a call with a body can be a repeated model call.
+    let hash = (!request.body.is_empty()).then(|| {
+        let mut hasher = DefaultHasher::new();
+        (&request.method, &url, &request.body).hash(&mut hasher);
+        hasher.finish()
+    });
+
+    let admitted = state
+        .meter
+        .lock()
+        .unwrap()
+        .admit(&state.config, hash, model.as_deref());
+    if let Err(refusal) = admitted {
+        let answered = respond_json(
+            &mut writer,
+            "403 Forbidden",
+            "killhook_refused",
+            &refusal.message,
+        );
+        if let Some(trip) = refusal.trip {
+            let _ = state.trips.lock().unwrap().send(trip);
+        }
+        return answered;
+    }
+
+    let mut builder = ureq::http::Request::builder()
+        .method(request.method.as_str())
+        .uri(&url);
+    for (name, value) in &request.headers {
+        let skip = HOP_BY_HOP.contains(&name.as_str())
+            || matches!(
+                name.as_str(),
+                "host" | "content-length" | "accept-encoding" | "expect"
+            );
+        if !skip {
+            builder = builder.header(name, value);
+        }
+    }
+    // Ask for an uncompressed answer so that usage can be read from it.
+    builder = builder.header("accept-encoding", "identity");
+    let outcome = builder
+        .body(request.body)
+        .map_err(|e| e.to_string())
+        .and_then(|upstream_request| state.agent.run(upstream_request).map_err(|e| e.to_string()));
+    let mut response = match outcome {
+        Ok(response) => response,
+        Err(message) => {
+            state.meter.lock().unwrap().complete(
+                &state.config,
+                hash,
+                false,
+                None,
+                model.as_deref(),
+            );
+            return respond_json(
+                &mut writer,
+                "502 Bad Gateway",
+                "upstream_unreachable",
+                &format!("could not reach the provider: {message}"),
+            );
+        }
+    };
+
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let no_body = request.method == "HEAD" || matches!(status.as_u16(), 204 | 304);
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("")
+    );
+    for (name, value) in response.headers() {
+        let name = name.as_str();
+        if HOP_BY_HOP.contains(&name) || (name == "content-length" && !no_body) {
+            continue;
+        }
+        if let Ok(value) = value.to_str() {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    if !no_body {
+        head.push_str("transfer-encoding: chunked\r\n");
+    }
+    head.push_str("connection: close\r\n\r\n");
+
+    let mut scanner = UsageScanner::new(&content_type);
+    // Pass the body through as it arrives, so a stream stays a stream.
+    let passed = (|| -> io::Result<()> {
+        writer.write_all(head.as_bytes())?;
+        if no_body {
+            return writer.flush();
+        }
+        let mut reader = response.body_mut().as_reader();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let n = reader.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            scanner.feed(&chunk[..n]);
+            write!(writer, "{n:x}\r\n")?;
+            writer.write_all(&chunk[..n])?;
+            writer.write_all(b"\r\n")?;
+            writer.flush()?;
+        }
+        writer.write_all(b"0\r\n\r\n")?;
+        writer.flush()
+    })();
+    // Whatever was used is counted, even if the agent hung up half way.
+    state.meter.lock().unwrap().complete(
+        &state.config,
+        hash,
+        status.is_success(),
+        scanner.finish(),
+        model.as_deref(),
+    );
+    passed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(budget: Option<Budget>, loop_limit: Option<u32>) -> Config {
+        Config {
+            budget,
+            loop_limit,
+            prices: parse_prices(
+                r#"{"big-": {"input": 10, "output": 50}, "big-mini": {"input": 1, "output": 5}}"#,
+            )
+            .unwrap(),
+            ..Config::default()
+        }
+    }
+
+    fn used(input: u64, output: u64) -> Option<Usage> {
+        Some(Usage { input, output })
+    }
+
+    #[test]
+    fn budgets_parse() {
+        assert_eq!(Budget::parse("40calls"), Ok(Budget::Calls(40)));
+        assert_eq!(Budget::parse("250000tok"), Ok(Budget::Tokens(250_000)));
+        assert_eq!(Budget::parse("2.50usd"), Ok(Budget::Usd(2.5)));
+        for bad in [
+            "", "40", "calls", "-1calls", "1.5tok", "nanusd", "-2usd", "5 usd",
+        ] {
+            assert!(Budget::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn call_budget_refuses_exactly_at_the_cap() {
+        let config = config(Some(Budget::Calls(3)), None);
+        let mut meter = Meter::default();
+        for _ in 0..3 {
+            assert!(meter.admit(&config, Some(1), None).is_ok());
+        }
+        let refusal = meter.admit(&config, Some(1), None).unwrap_err();
+        assert_eq!(refusal.trip.as_ref().map(|t| t.rule), Some("budget"));
+        assert_eq!(meter.calls, 3, "the refused call is not counted as made");
+        // Further calls are refused without tripping again.
+        let again = meter.admit(&config, Some(2), None).unwrap_err();
+        assert!(again.trip.is_none());
+        assert_eq!(meter.refused, 2);
+    }
+
+    #[test]
+    fn token_budget_counts_what_the_provider_reports() {
+        let config = config(Some(Budget::Tokens(1000)), None);
+        let mut meter = Meter::default();
+        assert!(meter.admit(&config, None, None).is_ok());
+        meter.complete(&config, None, true, used(600, 399), None);
+        assert!(
+            meter.admit(&config, None, None).is_ok(),
+            "999 is below the cap"
+        );
+        meter.complete(&config, None, true, used(1, 0), None);
+        assert!(meter.admit(&config, None, None).is_err(), "1000 is the cap");
+    }
+
+    #[test]
+    fn dollar_budget_uses_the_longest_matching_price() {
+        let config = config(Some(Budget::Usd(1.0)), None);
+        let mut meter = Meter::default();
+        assert!(meter.admit(&config, None, Some("big-1")).is_ok());
+        // 10,000 in at 10 per million and 10,000 out at 50 per million.
+        meter.complete(&config, None, true, used(10_000, 10_000), Some("big-1"));
+        assert!((meter.usd - 0.6).abs() < 1e-9);
+        assert!(meter.admit(&config, None, Some("big-mini-2")).is_ok());
+        meter.complete(
+            &config,
+            None,
+            true,
+            used(100_000, 60_000),
+            Some("big-mini-2"),
+        );
+        assert!((meter.usd - 1.0).abs() < 1e-9, "{}", meter.usd);
+        assert!(meter.admit(&config, None, Some("big-1")).is_err());
+    }
+
+    #[test]
+    fn dollar_budget_refuses_a_model_with_no_price() {
+        let config = config(Some(Budget::Usd(1.0)), None);
+        let mut meter = Meter::default();
+        let refusal = meter.admit(&config, None, Some("other-model")).unwrap_err();
+        assert!(refusal.trip.is_none(), "refused, but the run is not held");
+        assert!(refusal.message.contains("no price"));
+        assert!(meter.admit(&config, None, Some("big-1")).is_ok());
+    }
+
+    #[test]
+    fn loop_trips_on_the_nth_identical_call_and_not_before() {
+        let config = config(None, Some(3));
+        let mut meter = Meter::default();
+        for _ in 0..2 {
+            assert!(meter.admit(&config, Some(7), None).is_ok());
+            meter.complete(&config, Some(7), true, None, None);
+        }
+        let refusal = meter.admit(&config, Some(7), None).unwrap_err();
+        assert_eq!(refusal.trip.map(|t| t.rule), Some("loop"));
+        assert_eq!(meter.calls, 2);
+    }
+
+    #[test]
+    fn a_different_call_resets_the_count() {
+        let config = config(None, Some(3));
+        let mut meter = Meter::default();
+        for hash in [7, 7, 8, 7, 7, 8, 8] {
+            assert!(meter.admit(&config, Some(hash), None).is_ok(), "{hash}");
+            meter.complete(&config, Some(hash), true, None, None);
+        }
+        assert!(meter.admit(&config, Some(8), None).is_err());
+    }
+
+    #[test]
+    fn retries_of_a_failed_call_are_not_a_loop() {
+        let config = config(None, Some(3));
+        let mut meter = Meter::default();
+        for _ in 0..6 {
+            assert!(meter.admit(&config, Some(7), None).is_ok());
+            meter.complete(&config, Some(7), false, None, None);
+        }
+        // Calls without a body are never counted.
+        for _ in 0..6 {
+            assert!(meter.admit(&config, None, None).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_trip_is_remembered() {
+        let config = config(None, Some(2));
+        let mut meter = Meter::default();
+        assert!(meter.admit(&config, Some(7), None).is_ok());
+        meter.complete(&config, Some(7), true, None, None);
+        assert!(meter.admit(&config, Some(7), None).is_err());
+        assert!(meter.tripped.is_some());
+    }
+
+    #[test]
+    fn usage_is_read_from_both_providers_shapes() {
+        let anthropic = json!({"usage": {"input_tokens": 10, "cache_read_input_tokens": 90, "output_tokens": 25}});
+        assert_eq!(usage_in(&anthropic), used(100, 25));
+        let openai =
+            json!({"usage": {"prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42}});
+        assert_eq!(usage_in(&openai), used(12, 30));
+        let responses = json!({"type": "response.completed", "response": {"usage": {"input_tokens": 5, "output_tokens": 6}}});
+        assert_eq!(usage_in(&responses), used(5, 6));
+        assert_eq!(usage_in(&json!({"usage": null})), None);
+        assert_eq!(usage_in(&json!({"id": "x"})), None);
+    }
+
+    #[test]
+    fn usage_is_followed_through_a_stream_split_anywhere() {
+        let stream = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":40,\"output_tokens\":1}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":17}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        for size in [1, 7, 64, stream.len()] {
+            let mut scanner = UsageScanner::new("text/event-stream; charset=utf-8");
+            for piece in stream.as_bytes().chunks(size) {
+                scanner.feed(piece);
+            }
+            assert_eq!(scanner.finish(), used(40, 17), "chunk size {size}");
+        }
+        let mut whole = UsageScanner::new("application/json");
+        whole.feed(br#"{"usage":{"input_tokens":3,"#);
+        whole.feed(br#""output_tokens":4}}"#);
+        assert_eq!(whole.finish(), used(3, 4));
+    }
+
+    #[test]
+    fn upstreams_and_prices_parse() {
+        assert_eq!(
+            parse_upstream("stub=http://127.0.0.1:9/"),
+            Ok(("stub".to_string(), "http://127.0.0.1:9".to_string()))
+        );
+        assert!(parse_upstream("stub").is_err());
+        assert!(parse_upstream("Bad-Name=http://x").is_err());
+        assert!(parse_upstream("stub=ftp://x").is_err());
+        assert!(parse_prices("[]").is_err());
+        assert!(parse_prices(r#"{"m": {"input": 1}}"#).is_err());
+        assert!(parse_prices(r#"{"m": {"input": -1, "output": 1}}"#).is_err());
+        let routes = Config {
+            upstreams: vec![
+                ("anthropic".into(), "http://stub".into()),
+                ("local".into(), "http://l".into()),
+            ],
+            ..Config::default()
+        }
+        .routes();
+        assert_eq!(
+            routes[0],
+            ("anthropic".to_string(), "http://stub".to_string())
+        );
+        assert_eq!(routes.len(), 3);
+    }
+
+    #[test]
+    fn request_reader_handles_lengths_and_chunks() {
+        let plain = b"POST /anthropic/v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhelloEXTRA";
+        let request = read_request(&mut BufReader::new(&plain[..])).unwrap();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/anthropic/v1/messages");
+        assert_eq!(request.body, b"hello");
+        let chunked = b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\n\r\n";
+        let request = read_request(&mut BufReader::new(&chunked[..])).unwrap();
+        assert_eq!(request.body, b"abcde");
+        assert!(read_request(&mut BufReader::new(&b"GARBAGE\r\n\r\n"[..])).is_err());
+        assert!(read_request(&mut BufReader::new(&b"GET / HTTP/1.1\r\nHost: x"[..])).is_err());
+        let huge = format!(
+            "POST /x HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_REQUEST_BODY + 1
+        );
+        assert!(read_request(&mut BufReader::new(huge.as_bytes())).is_err());
+    }
+}
