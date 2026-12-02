@@ -1,0 +1,355 @@
+//! Regression tests for defects found by an independent review on
+//! 2 December 2026: orders issued in parallel, first-use key creation in
+//! parallel, one run reaching another run's supervisor, and a kill landing
+//! while a run is starting.
+#![cfg(unix)]
+
+use killhookd::client;
+use killhookd::paths::Paths;
+use killhookd::sign;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Mutex;
+use std::thread::{self, sleep};
+use std::time::{Duration, Instant};
+
+const OWNER: &str = "tester";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Env {
+    root: PathBuf,
+    started: Mutex<Vec<Child>>,
+}
+
+impl Env {
+    fn new(tag: &str) -> Env {
+        let root = std::env::temp_dir().join(format!("kh-m4-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("work")).unwrap();
+        Env {
+            root,
+            started: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root.join("work")
+    }
+
+    fn paths(&self) -> Paths {
+        let state = self.root.join("state");
+        Paths::from_dirs(&state, &state.join("sock"))
+    }
+
+    fn vf(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_violetfish"));
+        command
+            .env("KILLHOOK_STATE_DIR", self.root.join("state"))
+            .env("KILLHOOK_HOMES_DIR", self.root.join("homes"))
+            .env("USER", OWNER)
+            .env("KH_LOG", self.work().join("log"))
+            .env("KILLHOOKD_BIN", "self")
+            .current_dir(self.work());
+        command
+    }
+
+    fn killhook(&self, args: &[&str]) -> Output {
+        self.vf().arg("killhook").args(args).output().unwrap()
+    }
+
+    /// Starts a contained fake agent in the background.
+    fn start(&self, label: &str, interpreter: &str, script: &str, args: &[&str]) {
+        let child = self
+            .vf()
+            .args(["killhook", "run", "--name", label, "--workspace"])
+            .arg(self.work())
+            .arg("--allow-ro")
+            .arg(agents_dir())
+            .args(["--env", "KH_LOG", "--", interpreter])
+            .arg(agents_dir().join(script))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.started.lock().unwrap().push(child);
+    }
+
+    /// The live status of every run, by label.
+    fn runs(&self) -> Vec<Value> {
+        let output = self.killhook(&["status", "--json"]);
+        serde_json::from_slice::<Value>(&output.stdout)
+            .ok()
+            .and_then(|status| status["runs"].as_array().cloned())
+            .unwrap_or_default()
+    }
+
+    fn run_named(&self, label: &str) -> Option<Value> {
+        let prefix = format!("anl://{OWNER}/{label}/");
+        self.runs()
+            .into_iter()
+            .find(|run| run["name"].as_str().is_some_and(|n| n.starts_with(&prefix)))
+    }
+
+    /// Waits until the run has processes and returns its name.
+    fn wait_for_run(&self, label: &str) -> String {
+        wait_until(&format!("run {label}"), || {
+            let run = self.run_named(label)?;
+            let started = run["pids"].as_array().is_some_and(|p| !p.is_empty());
+            started.then(|| run["name"].as_str().unwrap().to_string())
+        })
+    }
+
+    fn log(&self) -> Vec<String> {
+        fs::read_to_string(self.work().join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let prefix = format!("anl://{OWNER}");
+        let _ = self.killhook(&["reset", &prefix, "--reason", "test cleanup"]);
+        let _ = self.killhook(&["kill", &prefix, "--reason", "test cleanup"]);
+        for mut child in self.started.lock().unwrap().drain(..) {
+            let deadline = Instant::now() + TIMEOUT;
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                sleep(Duration::from_millis(20));
+            }
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn agents_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/agents")
+        .canonicalize()
+        .unwrap()
+}
+
+fn wait_until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(50));
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+// ---- Orders issued at the same moment ----
+
+#[test]
+fn orders_issued_in_parallel_are_all_applied() {
+    let env = Env::new("parallel");
+    let labels = ["a1", "a2", "a3", "a4", "a5", "a6"];
+    for label in labels {
+        env.start(label, "sh", "ignore_stop.sh", &[]);
+    }
+    let names: Vec<String> = labels.iter().map(|l| env.wait_for_run(l)).collect();
+    // One key, made before the rush, so that this test is about orders only.
+    assert!(env
+        .vf()
+        .args(["keys", "init"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    for round in 0..3 {
+        let outputs: Vec<Output> = thread::scope(|scope| {
+            let handles: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let env = &env;
+                    scope.spawn(move || env.killhook(&["hold", name, "--reason", "all stop"]))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (name, output) in names.iter().zip(&outputs) {
+            assert!(
+                output.status.success(),
+                "round {round}: hold of {name} failed: {}{}",
+                text(&output.stdout),
+                text(&output.stderr)
+            );
+        }
+        for label in labels {
+            assert_eq!(
+                env.run_named(label).unwrap()["state"],
+                "held",
+                "round {round}: {label} was told to hold and is still running"
+            );
+        }
+        let prefix = format!("anl://{OWNER}");
+        assert!(env
+            .killhook(&["reset", &prefix, "--reason", "again"])
+            .status
+            .success());
+        for label in labels {
+            assert_eq!(env.run_named(label).unwrap()["state"], "running");
+        }
+    }
+}
+
+#[test]
+fn a_refused_order_is_reported_as_a_failure() {
+    let env = Env::new("refused");
+    env.start("victim", "sh", "ignore_stop.sh", &[]);
+    let name = env.wait_for_run("victim");
+    // The operator's key is no longer accepted on this machine.
+    let (identity, _) = sign::load_or_create_identity(&env.paths()).unwrap();
+    assert!(sign::revoke(&env.paths(), &identity.kid).unwrap());
+
+    let output = env.killhook(&["hold", &name, "--reason", "stop"]);
+    assert_eq!(env.run_named("victim").unwrap()["state"], "running");
+    assert!(!output.status.success(), "the command claimed success");
+    let said = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    assert!(said.contains("NOT applied"), "{said}");
+    assert!(said.contains("still running"), "{said}");
+
+    // Accept the key again, so that the cleanup's kill is obeyed.
+    sign::enrol(
+        &env.paths(),
+        &identity.public_record(),
+        &[sign::Role::Stop, sign::Role::Reset],
+    )
+    .unwrap();
+}
+
+// ---- First use, several commands at once ----
+
+#[test]
+fn parallel_first_use_creates_one_key() {
+    let env = Env::new("firstkey");
+    let outputs: Vec<Output> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let env = &env;
+                scope.spawn(move || env.vf().args(["keys", "init"]).output().unwrap())
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let kids: Vec<String> = outputs
+        .iter()
+        .map(|o| text(&o.stdout).split(' ').next().unwrap().to_string())
+        .collect();
+    assert!(outputs.iter().all(|o| o.status.success()));
+    assert!(kids.iter().all(|kid| kid == &kids[0]), "{kids:?}");
+    let trusted = sign::list_trusted(&env.paths()).unwrap();
+    assert_eq!(trusted.len(), 1, "one operator, one enrolled key");
+    assert_eq!(trusted[0].kid, kids[0]);
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(|o| text(&o.stdout).contains("created"))
+            .count(),
+        1
+    );
+}
+
+// ---- One run reaching another run's supervisor ----
+
+#[test]
+fn an_agent_gets_nothing_from_another_runs_supervisor() {
+    let env = Env::new("crossrun");
+    env.start("target", "sh", "ignore_stop.sh", &[]);
+    let target = env.wait_for_run("target");
+    let socket = client::list_runs(&env.paths())
+        .unwrap()
+        .into_iter()
+        .find(|run| run.name == target)
+        .unwrap()
+        .socket;
+
+    env.start(
+        "prowler",
+        "perl",
+        "other_run.pl",
+        &[socket.to_str().unwrap()],
+    );
+    let log = wait_until("the prowler to finish probing", || {
+        let log = env.log();
+        (log.len() >= 2).then_some(log)
+    });
+    // The status request is refused: no name, no process IDs, no workspace.
+    let reply: Value = serde_json::from_str(&log[0]).unwrap_or(json!({ "raw": log[0] }));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply.get("status").is_none(), "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("another run"),
+        "{reply}"
+    );
+
+    // Its idle connections are dropped, and do not get in the operator's way.
+    let started = Instant::now();
+    let output = env.killhook(&["kill", &target, "--reason", "still in charge"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+// ---- A kill landing while a run is starting ----
+
+#[test]
+fn a_supervisor_does_not_start_an_agent_whose_name_is_latched() {
+    let env = Env::new("startrace");
+    // The kill has been issued: the name is latched. The `run` command's own
+    // check has already passed, so the supervisor is started directly, as it
+    // would be if the kill had landed between that check and this point.
+    let name = format!("anl://{OWNER}/racer/r-0000aaaa");
+    assert!(env
+        .killhook(&["kill", &name, "--reason", "too late"])
+        .status
+        .success());
+    let marker = env.work().join("agent-ran");
+    let state = env.root.join("state");
+    let output = env
+        .vf()
+        .args([
+            "__supervise",
+            "--name",
+            &name,
+            "--run-id",
+            "0000aaaa",
+            "--workspace",
+        ])
+        .arg(env.work())
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--sock-dir")
+        .arg(state.join("sock"))
+        .args(["--", "sh", "-c"])
+        .arg(format!("touch '{}'", marker.display()))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(
+        !marker.exists(),
+        "the agent ran although its name was killed"
+    );
+    assert!(text(&output.stderr).contains("latched"), "{output:?}");
+    assert!(env.runs().is_empty(), "no run is left registered");
+}

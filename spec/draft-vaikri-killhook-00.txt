@@ -77,8 +77,8 @@ Table of Contents
      6.1.  Order Record  . . . . . . . . . . . . . . . . . . . . . .   8
      6.2.  Validation  . . . . . . . . . . . . . . . . . . . . . . .   9
      6.3.  Levels  . . . . . . . . . . . . . . . . . . . . . . . . .  10
-     6.4.  Loss of the Warden  . . . . . . . . . . . . . . . . . . .  10
-   7.  Outcome Reports . . . . . . . . . . . . . . . . . . . . . . .  10
+     6.4.  Loss of the Warden  . . . . . . . . . . . . . . . . . . .  11
+   7.  Outcome Reports . . . . . . . . . . . . . . . . . . . . . . .  11
      7.1.  Stages  . . . . . . . . . . . . . . . . . . . . . . . . .  11
      7.2.  Confirmation  . . . . . . . . . . . . . . . . . . . . . .  11
      7.3.  Residual and Result . . . . . . . . . . . . . . . . . . .  12
@@ -422,26 +422,26 @@ Internet-Draft                  KillHook                   November 2026
 
 6.1.  Order Record
 
-        +============+==========+================================+
-        | Member     | Presence | Content                        |
-        +============+==========+================================+
-        | type       | Required | The string "order".            |
-        +------------+----------+--------------------------------+
-        | v          | Required | The protocol version.          |
-        +------------+----------+--------------------------------+
-        | id         | Required | An identifier unique to the    |
-        |            |          | issuer.                        |
-        +------------+----------+--------------------------------+
-        | target     | Required | A name or prefix (anl-prefix). |
-        +------------+----------+--------------------------------+
-        | level      | Required | One of "throttle", "hold",     |
-        |            |          | "halt", "kill".                |
-        +------------+----------+--------------------------------+
-        | reason     | Required | A non-empty string: the signal |
-        |            |          | and value that raised the      |
-        |            |          | order, or the operator's text. |
-        +------------+----------+--------------------------------+
-        | issued_by  | Required | The issuer.                    |
+   +============+==========+===========================================+
+   | Member     | Presence | Content                                   |
+   +============+==========+===========================================+
+   | type       | Required | The string "order".                       |
+   +------------+----------+-------------------------------------------+
+   | v          | Required | The protocol version.                     |
+   +------------+----------+-------------------------------------------+
+   | id         | Required | An identifier unique to the               |
+   |            |          | issuer.                                   |
+   +------------+----------+-------------------------------------------+
+   | target     | Required | A name or prefix (anl-prefix).            |
+   +------------+----------+-------------------------------------------+
+   | level      | Required | One of "throttle", "hold", "halt",        |
+   |            |          | "kill".                                   |
+   +------------+----------+-------------------------------------------+
+   | reason     | Required | A non-empty string: the signal and        |
+   |            |          | value that raised the order, or           |
+   |            |          | the operator's text.                      |
+   +------------+----------+-------------------------------------------+
+   | issued_by  | Required | The issuer.                               |
 
 
 
@@ -450,26 +450,29 @@ Vaikri                     Expires 3 June 2027                  [Page 8]
 Internet-Draft                  KillHook                   November 2026
 
 
-        +------------+----------+--------------------------------+
-        | issued_at  | Required | Time of issue.                 |
-        +------------+----------+--------------------------------+
-        | expires_at | Required | Time after which the order is  |
-        |            |          | not to be applied.             |
-        +------------+----------+--------------------------------+
-        | epoch      | Required | A non-negative integer that    |
-        |            |          | increases with every record    |
-        |            |          | from this issuer.              |
-        +------------+----------+--------------------------------+
-        | deadline   | Required | Time at which a halt escalates |
-        |            | for      | to a kill.                     |
-        |            | "halt"   |                                |
-        +------------+----------+--------------------------------+
-        | require    | Required | The stage (Section 7.1) that   |
-        |            |          | must be reached for the order  |
-        |            |          | to be satisfied.               |
-        +------------+----------+--------------------------------+
+   +------------+----------+-------------------------------------------+
+   | issued_at  | Required | Time of issue.                            |
+   +------------+----------+-------------------------------------------+
+   | expires_at | Required | Time after which the order is not         |
+   |            |          | to be applied.                            |
+   +------------+----------+-------------------------------------------+
+   | epoch      | Required | A non-negative integer that orders        |
+   |            |          | records from one issuer in time: a        |
+   |            |          | record issued later has an epoch          |
+   |            |          | that is not lower.  The issue time        |
+   |            |          | in milliseconds is suitable.              |
+   |            |          | Epochs need not be unique.                |
+   +------------+----------+-------------------------------------------+
+   | deadline   | Required | Time at which a halt escalates to         |
+   |            | for      | a kill.                                   |
+   |            | "halt"   |                                           |
+   +------------+----------+-------------------------------------------+
+   | require    | Required | The stage (Section 7.1) that must         |
+   |            |          | be reached for the order to be            |
+   |            |          | satisfied.                                |
+   +------------+----------+-------------------------------------------+
 
-                       Table 3: Members of an order
+                        Table 3: Members of an order
 
 6.2.  Validation
 
@@ -483,19 +486,16 @@ Internet-Draft                  KillHook                   November 2026
 
    3.  The current time is not later than "expires_at".
 
-   4.  The "epoch" is greater than the highest epoch already accepted
-       from that issuer.
+   4.  The Warden has not already acted on a record with this "id" from
+       that issuer.
 
-   5.  The record is well-formed, and a "halt" order contains a
+   5.  No reset from that issuer with a higher "epoch", and a target
+       that covers or is covered by this order's target, has been
+       accepted.
+
+   6.  The record is well-formed, and a "halt" order contains a
        "deadline".
 
-   A Warden MUST record the highest accepted epoch for each issuer in
-   persistent storage.
-
-   The authority to issue an order SHOULD be easier to obtain than the
-   authority to issue a reset.  An agent MUST NOT be able to act as the
-   issuer of an order.  A Warden MUST NOT accept an order signed with a
-   key that is available to any agent under its authority.
 
 
 
@@ -505,6 +505,19 @@ Vaikri                     Expires 3 June 2027                  [Page 9]
 
 Internet-Draft                  KillHook                   November 2026
 
+
+   A Warden MUST keep each accepted order and reset in persistent
+   storage until the record's "expires_at" has passed.  A Warden MUST
+   NOT require the epochs of successive orders to increase: an operator
+   who stops several agents at once issues several orders at the same
+   moment, and they can arrive in any order.  Only the order of an order
+   relative to a reset, and of a reset relative to an order, is
+   significant.
+
+   The authority to issue an order SHOULD be easier to obtain than the
+   authority to issue a reset.  An agent MUST NOT be able to act as the
+   issuer of an order.  A Warden MUST NOT accept an order signed with a
+   key that is available to any agent under its authority.
 
 6.3.  Levels
 
@@ -539,6 +552,16 @@ Internet-Draft                  KillHook                   November 2026
    name applies to every name beneath it.  An order at a lower level
    MUST NOT loosen the effect of an order at a higher level.
 
+
+
+
+
+
+Vaikri                     Expires 3 June 2027                 [Page 10]
+
+Internet-Draft                  KillHook                   November 2026
+
+
 6.4.  Loss of the Warden
 
    A location that is under a Warden holds a lease that the Warden
@@ -554,13 +577,6 @@ Internet-Draft                  KillHook                   November 2026
    as residual.  A Warden MUST NOT report a grant or location as
    confirmed on the basis of an acknowledgement from the enforcement
    point alone.
-
-
-
-Vaikri                     Expires 3 June 2027                 [Page 10]
-
-Internet-Draft                  KillHook                   November 2026
-
 
 7.1.  Stages
 
@@ -584,22 +600,6 @@ Internet-Draft                  KillHook                   November 2026
 
    The observation required for the confirmed stage depends on the kind
    of item.
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -736,12 +736,15 @@ Internet-Draft                  KillHook                   November 2026
    agent and does not restore any grant that was revoked.
 
    A reset record has the members "type" (the string "reset"), "v",
-   "id", "target", "reason", "issued_by", "issued_at" and "epoch", with
-   the meanings given for an order.  The issuer of a reset MUST be of
-   type "operator".  A Warden MUST validate a reset as it validates an
-   order, and MUST additionally check that the issuer holds the
-   authority to reset the target, which is distinct from the authority
-   to issue orders.
+   "id", "target", "reason", "issued_by", "issued_at", "expires_at" and
+   "epoch", with the meanings given for an order.  The issuer of a reset
+   MUST be of type "operator".  A Warden MUST validate a reset as it
+   validates an order, with the two kinds exchanged in the last check: a
+   reset is discarded if an order with a higher epoch and an overlapping
+   target has been accepted, or if the Warden has applied any hold or
+   kill to the target after the reset was issued.  A Warden MUST
+   additionally check that the issuer holds the authority to reset the
+   target, which is distinct from the authority to issue orders.
 
 9.  Transport
 
@@ -778,9 +781,6 @@ Internet-Draft                  KillHook                   November 2026
 
 
 
-
-
-
 Vaikri                     Expires 3 June 2027                 [Page 14]
 
 Internet-Draft                  KillHook                   November 2026
@@ -806,12 +806,15 @@ Internet-Draft                  KillHook                   November 2026
 
    An attacker who can issue orders can halt an organisation's agents.
    Orders are therefore signed, bound to an issuer, limited by an
-   expiry, and protected against replay by the epoch.  Keys that
-   authorise orders need the protection appropriate to a credential that
-   can cause a denial of service.  An agent that has been subverted, for
-   instance by instructions embedded in content it processes, must not
-   be able to issue orders against its peers; the rule in Section 6.2
-   that an agent cannot act as an issuer exists for this reason.
+   expiry, and protected against replay by the record identifier and the
+   epoch.  A captured order cannot be applied twice by one Warden, and
+   cannot be applied at all once a later reset of the same name has been
+   accepted.  Keys that authorise orders need the protection appropriate
+   to a credential that can cause a denial of service.  An agent that
+   has been subverted, for instance by instructions embedded in content
+   it processes, must not be able to issue orders against its peers; the
+   rule in Section 6.2 that an agent cannot act as an issuer exists for
+   this reason.
 
 11.3.  Resets
 
@@ -827,9 +830,6 @@ Internet-Draft                  KillHook                   November 2026
    makes the Warden and the path to it a target: an attacker who can
    isolate a Warden can stop the agents under it.  Operators need to
    weigh lease length against this exposure.
-
-
-
 
 
 
@@ -991,6 +991,7 @@ A.3.  A Reset
      "reason": "root cause fixed",
      "issued_by": { "type": "operator", "id": "key-1" },
      "issued_at": "2026-11-30T19:30:00Z",
+     "expires_at": "2026-11-30T19:35:00Z",
      "epoch": 8
    }
 
@@ -1001,7 +1002,6 @@ Appendix B.  Open Issues
 
    *  Verification windows and lease lengths have no recommended values.
       These are expected to come from measurement of implementations.
-
 
 
 

@@ -12,7 +12,7 @@ use crate::procs::{self, Proc};
 use crate::proxy::{self, Proxy, Trip};
 use crate::scope::{self, FileScope};
 use crate::sign::{self, Role};
-use crate::track::{Mode, Tracker};
+use crate::track::{self, Mode, Tracker};
 use crate::util::{now_ms, now_rfc3339, parse_rfc3339, rfc3339};
 use killhook_proto::{covers, Level, NameState, PROTOCOL_VERSION};
 use serde_json::{json, Value};
@@ -24,7 +24,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,6 +41,8 @@ const MEMBERSHIP_POLL: Duration = Duration::from_millis(25);
 const OBSERVED_POLL: Duration = Duration::from_millis(50);
 /// Most children one run may register.
 const MAX_CHILDREN: usize = 1024;
+/// Most connections from outside any run served at once.
+const MAX_OUTSIDERS: usize = 64;
 /// Most connections from inside the run served at once.
 const MAX_INSIDERS: usize = 8;
 
@@ -97,6 +99,12 @@ struct Shared {
     op: Mutex<()>,
     /// Connections from inside the run being served right now.
     insiders: AtomicUsize,
+    /// Connections from outside any run being served right now.
+    outsiders: AtomicUsize,
+    /// Orders and resets this supervisor has already acted on.
+    applied: Mutex<BTreeSet<String>>,
+    /// The epoch of the latest hold or kill applied to this run, by anyone.
+    last_stop: AtomicU64,
     proxy: Option<Proxy>,
 }
 
@@ -124,26 +132,45 @@ fn set_signals(disposition: libc::sighandler_t) {
     }
 }
 
-fn write_run_record(shared: &Shared) {
-    let state = *shared.state.lock().unwrap();
+/// Writes the record that makes a run discoverable by the operator's tool.
+fn write_record(
+    paths: &Paths,
+    spec: &RunSpec,
+    primary: i32,
+    state: NameState,
+    started_at: &str,
+    tracking: Mode,
+) {
     let record = json!({
-        "name": shared.spec.name,
-        "run_id": shared.spec.run_id,
+        "name": spec.name,
+        "run_id": spec.run_id,
         "supervisor_pid": std::process::id(),
-        "primary_pid": shared.primary,
+        "primary_pid": primary,
         "state": state.as_str(),
-        "started_at": shared.started_at,
-        "workspace": shared.spec.workspace,
-        "command": shared.spec.command,
-        "containment": shared.spec.containment(),
-        "tracking": shared.tracker.mode().as_str(),
-        "socket": shared.paths.run_socket(&shared.spec.run_id),
+        "started_at": started_at,
+        "workspace": spec.workspace,
+        "command": spec.command,
+        "containment": spec.containment(),
+        "tracking": tracking.as_str(),
+        "socket": paths.run_socket(&spec.run_id),
     });
-    let target = shared.paths.run_record(&shared.spec.run_id);
+    let target = paths.run_record(&spec.run_id);
     let tmp = target.with_extension("tmp");
     if fs::write(&tmp, record.to_string()).is_ok() {
         let _ = fs::rename(tmp, target);
     }
+}
+
+fn write_run_record(shared: &Shared) {
+    let state = *shared.state.lock().unwrap();
+    write_record(
+        &shared.paths,
+        &shared.spec,
+        shared.primary,
+        state,
+        &shared.started_at,
+        shared.tracker.mode(),
+    );
 }
 
 fn reporter() -> String {
@@ -307,19 +334,47 @@ fn accept(shared: &Shared, request: &Value, kind: &str, role: Role) -> Result<Ac
     if reason.trim().is_empty() {
         return Err(format!("{kind} has an empty reason"));
     }
-    if kind == "order" {
-        let expires = text("expires_at")
-            .and_then(parse_rfc3339)
-            .ok_or("order has no readable expiry")?;
-        if now_ms() > expires {
-            return Err("expired: the order's expiry has passed".to_string());
-        }
+    let now = now_ms();
+    let expires = text("expires_at")
+        .and_then(parse_rfc3339)
+        .ok_or_else(|| format!("{kind} has no readable expiry"))?;
+    if now > expires {
+        return Err(format!("expired: the {kind}'s expiry has passed"));
     }
     let epoch = payload
         .get("epoch")
         .and_then(Value::as_u64)
         .ok_or_else(|| format!("{kind} has no epoch"))?;
-    sign::accept_epoch(&shared.paths, &verified.kid, epoch, id)?;
+    let run_name = shared.spec.name.as_str();
+    if !covers(target, run_name) && !covers(run_name, target) {
+        return Err(format!("{kind} target does not cover this run"));
+    }
+    // Checked under the operation lock, so two deliveries of one record
+    // cannot both pass.
+    if shared.applied.lock().unwrap().contains(id) {
+        return Err(format!("replayed: this run has already acted on {id}"));
+    }
+    if role == Role::Reset && epoch <= shared.last_stop.load(Ordering::SeqCst) {
+        return Err(
+            "superseded: this run was held or killed after the reset was issued".to_string(),
+        );
+    }
+    sign::accept_record(
+        &shared.paths,
+        &sign::Stamp {
+            kid: &verified.kid,
+            id,
+            role,
+            epoch,
+            target,
+            expires_ms: expires,
+        },
+        now,
+    )?;
+    shared.applied.lock().unwrap().insert(id.to_string());
+    if role == Role::Stop {
+        shared.last_stop.fetch_max(epoch, Ordering::SeqCst);
+    }
     Ok(Accepted {
         id: id.to_string(),
         target: target.to_string(),
@@ -448,6 +503,7 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
             "require": "confirmed",
         }),
     );
+    shared.last_stop.fetch_max(issued_ms, Ordering::SeqCst);
     // Latched first, so the name stays held even if this process is lost.
     let _ = latch::set(
         &shared.paths,
@@ -723,8 +779,31 @@ enum Peer {
     Operator,
     /// A process of the run. It may register itself as a child, nothing else.
     Inside(i32),
+    /// A process of some other run. It is given nothing.
+    OtherRun,
     /// Could not be identified, so it is given nothing.
     Unknown,
+}
+
+/// True if the process belongs to a run other than this one. It does if it
+/// carries another run's marker, or if any process above it is the
+/// supervisor of a registered run. Either sign is enough, because an agent
+/// can drop the marker but cannot change who started it.
+fn in_another_run(shared: &Shared, pid: i32) -> bool {
+    if procs::env_value(pid, track::MARKER).is_some() {
+        return true;
+    }
+    let me = std::process::id() as i32;
+    let supervisors: Vec<i32> = crate::client::list_runs(&shared.paths)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|run| run.record["supervisor_pid"].as_i64())
+        .map(|pid| pid as i32)
+        .filter(|pid| *pid != me)
+        .collect();
+    procs::ancestors_in(&procs::snapshot(), pid)
+        .iter()
+        .any(|ancestor| supervisors.contains(ancestor))
 }
 
 fn classify(shared: &Shared, stream: &UnixStream) -> Peer {
@@ -732,6 +811,8 @@ fn classify(shared: &Shared, stream: &UnixStream) -> Peer {
         Some(pid) => {
             if shared.tracker.live().iter().any(|p| p.pid == pid) {
                 Peer::Inside(pid)
+            } else if in_another_run(shared, pid) {
+                Peer::OtherRun
             } else {
                 Peer::Operator
             }
@@ -759,6 +840,9 @@ fn handle(shared: &Shared, stream: UnixStream) {
     };
     match classify(shared, &stream) {
         Peer::Unknown => send(refuse("the caller could not be identified")),
+        // Answered and dropped at once: an agent learns nothing about a run
+        // it is not part of, and cannot tie up its supervisor.
+        Peer::OtherRun => send(refuse("requests from inside another run are refused")),
         Peer::Inside(pid) => {
             // The agent gets little time and few connections, so it cannot
             // keep the supervisor busy.
@@ -781,7 +865,20 @@ fn handle(shared: &Shared, stream: UnixStream) {
             shared.insiders.fetch_sub(1, Ordering::SeqCst);
         }
         Peer::Operator => {
-            let request = match read_request(stream, Duration::from_secs(5)) {
+            // A bound on idle connections, so that whatever opens them
+            // cannot use up the supervisor's threads.
+            struct Slot<'a>(&'a AtomicUsize);
+            impl Drop for Slot<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let taken = shared.outsiders.fetch_add(1, Ordering::SeqCst);
+            let _slot = Slot(&shared.outsiders);
+            if taken >= MAX_OUTSIDERS {
+                return send(refuse("the supervisor is busy; try again"));
+            }
+            let request = match read_request(stream, Duration::from_secs(2)) {
                 Some(Ok(request)) => request,
                 Some(Err(())) => return send(refuse("request is not valid JSON")),
                 None => return,
@@ -871,6 +968,34 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     };
     let tracker = Tracker::new(mode, &spec.run_id);
 
+    // Make the run discoverable, and only then check the latch. An order
+    // latches the name before it looks for runs, so one of the two always
+    // sees the other: either the order finds this run, or this check finds
+    // the latch. Checking only before the run is discoverable, as the `run`
+    // command does, leaves a gap in which a kill reaches neither.
+    write_record(&paths, &spec, 0, NameState::Running, &now_rfc3339(), mode);
+    let refuse_start = |why: String| {
+        eprintln!(
+            "killhookd: {} is {why}; the agent was not started",
+            spec.name
+        );
+        let _ = fs::remove_file(paths.run_record(&spec.run_id));
+        let _ = fs::remove_file(&socket);
+        3
+    };
+    match latch::blocking(&paths, &spec.name) {
+        Ok(None) => {}
+        Ok(Some(latch)) => {
+            return refuse_start(format!(
+                "latched as {} (order {}, reason: {})",
+                latch.state.as_str(),
+                latch.order,
+                latch.reason
+            ))
+        }
+        Err(e) => return refuse_start(format!("not startable: latches cannot be read: {e}")),
+    }
+
     // The supervisor must outlive terminal signals aimed at the agent.
     set_signals(libc::SIG_IGN);
 
@@ -948,6 +1073,9 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
         children: Mutex::new(Vec::new()),
         op: Mutex::new(()),
         insiders: AtomicUsize::new(0),
+        outsiders: AtomicUsize::new(0),
+        applied: Mutex::new(BTreeSet::new()),
+        last_stop: AtomicU64::new(0),
         proxy,
     });
     if let Some(trips) = trips {

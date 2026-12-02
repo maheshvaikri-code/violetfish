@@ -570,7 +570,8 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
     let issued_ms = now_ms();
     let id = names::new_record_id("o");
     let identity = identity(&paths)?;
-    let epoch = sign::next_epoch(&paths, &identity.kid, issued_ms);
+    // The epoch is the issue time: later records have higher epochs.
+    let epoch = issued_ms;
     let record = build_order(
         &id,
         &target,
@@ -601,6 +602,8 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
 
     let mut residual = false;
     let mut reported = 0;
+    // Running agents that the order did not reach or that refused it.
+    let mut not_applied = 0;
     for run in &runs {
         match client::request(run, &request, REPLY_TIMEOUT) {
             Ok(reply) if reply["ok"] == json!(true) => {
@@ -613,15 +616,29 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
             }
             Ok(reply) => {
                 residual = true;
+                not_applied += 1;
                 eprintln!(
-                    "{}: order refused: {}",
+                    "{}: order NOT applied, the agent is still running: {}",
                     run.name,
                     reply["error"].as_str().unwrap_or("unknown error")
                 );
             }
             Err(e) => {
-                residual = true;
-                eprintln!("{}: supervisor did not answer: {e}", run.name);
+                // A run that ended, or refused to start because of the
+                // latch just set, has nothing left to stop.
+                let gone = !client::list_runs(&paths)?
+                    .iter()
+                    .any(|other| other.run_id == run.run_id);
+                if gone {
+                    println!("{}: ended before the order arrived", run.name);
+                } else {
+                    residual = true;
+                    not_applied += 1;
+                    eprintln!(
+                        "{}: order NOT applied, the agent is still running: its supervisor did not answer: {e}",
+                        run.name
+                    );
+                }
             }
         }
     }
@@ -633,6 +650,11 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
         latch::set(&paths, &latch_record(latched))?;
     }
     println!("{target} is latched as {} (order {id})", latched.as_str());
+    if not_applied > 0 {
+        eprintln!(
+            "violetfish: the latch stops anything new from starting beneath {target}, but {not_applied} running agent(s) did NOT take the order and are still running"
+        );
+    }
     Ok(if residual { EXIT_RESIDUAL } else { 0 })
 }
 
@@ -652,13 +674,29 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
         "reason": reason,
         "issued_by": { "type": "operator", "id": identity.kid },
         "issued_at": rfc3339(now),
-        "epoch": sign::next_epoch(&paths, &identity.kid, now),
+        "expires_at": rfc3339(now + ORDER_LIFETIME_MS),
+        "epoch": now,
     });
     let jws = sign_and_log(&paths, &identity, &record)?;
     // The same check a supervisor makes: this key must hold the reset role
     // on this machine before any latch is removed.
     sign::verify(&paths, &jws, Role::Reset)
         .map_err(|message| failed(format!("reset refused: {message}")))?;
+    // On the record, so that an order issued before this reset cannot be
+    // delivered to a run that starts after it.
+    sign::accept_record(
+        &paths,
+        &sign::Stamp {
+            kid: &identity.kid,
+            id: record["id"].as_str().unwrap_or_default(),
+            role: Role::Reset,
+            epoch: now,
+            target: &target,
+            expires_ms: now + ORDER_LIFETIME_MS,
+        },
+        now,
+    )
+    .map_err(|message| failed(format!("reset refused: {message}")))?;
 
     let cleared = latch::clear_covered(&paths, &target)?;
     // Each supervisor resumes what the reset covers, unless a latch above

@@ -7,7 +7,7 @@
 //! Layout under `<state>/keys`:
 //!   operator.json        this operator's signing key (owner-only)
 //!   trusted/<kid>.json   public keys this machine accepts, with their roles
-//!   epochs/<kid>.json    the highest epoch accepted from each key
+//!   accepted/<kid>/      records accepted from each key, until they expire
 
 use crate::paths::Paths;
 use crate::util::now_rfc3339;
@@ -16,7 +16,8 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The JWS algorithm identifier: the fully-specified name for Ed25519
 /// registered by RFC 9864. The older polymorphic "EdDSA" of RFC 8037 is
@@ -116,12 +117,12 @@ fn trusted_dir(paths: &Paths) -> PathBuf {
     keys_dir(paths).join("trusted")
 }
 
-fn epochs_dir(paths: &Paths) -> PathBuf {
-    keys_dir(paths).join("epochs")
+fn accepted_dir(paths: &Paths) -> PathBuf {
+    keys_dir(paths).join("accepted")
 }
 
 fn ensure_dirs(paths: &Paths) -> io::Result<()> {
-    for dir in [keys_dir(paths), trusted_dir(paths), epochs_dir(paths)] {
+    for dir in [keys_dir(paths), trusted_dir(paths), accepted_dir(paths)] {
         fs::create_dir_all(&dir)?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     }
@@ -146,6 +147,34 @@ fn write_atomic(target: &PathBuf, bytes: &[u8], mode: u32) -> io::Result<()> {
         file.write_all(bytes)?;
     }
     fs::rename(tmp, target)
+}
+
+/// Creates `target` with `bytes` only if it does not exist yet, so that of
+/// several processes doing the same, exactly one succeeds. Returns whether
+/// this call created it. A reader never sees a partial file.
+fn create_once(target: &Path, bytes: &[u8]) -> io::Result<bool> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tmp = target.with_extension(format!(
+        "new{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+    }
+    let linked = fs::hard_link(&tmp, target);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// An operator's signing key.
@@ -215,6 +244,7 @@ pub fn load_identity(paths: &Paths) -> io::Result<Option<Identity>> {
 /// this machine for both roles. Returns the key and whether it was created.
 pub fn load_or_create_identity(paths: &Paths) -> io::Result<(Identity, bool)> {
     if let Some(identity) = load_identity(paths)? {
+        wait_until_enrolled(paths, &identity.kid);
         return Ok((identity, false));
     }
     ensure_dirs(paths)?;
@@ -226,9 +256,29 @@ pub fn load_or_create_identity(paths: &Paths) -> io::Result<(Identity, bool)> {
         "public": identity.public_b64(),
         "created_at": now_rfc3339(),
     });
-    write_atomic(&operator_file(paths), record.to_string().as_bytes(), 0o600)?;
+    // Several commands may be making the first key at the same moment.
+    // Exactly one of them wins; the others use the winner's key.
+    if !create_once(&operator_file(paths), record.to_string().as_bytes())? {
+        let winner =
+            load_identity(paths)?.ok_or_else(|| invalid("operator key file is damaged"))?;
+        wait_until_enrolled(paths, &winner.kid);
+        return Ok((winner, false));
+    }
     enrol(paths, &identity.public_record(), &[Role::Stop, Role::Reset])?;
     Ok((identity, true))
+}
+
+/// Gives the command that created the operator key a moment to enrol it, so
+/// that a command arriving just behind it does not sign with a key that is
+/// not accepted yet. A key that is never enrolled (it was revoked) is not
+/// waited for long.
+fn wait_until_enrolled(paths: &Paths, kid: &str) {
+    for _ in 0..50 {
+        if load_trusted(paths, kid).is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// A public key this machine accepts.
@@ -397,45 +447,93 @@ pub fn verify(paths: &Paths, compact: &str, role: Role) -> Result<Verified, Stri
     })
 }
 
-/// Accepts an epoch from a key if it is higher than every epoch accepted
-/// before, or equal to the highest and for the same record (one order is
-/// delivered to several runs). Anything else is a replay.
-pub fn accept_epoch(paths: &Paths, kid: &str, epoch: u64, id: &str) -> Result<(), String> {
-    if !is_kid(kid) {
-        return Err("unusable kid".to_string());
-    }
-    let file = epochs_dir(paths).join(format!("{kid}.json"));
-    let seen = fs::read(&file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    if let Some(seen) = seen {
-        let highest = seen["epoch"].as_u64().unwrap_or(u64::MAX);
-        if epoch < highest || (epoch == highest && seen["id"].as_str() != Some(id)) {
-            return Err(format!(
-                "replayed: epoch {epoch} is not above {highest}, the highest accepted from {kid}"
-            ));
-        }
-        if epoch == highest {
-            return Ok(());
-        }
-    }
-    ensure_dirs(paths).map_err(|e| format!("cannot record epoch: {e}"))?;
-    let record = json!({ "epoch": epoch, "id": id });
-    write_atomic(&file, record.to_string().as_bytes(), 0o600)
-        .map_err(|e| format!("cannot record epoch: {e}"))
+/// What a Warden needs to know about a verified record to decide whether it
+/// is still current.
+#[derive(Debug, Clone, Copy)]
+pub struct Stamp<'a> {
+    pub kid: &'a str,
+    pub id: &'a str,
+    /// `Stop` for an order, `Reset` for a reset.
+    pub role: Role,
+    pub epoch: u64,
+    pub target: &'a str,
+    pub expires_ms: u64,
 }
 
-/// The epoch for the next record this key signs: the current time in
-/// milliseconds, or one above the highest epoch already accepted from the
-/// key if the clock has not moved past it.
-pub fn next_epoch(paths: &Paths, kid: &str, now_ms: u64) -> u64 {
-    let highest = fs::read(epochs_dir(paths).join(format!("{kid}.json")))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|seen| seen["epoch"].as_u64());
-    match highest {
-        Some(highest) if highest >= now_ms => highest + 1,
-        _ => now_ms,
+/// A record identifier that is safe to use as a file name.
+fn is_record_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 80
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Records that a verified order or reset has been accepted, unless it has
+/// been superseded.
+///
+/// A record is superseded when a record of the other kind, from the same
+/// key, with a higher epoch and an overlapping target has already been
+/// accepted: a hold issued before a reset must not take effect after it, and
+/// a reset issued before a hold must not undo it. Records of the same kind
+/// may arrive in any order, so several orders issued at the same moment are
+/// all accepted. Whether one Warden has already acted on this very record is
+/// for that Warden to check; one order is delivered to many.
+///
+/// Accepted records are kept on disk until they expire, one file each, so
+/// that concurrent Wardens never overwrite one another.
+pub fn accept_record(paths: &Paths, stamp: &Stamp, now_ms: u64) -> Result<(), String> {
+    if !is_kid(stamp.kid) || !is_record_id(stamp.id) {
+        return Err("record has an unusable identifier".to_string());
+    }
+    let dir = accepted_dir(paths).join(stamp.kid);
+    let cannot = |e: io::Error| format!("cannot record the accepted record: {e}");
+    ensure_dirs(paths).map_err(cannot)?;
+    fs::create_dir_all(&dir).map_err(cannot)?;
+    for entry in fs::read_dir(&dir).map_err(cannot)?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(other) = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        else {
+            continue;
+        };
+        if other["expires_ms"].as_u64().unwrap_or(0) < now_ms {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let other_target = other["target"].as_str().unwrap_or("");
+        let overlaps = killhook_proto::covers(other_target, stamp.target)
+            || killhook_proto::covers(stamp.target, other_target);
+        let other_kind = other["role"].as_str() != Some(stamp.role.as_str());
+        if other_kind && overlaps && other["epoch"].as_u64().unwrap_or(0) > stamp.epoch {
+            return Err(format!(
+                "superseded: {} was issued before a later {} that covers the same name",
+                stamp.id,
+                if stamp.role == Role::Stop {
+                    "reset"
+                } else {
+                    "order"
+                }
+            ));
+        }
+    }
+    let record = json!({
+        "id": stamp.id,
+        "role": stamp.role.as_str(),
+        "epoch": stamp.epoch,
+        "target": stamp.target,
+        "expires_ms": stamp.expires_ms,
+    });
+    match create_once(
+        &dir.join(format!("{}.json", stamp.id)),
+        record.to_string().as_bytes(),
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(cannot(e)),
     }
 }
 
@@ -572,35 +670,111 @@ mod tests {
         fs::remove_dir_all(&paths.state).unwrap();
     }
 
+    fn stamp<'a>(id: &'a str, role: Role, epoch: u64, target: &'a str) -> Stamp<'a> {
+        Stamp {
+            kid: "k-1",
+            id,
+            role,
+            epoch,
+            target,
+            expires_ms: 1_000,
+        }
+    }
+
     #[test]
-    fn epochs_only_move_forward() {
-        let paths = temp_paths("epoch");
-        assert!(accept_epoch(&paths, "k-1", 10, "o-a").is_ok());
+    fn records_of_one_kind_are_accepted_in_any_order() {
+        let paths = temp_paths("anyorder");
+        // Six holds issued within the same few milliseconds, arriving shuffled.
+        for (id, epoch) in [
+            ("o-c", 12),
+            ("o-a", 10),
+            ("o-f", 12),
+            ("o-b", 11),
+            ("o-e", 10),
+            ("o-d", 13),
+        ] {
+            let target = format!("anl://alex/{id}");
+            assert!(
+                accept_record(&paths, &stamp(id, Role::Stop, epoch, &target), 100).is_ok(),
+                "{id}"
+            );
+        }
+        // The same order reaching a second Warden.
         assert!(
-            accept_epoch(&paths, "k-1", 10, "o-a").is_ok(),
-            "same record again"
+            accept_record(&paths, &stamp("o-a", Role::Stop, 10, "anl://alex/o-a"), 100).is_ok()
         );
-        assert!(
-            accept_epoch(&paths, "k-1", 10, "o-b").is_err(),
-            "same epoch, other record"
-        );
-        assert!(accept_epoch(&paths, "k-1", 9, "o-c").is_err());
-        assert!(accept_epoch(&paths, "k-1", 11, "x-d").is_ok());
-        assert!(
-            accept_epoch(&paths, "k-1", 10, "o-a").is_err(),
-            "the old order is now a replay"
-        );
-        assert!(
-            accept_epoch(&paths, "k-2", 1, "o-e").is_ok(),
-            "keys are independent"
-        );
-        assert_eq!(
-            next_epoch(&paths, "k-1", 5),
-            12,
-            "never at or below an accepted epoch"
-        );
-        assert_eq!(next_epoch(&paths, "k-1", 500), 500);
-        assert_eq!(next_epoch(&paths, "k-new", 7), 7);
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    #[test]
+    fn an_order_older_than_a_reset_of_the_same_name_is_superseded() {
+        let paths = temp_paths("superseded");
+        let run = "anl://alex/coder/r-1";
+        assert!(accept_record(&paths, &stamp("o-hold", Role::Stop, 10, run), 100).is_ok());
+        assert!(accept_record(
+            &paths,
+            &stamp("x-reset", Role::Reset, 20, "anl://alex/coder"),
+            100
+        )
+        .is_ok());
+        // The captured hold, and an older kill that was never delivered.
+        for old in ["o-hold", "o-kill"] {
+            let refused = accept_record(&paths, &stamp(old, Role::Stop, 10, run), 100).unwrap_err();
+            assert!(refused.contains("superseded"), "{refused}");
+        }
+        // A reset older than a later hold does not undo it.
+        assert!(accept_record(&paths, &stamp("o-later", Role::Stop, 30, run), 100).is_ok());
+        assert!(accept_record(&paths, &stamp("x-old", Role::Reset, 25, run), 100).is_err());
+        assert!(accept_record(&paths, &stamp("x-new", Role::Reset, 31, run), 100).is_ok());
+        // Another name is not affected, and neither is another key.
+        assert!(accept_record(
+            &paths,
+            &stamp("o-other", Role::Stop, 5, "anl://alex/tester"),
+            100
+        )
+        .is_ok());
+        let other_key = Stamp {
+            kid: "k-2",
+            ..stamp("o-k2", Role::Stop, 5, run)
+        };
+        assert!(accept_record(&paths, &other_key, 100).is_ok());
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    #[test]
+    fn accepted_records_are_forgotten_once_they_expire() {
+        let paths = temp_paths("expiry");
+        let run = "anl://alex/coder";
+        assert!(accept_record(&paths, &stamp("x-reset", Role::Reset, 20, run), 100).is_ok());
+        assert!(accept_record(&paths, &stamp("o-old", Role::Stop, 10, run), 100).is_err());
+        // After the reset has expired, the only orders that could be older
+        // than it have expired too, and are refused for that by the Warden.
+        assert!(accept_record(&paths, &stamp("o-old", Role::Stop, 10, run), 2_000).is_ok());
+        let left = fs::read_dir(accepted_dir(&paths).join("k-1"))
+            .unwrap()
+            .count();
+        assert_eq!(left, 1, "the expired reset was removed");
+        assert!(accept_record(&paths, &stamp("../../evil", Role::Stop, 1, run), 100).is_err());
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    #[test]
+    fn first_key_is_created_once_by_many_threads() {
+        let paths = temp_paths("race");
+        let results: Vec<(String, bool)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let (identity, created) = load_or_create_identity(&paths).unwrap();
+                        (identity.kid, created)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results.iter().filter(|(_, created)| *created).count(), 1);
+        assert!(results.iter().all(|(kid, _)| kid == &results[0].0));
+        assert_eq!(list_trusted(&paths).unwrap().len(), 1);
         fs::remove_dir_all(&paths.state).unwrap();
     }
 }

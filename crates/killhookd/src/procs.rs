@@ -133,6 +133,40 @@ pub fn marked(key: &str, value: &str) -> Vec<i32> {
     parse_marked(&String::from_utf8_lossy(&output.stdout), key, value)
 }
 
+/// The value of `key` in the environment a process was started with, if it
+/// can be read. Only the user's own processes can be read.
+pub fn env_value(pid: i32, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    if cfg!(target_os = "linux") {
+        let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        return environ
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| std::str::from_utf8(entry).ok())
+            .find_map(|entry| entry.strip_prefix(&prefix).map(str::to_string));
+    }
+    let output = std::process::Command::new("ps")
+        .args(["eww", "-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix(&prefix).map(str::to_string))
+}
+
+/// The chain of parents above `pid` in the given table, nearest first.
+pub fn ancestors_in(table: &[Proc], pid: i32) -> Vec<i32> {
+    let mut chain = Vec::new();
+    let mut current = pid;
+    while let Some(proc) = table.iter().find(|p| p.pid == current) {
+        if proc.ppid <= 0 || chain.contains(&proc.ppid) {
+            break;
+        }
+        chain.push(proc.ppid);
+        current = proc.ppid;
+    }
+    chain
+}
+
 /// Every process beneath `root` in the given table, excluding `root` itself.
 pub fn descendants_in(table: &[Proc], root: i32) -> Vec<Proc> {
     let mut found: Vec<Proc> = Vec::new();
@@ -240,6 +274,42 @@ mod tests {
         assert!(!start.is_empty());
         let native = snapshot().into_iter().find(|p| p.pid == me).unwrap();
         assert_eq!(mine.ppid, native.ppid);
+    }
+
+    #[test]
+    fn ancestors_and_environment_are_read() {
+        let table = [
+            Proc {
+                pid: 1,
+                ppid: 0,
+                state: 'S',
+            },
+            Proc {
+                pid: 5,
+                ppid: 1,
+                state: 'S',
+            },
+            Proc {
+                pid: 9,
+                ppid: 5,
+                state: 'S',
+            },
+        ];
+        assert_eq!(ancestors_in(&table, 9), [5, 1]);
+        assert!(ancestors_in(&table, 77).is_empty());
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .env("KH_ENV_PROBE", "value-1")
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            env_value(child.id() as i32, "KH_ENV_PROBE").as_deref(),
+            Some("value-1")
+        );
+        assert_eq!(env_value(child.id() as i32, "KH_ENV_ABSENT"), None);
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

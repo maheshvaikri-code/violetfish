@@ -74,6 +74,11 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | IN-32a | `--loop-limit 4`, identical calls | Three reach the stub; held by rule `loop` |
 | IN-32b | Twelve different calls with the default limit | All pass |
 | IN-32c | Identical calls with the default, then with `off` | Held after two; with `off` all ten pass |
+| Review 1 | Six `hold` commands at once on six runs, three rounds | Every command succeeds and every run is held |
+| Review 2 | Revoke the operator's key, then `hold` | Exit status is not 0; output says the order was NOT applied and the agent is still running |
+| Review 3 | Eight `keys init` at once on a fresh state | One key enrolled; all eight report the same key; one says "created" |
+| Review 4 | A contained agent asks another run's supervisor for status and opens 200 connections | Refused with no status; the operator's kill of that run completes in under two seconds |
+| Review 5 | Start a supervisor directly under a name that is already killed | Exit status 3; the agent's command never runs; no run is left registered |
 | Busy agent | Run `hog.pl`, which opens 40 silent connections to its supervisor, then kill | The kill completes in under two seconds |
 | B-03 | Run `socket_probe.sh` under each backend | Socket and state directory are not reachable |
 | L-01 | Kill the daemon while a run is active | The run is held or killed as configured |

@@ -212,7 +212,7 @@
     },
     "reset": {
       "type": "object",
-      "required": ["type", "v", "id", "target", "reason", "issued_by", "issued_at", "epoch"],
+      "required": ["type", "v", "id", "target", "reason", "issued_by", "issued_at", "expires_at", "epoch"],
       "additionalProperties": false,
       "properties": {
         "type": { "const": "reset" },
@@ -227,6 +227,7 @@
           ]
         },
         "issued_at": { "$ref": "#/$defs/timestamp" },
+        "expires_at": { "$ref": "#/$defs/timestamp" },
         "epoch": { "type": "integer", "minimum": 0 }
       }
     }

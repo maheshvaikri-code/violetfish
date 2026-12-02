@@ -233,7 +233,7 @@ lower-alnum = %x61-7A / DIGIT
             <tr><td>issued_by</td><td>Required</td><td>The issuer.</td></tr>
             <tr><td>issued_at</td><td>Required</td><td>Time of issue.</td></tr>
             <tr><td>expires_at</td><td>Required</td><td>Time after which the order is not to be applied.</td></tr>
-            <tr><td>epoch</td><td>Required</td><td>A non-negative integer that increases with every record from this issuer.</td></tr>
+            <tr><td>epoch</td><td>Required</td><td>A non-negative integer that orders records from one issuer in time: a record issued later has an epoch that is not lower. The issue time in milliseconds is suitable. Epochs need not be unique.</td></tr>
             <tr><td>deadline</td><td>Required for "halt"</td><td>Time at which a halt escalates to a kill.</td></tr>
             <tr><td>require</td><td>Required</td><td>The stage (<xref target="stages"/>) that must be reached for the order to be satisfied.</td></tr>
           </tbody>
@@ -247,11 +247,17 @@ lower-alnum = %x61-7A / DIGIT
           <li>The JWS signature verifies under a key the Warden holds for the stated issuer.</li>
           <li>The issuer is authorised to issue orders for the target.</li>
           <li>The current time is not later than "expires_at".</li>
-          <li>The "epoch" is greater than the highest epoch already accepted from that issuer.</li>
+          <li>The Warden has not already acted on a record with this "id" from that issuer.</li>
+          <li>No reset from that issuer with a higher "epoch", and a target that covers or is
+          covered by this order's target, has been accepted.</li>
           <li>The record is well-formed, and a "halt" order contains a "deadline".</li>
         </ol>
-        <t>A Warden <bcp14>MUST</bcp14> record the highest accepted epoch for each issuer in
-        persistent storage.</t>
+        <t>A Warden <bcp14>MUST</bcp14> keep each accepted order and reset in persistent storage
+        until the record's "expires_at" has passed. A Warden <bcp14>MUST NOT</bcp14> require the
+        epochs of successive orders to increase: an operator who stops several agents at once
+        issues several orders at the same moment, and they can arrive in any order. Only the
+        order of an order relative to a reset, and of a reset relative to an order, is
+        significant.</t>
         <t>The authority to issue an order <bcp14>SHOULD</bcp14> be easier to obtain than the
         authority to issue a reset. An agent <bcp14>MUST NOT</bcp14> be able to act as the issuer of
         an order. A Warden <bcp14>MUST NOT</bcp14> accept an order signed with a key that is
@@ -372,10 +378,13 @@ lower-alnum = %x61-7A / DIGIT
       <t>A reset removes a latched state from a name. It does not restart any agent and does not
       restore any grant that was revoked.</t>
       <t>A reset record has the members "type" (the string "reset"), "v", "id", "target", "reason",
-      "issued_by", "issued_at" and "epoch", with the meanings given for an order. The issuer of a
-      reset <bcp14>MUST</bcp14> be of type "operator". A Warden <bcp14>MUST</bcp14> validate a reset
-      as it validates an order, and <bcp14>MUST</bcp14> additionally check that the issuer holds the
-      authority to reset the target, which is distinct from the authority to issue orders.</t>
+      "issued_by", "issued_at", "expires_at" and "epoch", with the meanings given for an order. The
+      issuer of a reset <bcp14>MUST</bcp14> be of type "operator". A Warden <bcp14>MUST</bcp14>
+      validate a reset as it validates an order, with the two kinds exchanged in the last check: a
+      reset is discarded if an order with a higher epoch and an overlapping target has been
+      accepted, or if the Warden has applied any hold or kill to the target after the reset was
+      issued. A Warden <bcp14>MUST</bcp14> additionally check that the issuer holds the authority
+      to reset the target, which is distinct from the authority to issue orders.</t>
     </section>
 
     <section anchor="transport">
@@ -420,7 +429,8 @@ lower-alnum = %x61-7A / DIGIT
         <name>Forged and Replayed Orders</name>
         <t>An attacker who can issue orders can halt an organisation's agents. Orders are therefore
         signed, bound to an issuer, limited by an expiry, and protected against replay by the
-        epoch. Keys that authorise orders need the protection appropriate to a credential that can
+        record identifier and the epoch. A captured order cannot be applied twice by one Warden,
+        and cannot be applied at all once a later reset of the same name has been accepted. Keys that authorise orders need the protection appropriate to a credential that can
         cause a denial of service. An agent that has been subverted, for instance by instructions
         embedded in content it processes, must not be able to issue orders against its peers; the
         rule in <xref target="order-validation"/> that an agent cannot act as an issuer exists for
@@ -626,6 +636,7 @@ lower-alnum = %x61-7A / DIGIT
   "reason": "root cause fixed",
   "issued_by": { "type": "operator", "id": "key-1" },
   "issued_at": "2026-11-30T19:30:00Z",
+  "expires_at": "2026-11-30T19:35:00Z",
   "epoch": 8
 }
 ]]></sourcecode>

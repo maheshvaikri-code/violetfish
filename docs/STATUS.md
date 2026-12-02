@@ -30,7 +30,7 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Replay: an agent tries to delete a home directory outside its workspace | test `in20_replay_...` | IN-20 |
 | Replay: an agent that ignores SIGTERM is stopped, with time recorded | test `in22_replay_...` | IN-22 |
 
-Verified on Linux by 97 automated tests, 45 of them integration tests that run the fake agents in `tests/agents/`. The suite was run five times in a row with kernel tracking and seven with the macOS-style tracking, without a failure.
+Verified on Linux by 106 automated tests, 50 of them integration tests that run the fake agents in `tests/agents/`. After the review fixes the suite was run seven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
 
 The delete replay has a control test: the same fake agent, run with `--observed`, does delete the decoy. So the replay passes because of the file scope, not because the agent is harmless.
 
@@ -53,7 +53,7 @@ One `killhookd` supervisor process per run (decision D-21).
 - The first `hold`, `kill` or `reset` creates an operator key under the state directory and enrols it on this machine for both roles. `vf keys show` prints the public part to enrol elsewhere.
 - Roles are `stop` (hold and kill) and `reset`. They are enrolled per key, so a responder can be allowed to stop agents without being allowed to let them continue.
 - A supervisor checks, in order: signature, the signer's role, the record's shape, expiry (orders), epoch, target. The first failure refuses the record.
-- Replay: each key's highest accepted epoch is kept on disk. A record is accepted only above it, or equal to it with the same identifier, which is how one order reaches several runs. A captured hold cannot be sent again after a later reset.
+- Replay: a supervisor refuses a record it has already acted on. Accepted records are kept on disk until they expire, and an order is refused if a later reset of the same name from the same key has been accepted, and the reverse. Orders issued at the same moment are all accepted, in any order. A captured hold cannot be sent again after a later reset.
 - The JWS algorithm identifier is `Ed25519`, the name RFC 9864 registers. The older `EdDSA` and unsigned tokens are refused (D-29).
 - Every issued record is written to the audit log followed by a line holding its signature, so the log can be checked later against the enrolled keys.
 - The signature code is the `ed25519-dalek` crate. Base64url and the JWS framing are written here and tested against the RFC 4648 and RFC 8032 vectors.
@@ -133,6 +133,25 @@ Expect the same pattern for anything installed under your home directory, and fo
 | No custom certificate authority | On a network that inspects TLS, the proxy cannot reach providers | Small; not built |
 | Budget is per run and fixed at start | No way to raise it on a held run; no budget across runs or per child | Later |
 | HTTP/1.1 only, one request per connection | Works with the common SDKs; slower than a pooled connection | Later |
+
+## Found by independent review, 2 December 2026
+
+A second agent ran the suite and its own probes on Ubuntu 26.04, kernel 7.0, with Landlock. The suite passed, and the probes found four defects. All four are fixed, each with a test that failed first (`crates/violetfish/tests/m4.rs`).
+
+| Defect | Cause | Fix |
+| --- | --- | --- |
+| Orders issued in parallel under one key were mostly refused as "replayed", while the tool still printed "latched as held" | Replay protection required each record's epoch to exceed the last. Parallel commands have epochs a millisecond apart and arrive in any order. The same rule was in the IETF draft | A supervisor now refuses a record it has already acted on, and an order older than a later reset of the same name (and the reverse). Orders of one kind are accepted in any order. Resets now expire like orders. Draft and schema changed to match (D-41) |
+| The tool reported success wording when a running agent refused an order | The latch line was printed regardless | A refused or unanswered order prints "order NOT applied, the agent is still running", a summary, and exits with status 5 |
+| A contained agent could ask another run's supervisor for its status and hold connections open | The supervisor only recognised processes of its own run; everything else was treated as the operator | A caller that carries any run's marker, or has any registered supervisor above it, is refused before its request is read. Other connections are capped at 64 and given two seconds (D-42) |
+| Several first-use commands at once each created and enrolled a key | Create-then-write with no exclusion | The key file is created atomically; the losers use the winner's key (D-43) |
+| A kill landing between the `run` command's latch check and the run registering reached nothing | Check-then-act across two processes | The supervisor registers the run, then checks the latch, before starting the agent. An order latches before it looks for runs, so one always sees the other (D-44) |
+
+Limits of these fixes:
+
+- The start-up gap was never hit by timing, in the review or here. The fix is argued from the ordering and tested by starting a supervisor directly under a latched name.
+- `status` is still answered for any process of the same user that is outside every run. Only orders and resets need a key.
+- With the macOS-style tracking, an agent that both drops the marker and detaches from its supervisor is taken for an outside caller. It still cannot issue orders, but it can read status and occupy connections.
+- A reset is refused if the run was held or killed after the reset's issue time. Across machines with differing clocks this could refuse a valid reset.
 
 ## Found while building this
 

@@ -44,6 +44,11 @@ Newest entries go at the end. "Proposed" entries need the maintainer's confirmat
 | D-38 | 2026-12-01 | Where orphans cannot be kept beneath the supervisor (macOS), the run is the set of processes the supervisor has observed, by id and start time, plus any process carrying the run's marker variable. The supervisor's own helper processes are excluded | Proposed, unverified on macOS |
 | D-39 | 2026-12-01 | macOS containment is `sandbox-exec` with a generated allow-by-default profile whose file rules each name their own exceptions. Reading is denied by location rather than allowed by list, unlike Linux | Proposed, unverified on macOS |
 | D-40 | 2026-12-01 | `landlock` is a Linux-only dependency. `KILLHOOK_TRACKING=observed` selects the macOS-style tracking on any system, for testing | Proposed |
+| D-41 | 2026-12-02 | Replay rule replaced. Epochs order records in time and need not increase or be unique. A Warden refuses a record it has already acted on, an order older than an accepted later reset with an overlapping target from the same issuer, and a reset older than such an order or than any hold or kill it has applied since. Resets carry `expires_at`. Supersedes the epoch part of D-30. Changes the draft and the schema | Proposed |
+| D-42 | 2026-12-02 | A supervisor refuses, unread, any caller that belongs to a run: its own (except to register a child) or another's, recognised by the run marker or by a registered supervisor among its ancestors | Proposed |
+| D-43 | 2026-12-02 | The operator key file is created atomically; one first-use command wins and the rest use its key | Proposed |
+| D-44 | 2026-12-02 | A supervisor registers its run and then checks the latch before starting the agent, and exits with status 3 if the name is latched | Proposed |
+| D-45 | 2026-12-02 | An order that a running agent's supervisor refuses or does not answer is reported as "NOT applied" and the command exits with status 5. The latch stays, so nothing new starts | Proposed |
 
 ## Open, awaiting a spike or a check
 

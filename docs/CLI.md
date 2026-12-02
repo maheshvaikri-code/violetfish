@@ -66,7 +66,7 @@ Lists runs with name, state, containment, start time, and model calls, tokens an
 vf killhook hold <name or prefix> --reason <text>
 ```
 
-Freezes every run beneath the target, or the child agent the target names. The name is latched as `held`. The order is signed with the operator key; the first use creates that key.
+Freezes every run beneath the target, or the child agent the target names. The name is latched as `held`. The order is signed with the operator key; the first use creates that key. If a running agent's supervisor refuses the order or does not answer, the command says the order was NOT applied and exits with status 5; the latch is still set.
 
 ## kill
 
