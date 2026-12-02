@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets\GitHub_Banner.png">
-    <img src="assets\GitHub_Banner.png" alt="Autonetes">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/GitHub_Banner.png">
+    <img src="assets/GitHub_Banner.png" alt="VioletFit">
   </picture>
 </h1>
 
