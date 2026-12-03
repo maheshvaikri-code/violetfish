@@ -423,15 +423,9 @@ fn apply_order(shared: &Shared, request: &Value) -> Value {
 
     // (name, root pid, outcome) for each unit the order was applied to.
     let mut outcomes = Vec::new();
-    if covers(&order.target, run_name) {
+    let whole_run = covers(&order.target, run_name);
+    if whole_run {
         let outcome = enforce(level, &|| shared.tracker.live_swept());
-        *shared.state.lock().unwrap() = outcome.0;
-        for child in shared.children.lock().unwrap().iter_mut() {
-            if child.state != NameState::Killed {
-                child.state = outcome.0;
-            }
-        }
-        write_run_record(shared);
         outcomes.push((run_name.to_string(), shared.primary, outcome));
     } else if covers(run_name, &order.target) {
         let names = {
@@ -442,42 +436,60 @@ fn apply_order(shared: &Shared, request: &Value) -> Value {
         };
         for name in names {
             let outcome = enforce(level, &|| child_procs(shared, &name));
-            let mut children = shared.children.lock().unwrap();
-            let mut root = 0;
-            for child in children.iter_mut().filter(|c| covers(&name, &c.name)) {
-                if child.name == name {
-                    root = child.root;
-                }
-                if child.state != NameState::Killed {
-                    child.state = outcome.0;
-                }
-            }
+            let root = shared
+                .children
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|c| c.name == name)
+                .map_or(0, |c| c.root);
             outcomes.push((name, root, outcome));
         }
     } else {
         return refuse("order target does not cover this run");
     }
 
+    // The reports go on record before the new states show, so that whoever
+    // sees a run or child held or killed finds the report that says so.
     let mut reports = Vec::new();
-    for (name, root, (result, stage, residual)) in outcomes {
+    for (name, root, (result, stage, residual)) in &outcomes {
         let mut report = json!({
             "type": "report",
             "v": PROTOCOL_VERSION,
             "order": order.id,
             "name": name,
-            "items": [item(root, stage)],
+            "items": [item(*root, stage)],
             "residual": residual,
             "result": result.as_str(),
             "reported_by": reporter(),
             "reported_at": now_rfc3339(),
         });
-        if stage == "confirmed" {
+        if *stage == "confirmed" {
             if let Some(issued) = issued_ms {
                 report["time_to_halt_ms"] = json!(now_ms().saturating_sub(issued));
             }
         }
         let _ = audit::append(&shared.paths, &report);
         reports.push(report);
+    }
+    if whole_run {
+        let (_, _, (result, _, _)) = outcomes[0];
+        *shared.state.lock().unwrap() = result;
+        for child in shared.children.lock().unwrap().iter_mut() {
+            if child.state != NameState::Killed {
+                child.state = result;
+            }
+        }
+        write_run_record(shared);
+    } else {
+        let mut children = shared.children.lock().unwrap();
+        for (name, _, (result, _, _)) in &outcomes {
+            for child in children.iter_mut().filter(|c| covers(name, &c.name)) {
+                if child.state != NameState::Killed {
+                    child.state = *result;
+                }
+            }
+        }
     }
     json!({ "ok": true, "reports": reports })
 }
@@ -522,13 +534,6 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
         },
     );
     let (result, stage, residual) = enforce(Level::Hold, &|| shared.tracker.live_swept());
-    *shared.state.lock().unwrap() = result;
-    for child in shared.children.lock().unwrap().iter_mut() {
-        if child.state != NameState::Killed {
-            child.state = result;
-        }
-    }
-    write_run_record(shared);
     let mut report = json!({
         "type": "report",
         "v": PROTOCOL_VERSION,
@@ -544,6 +549,14 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
         report["time_to_halt_ms"] = json!(now_ms().saturating_sub(issued_ms));
     }
     let _ = audit::append(&shared.paths, &report);
+    // Shown only now, so that whoever sees the run held finds the report.
+    *shared.state.lock().unwrap() = result;
+    for child in shared.children.lock().unwrap().iter_mut() {
+        if child.state != NameState::Killed {
+            child.state = result;
+        }
+    }
+    write_run_record(shared);
     eprintln!(
         "killhook: {run_name} is held: {} (order {id}). Reset it with: violetfish killhook reset {run_name} --reason <text>",
         trip.reason

@@ -5,6 +5,8 @@
 //! contacted, and TLS to a provider is not exercised here.
 #![cfg(unix)]
 
+use killhookd::client;
+use killhookd::paths::Paths;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::fs;
@@ -12,6 +14,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
@@ -722,6 +725,118 @@ fn in32c_default_limit_applies_and_can_be_turned_off() {
     off.wait_for_log(11);
     assert_eq!(quiet.seen().len(), 10);
     assert_eq!(off.run_status().unwrap()["state"], "running");
+}
+
+// ---- A breaker's hold is on record before the run shows it ----
+
+/// Watches a run's state from several threads at once, as `client::list_runs`
+/// reads it: from the run's record, which is what `status` shows when the
+/// supervisor does not answer in time. A thread that has seen the run running
+/// reads the audit log the moment it sees the run held, and notes whether
+/// the hold's report was there.
+struct Watch {
+    stop: Arc<AtomicBool>,
+    threads: Vec<thread::JoinHandle<Option<bool>>>,
+}
+
+impl Watch {
+    fn start(paths: &Paths) -> Watch {
+        let stop = Arc::new(AtomicBool::new(false));
+        let threads = (0..4)
+            .map(|_| {
+                let (stop, paths) = (stop.clone(), paths.clone());
+                thread::spawn(move || {
+                    let mut armed = false;
+                    while !stop.load(Ordering::Relaxed) {
+                        let Some(run) = client::list_runs(&paths)
+                            .ok()
+                            .and_then(|r| r.into_iter().next())
+                        else {
+                            continue;
+                        };
+                        match run.state.as_str() {
+                            "running" => armed = true,
+                            "held" if armed => return Some(last_order_reported(&paths.audit())),
+                            _ => {}
+                        }
+                    }
+                    None
+                })
+            })
+            .collect();
+        Watch { stop, threads }
+    }
+
+    /// Stops the threads. Returns how many saw the hold, and how many of
+    /// those found no report for it.
+    fn finish(self) -> (usize, usize) {
+        self.stop.store(true, Ordering::Relaxed);
+        let seen: Vec<bool> = self
+            .threads
+            .into_iter()
+            .filter_map(|thread| thread.join().unwrap())
+            .collect();
+        (
+            seen.len(),
+            seen.iter().filter(|reported| !**reported).count(),
+        )
+    }
+}
+
+/// Whether the latest order in the audit log has its report there too.
+fn last_order_reported(audit: &Path) -> bool {
+    let records: Vec<Value> = fs::read_to_string(audit)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let Some(order) = records.iter().rev().find(|r| r["type"] == "order") else {
+        return false;
+    };
+    records
+        .iter()
+        .any(|r| r["type"] == "report" && r["order"] == order["id"])
+}
+
+#[test]
+fn a_breaker_hold_is_on_record_before_the_run_shows_it() {
+    let env = Env::new("seen");
+    let stub = Stub::start();
+    // Enough calls for every round: with observed tracking a hold takes
+    // long enough for the agent to make dozens of refused calls first.
+    env.start(
+        "seen",
+        &["--upstream", &upstream(&stub), "--budget", "1calls"],
+        "model_calls.sh",
+        &["5000", "vary"],
+    );
+    let run = env.wait_for_state("held");
+    let name = run["name"].as_str().unwrap();
+    let state = env.root.join("state");
+    let paths = Paths::from_dirs(&state, &state.join("sock"));
+    let reports = || env.audit().iter().filter(|r| r["type"] == "report").count();
+
+    // Each reset lets the agent make its next call, which holds it again.
+    let (mut seen, mut missing) = (0, 0);
+    for round in 2..=20 {
+        let watch = Watch::start(&paths);
+        assert!(env
+            .killhook(&["reset", name, "--reason", "again"])
+            .status
+            .success());
+        wait_until(&format!("hold {round}"), || {
+            let held = env.run_status().is_some_and(|run| run["state"] == "held");
+            (held && reports() == round).then_some(())
+        });
+        let (round_seen, round_missing) = watch.finish();
+        seen += round_seen;
+        missing += round_missing;
+    }
+    assert!(seen > 0, "no thread saw a hold as it happened");
+    assert_eq!(
+        missing, 0,
+        "{missing} of {seen} times the run showed held before the hold's report was on record"
+    );
 }
 
 // ---- D-54: the proxy holds the provider key ----

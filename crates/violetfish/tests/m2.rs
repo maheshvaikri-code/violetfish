@@ -13,7 +13,9 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::thread::sleep;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 const OWNER: &str = "tester";
@@ -381,6 +383,104 @@ fn in34e_replayed_order_is_refused() {
     let reply = env.send(&json!({ "op": "order", "jws": captured }));
     assert!(error_of(&reply).contains("replayed"));
     assert_running(&env);
+}
+
+/// Watches a run's state from several threads at once, as `client::list_runs`
+/// reads it: from the run's record, which is what `status` shows when the
+/// supervisor does not answer in time. A thread that has seen the run running
+/// reads the audit log the moment it sees the run held, and notes whether
+/// the hold's report was there.
+struct Watch {
+    stop: Arc<AtomicBool>,
+    threads: Vec<thread::JoinHandle<Option<bool>>>,
+}
+
+impl Watch {
+    fn start(paths: &Paths) -> Watch {
+        let stop = Arc::new(AtomicBool::new(false));
+        let threads = (0..4)
+            .map(|_| {
+                let (stop, paths) = (stop.clone(), paths.clone());
+                thread::spawn(move || {
+                    let mut armed = false;
+                    while !stop.load(Ordering::Relaxed) {
+                        let Some(run) = client::list_runs(&paths)
+                            .ok()
+                            .and_then(|r| r.into_iter().next())
+                        else {
+                            continue;
+                        };
+                        match run.state.as_str() {
+                            "running" => armed = true,
+                            "held" if armed => return Some(last_order_reported(&paths.audit())),
+                            _ => {}
+                        }
+                    }
+                    None
+                })
+            })
+            .collect();
+        Watch { stop, threads }
+    }
+
+    /// Stops the threads. Returns how many saw the hold, and how many of
+    /// those found no report for it.
+    fn finish(self) -> (usize, usize) {
+        self.stop.store(true, Ordering::Relaxed);
+        let seen: Vec<bool> = self
+            .threads
+            .into_iter()
+            .filter_map(|thread| thread.join().unwrap())
+            .collect();
+        (
+            seen.len(),
+            seen.iter().filter(|reported| !**reported).count(),
+        )
+    }
+}
+
+/// Whether the latest order in the audit log has its report there too.
+fn last_order_reported(audit: &Path) -> bool {
+    let records: Vec<Value> = fs::read_to_string(audit)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let Some(order) = records.iter().rev().find(|r| r["type"] == "order") else {
+        return false;
+    };
+    records
+        .iter()
+        .any(|r| r["type"] == "report" && r["order"] == order["id"])
+}
+
+#[test]
+fn an_operator_hold_is_on_record_before_the_run_shows_it() {
+    let env = Env::new("seen");
+    let (name, _) = waiting_run(&env, "seen");
+
+    let (mut seen, mut missing) = (0, 0);
+    for _ in 0..20 {
+        let watch = Watch::start(&env.paths());
+        assert!(env
+            .killhook(&["hold", &name, "--reason", "look"])
+            .status
+            .success());
+        // Long enough for every thread to see the hold.
+        sleep(Duration::from_millis(50));
+        let (round_seen, round_missing) = watch.finish();
+        seen += round_seen;
+        missing += round_missing;
+        assert!(env
+            .killhook(&["reset", &name, "--reason", "carry on"])
+            .status
+            .success());
+    }
+    assert!(seen > 0, "no thread saw a hold as it happened");
+    assert_eq!(
+        missing, 0,
+        "{missing} of {seen} times the run showed held before the hold's report was on record"
+    );
 }
 
 #[test]
