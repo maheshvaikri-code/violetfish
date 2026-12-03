@@ -299,6 +299,7 @@ fn run_beneath(mut command: Command, run: &Run) -> io::Result<i32> {
                 let mut heard = heard.lock().unwrap();
                 if message["finished"] == true {
                     heard.finished = true;
+                    heard.exit = message["exit"].as_i64().map(|exit| exit as i32);
                 } else if let Some(members) = message["members"].as_array() {
                     heard.members = members
                         .iter()
@@ -326,13 +327,14 @@ fn run_beneath(mut command: Command, run: &Run) -> io::Result<i32> {
     let _ = listener.join();
     let heard = heard.lock().unwrap();
     if heard.finished {
-        return Ok(if libc::WIFEXITED(status) {
+        // The status the supervisor gave, which is the one it exits with.
+        return Ok(heard.exit.unwrap_or(if libc::WIFEXITED(status) {
             libc::WEXITSTATUS(status)
         } else if libc::WIFSIGNALED(status) {
             128 + libc::WTERMSIG(status)
         } else {
             1
-        });
+        }));
     }
     let why = if libc::WIFSIGNALED(status) {
         format!(
