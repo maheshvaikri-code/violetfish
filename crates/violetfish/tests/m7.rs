@@ -1,0 +1,336 @@
+//! A run that loses its supervisor (D-59): the agent does not outlive it,
+//! and the name is latched so nothing starts again under it unseen.
+#![cfg(unix)]
+
+use killhookd::client;
+use killhookd::paths::Paths;
+use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+const OWNER: &str = "tester";
+
+struct Env {
+    root: PathBuf,
+    started: Vec<Child>,
+}
+
+impl Env {
+    fn new(tag: &str) -> Env {
+        let root = std::env::temp_dir().join(format!("kh-m7-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("work")).unwrap();
+        Env {
+            root,
+            started: Vec::new(),
+        }
+    }
+
+    fn paths(&self) -> Paths {
+        let state = self.root.join("state");
+        Paths::from_dirs(&state, &state.join("sock"))
+    }
+
+    fn vf(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_violetfish"));
+        command
+            .env("KILLHOOK_STATE_DIR", self.root.join("state"))
+            .env("KILLHOOK_HOMES_DIR", self.root.join("homes"))
+            .env("USER", OWNER)
+            .env("KILLHOOKD_BIN", "self")
+            .current_dir(self.root.join("work"));
+        command
+    }
+
+    fn status(&self) -> Value {
+        let output = self
+            .vf()
+            .args(["killhook", "status", "--json"])
+            .output()
+            .unwrap();
+        serde_json::from_slice(&output.stdout).unwrap_or(Value::Null)
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = self
+            .vf()
+            .args([
+                "killhook",
+                "kill",
+                &format!("anl://{OWNER}"),
+                "--reason",
+                "cleanup",
+            ])
+            .output();
+        for child in &mut self.started {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Sends `signal` with the `kill` command; true if it was delivered. A
+/// negative `pid` names a process group. `--` keeps it from being read as
+/// an option: procps `kill -INT -123` sends nothing and fails.
+fn kill(signal: &str, pid: i32) -> bool {
+    Command::new("kill")
+        .args([signal, "--", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Whether `pid` exists and is not a zombie.
+fn alive(pid: i32) -> bool {
+    kill("-0", pid)
+        && fs::read_to_string(format!("/proc/{pid}/stat"))
+            .map(|stat| {
+                !stat
+                    .rsplit(')')
+                    .next()
+                    .unwrap_or("")
+                    .trim_start()
+                    .starts_with('Z')
+            })
+            .unwrap_or(true)
+}
+
+fn wait_until<T>(what: &str, within: Duration, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn an_agent_does_not_outlive_a_supervisor_killed_with_sigkill() {
+    let mut env = Env::new("lost");
+    // An agent that leaves three processes, one detached in a new session.
+    let child = env
+        .vf()
+        .args(["killhook", "run", "--name", "orphaned", "--"])
+        .args(["sh", "-c", "sleep 301 & (setsid sleep 302 &) ; sleep 303"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    env.started.push(child);
+    let (name, pids) = wait_until("the agent's processes", Duration::from_secs(10), || {
+        let run = env.status()["runs"].as_array()?.first()?.clone();
+        let pids: Vec<i32> = run["pids"]
+            .as_array()?
+            .iter()
+            .filter_map(|pid| pid.as_i64().map(|pid| pid as i32))
+            .collect();
+        (pids.len() >= 4).then(|| (run["name"].as_str().unwrap().to_string(), pids))
+    });
+    let supervisor = client::list_runs(&env.paths())
+        .unwrap()
+        .into_iter()
+        .find(|run| run.name == name)
+        .and_then(|run| run.record["supervisor_pid"].as_i64())
+        .expect("the run records its supervisor") as i32;
+
+    // The supervisor dies without any chance to clean up.
+    assert!(kill("-KILL", supervisor), "could not kill the supervisor");
+
+    // Nothing the agent started survives it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut left: Vec<i32> = pids.clone();
+    while Instant::now() < deadline {
+        left.retain(|pid| alive(*pid));
+        if left.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(100));
+    }
+    for pid in &left {
+        // Cleaned up, so a failure leaves nothing behind.
+        kill("-KILL", *pid);
+    }
+    assert!(
+        left.is_empty(),
+        "{} of the agent's {} processes outlived their supervisor: {left:?}",
+        left.len(),
+        pids.len()
+    );
+
+    // The name is latched, so nothing starts under it again unseen, and the
+    // loss is on record as not confirmed by a supervisor.
+    let latches = wait_until("the name to be latched", Duration::from_secs(5), || {
+        let latches = env.status()["latches"].as_array()?.clone();
+        (!latches.is_empty()).then_some(latches)
+    });
+    assert_eq!(latches[0]["state"], "killed", "{latches:?}");
+    let audit = fs::read_to_string(env.root.join("state/audit.jsonl")).unwrap_or_default();
+    assert!(
+        audit.lines().any(|line| line.contains("\"severed\"")),
+        "no report of the loss: {audit}"
+    );
+    // The order and the report say they were issued by a rule, not by an
+    // operator, and name it.
+    let by_rule = audit
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| {
+            record["issued_by"]["type"] == "rule" && record["issued_by"]["id"] == "supervisor-lost"
+        })
+        .map(|record| record["type"].as_str().unwrap_or("").to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(by_rule, ["order", "report"], "{audit}");
+}
+// ---- `vf killhook run` stays above the supervisor: nothing else changes ----
+
+/// Starts `vf killhook run` in a process group of its own, as a shell would
+/// for a foreground job, so that the test can signal that group.
+fn start_in_own_group(env: &mut Env, label: &str, script: &str) -> Child {
+    use std::os::unix::process::CommandExt;
+    env.vf()
+        .args(["killhook", "run", "--name", label, "--", "sh", "-c", script])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn wait_for_running(env: &Env) {
+    wait_until("the run to start", Duration::from_secs(10), || {
+        let runs = env.status()["runs"].as_array()?.clone();
+        runs.first()?["pids"]
+            .as_array()
+            .is_some_and(|pids| !pids.is_empty())
+            .then_some(())
+    });
+}
+
+fn exit_code(child: &mut Child) -> Option<i32> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    None
+}
+
+/// No run was failed closed: no latch, and no severed report.
+fn assert_ended_cleanly(env: &Env) {
+    let status = env.status();
+    assert!(
+        status["latches"].as_array().is_none_or(Vec::is_empty),
+        "{status}"
+    );
+    let audit = fs::read_to_string(env.root.join("state/audit.jsonl")).unwrap_or_default();
+    assert!(!audit.contains("\"severed\""), "{audit}");
+    assert!(audit.contains("\"run_ended\""), "{audit}");
+}
+
+#[test]
+fn ctrl_c_ends_the_run_cleanly_not_as_a_lost_supervisor() {
+    let mut env = Env::new("ctrlc");
+    let mut child = start_in_own_group(&mut env, "interrupted", "sleep 30");
+    let group = child.id();
+    wait_for_running(&env);
+    // What the terminal does on Ctrl-C: SIGINT to the foreground group.
+    assert!(kill("-INT", -(group as i32)));
+    assert_eq!(exit_code(&mut child), Some(130), "128 + SIGINT, as before");
+    assert_ended_cleanly(&env);
+}
+
+#[test]
+fn sigterm_to_vf_is_ignored_as_before_and_the_run_ends_normally() {
+    let mut env = Env::new("sigterm");
+    let mut child = start_in_own_group(&mut env, "termed", "sleep 2; exit 7");
+    wait_for_running(&env);
+    assert!(kill("-TERM", child.id() as i32));
+    assert_eq!(
+        exit_code(&mut child),
+        Some(7),
+        "the agent's own exit status"
+    );
+    assert_ended_cleanly(&env);
+}
+
+#[test]
+fn an_agent_killed_by_a_signal_is_reported_as_before() {
+    let mut env = Env::new("signalled");
+    let mut child = start_in_own_group(&mut env, "signalled", "kill -TERM $$");
+    assert_eq!(exit_code(&mut child), Some(143), "128 + SIGTERM");
+    assert_ended_cleanly(&env);
+}
+
+#[test]
+fn an_interactive_agent_still_has_the_terminal() {
+    // `script` gives the run a terminal of its own and types into it. An
+    // agent that is not the terminal's foreground job would be stopped
+    // when it reads, and the test would time out.
+    let env = Env::new("tty");
+    let vf = env!("CARGO_BIN_EXE_violetfish");
+    let agent = "test -t 0 && test -t 1 && read line && echo got:$line";
+    let mut command = Command::new("script");
+    if cfg!(target_os = "macos") {
+        command.args([
+            "-q",
+            "/dev/null",
+            vf,
+            "killhook",
+            "run",
+            "--name",
+            "tty",
+            "--",
+            "sh",
+            "-c",
+            agent,
+        ]);
+    } else {
+        let line = format!("'{vf}' killhook run --name tty -- sh -c '{agent}'");
+        command.args(["-qec", &line, "/dev/null"]);
+    }
+    let mut child = command
+        .env("KILLHOOK_STATE_DIR", env.root.join("state"))
+        .env("KILLHOOK_HOMES_DIR", env.root.join("homes"))
+        .env("USER", OWNER)
+        .env("KILLHOOKD_BIN", "self")
+        .current_dir(env.root.join("work"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut input = child.stdin.take().unwrap();
+        sleep(Duration::from_millis(1500));
+        input.write_all(b"hello\n").unwrap();
+        sleep(Duration::from_millis(1000));
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            break;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("got:hello"),
+        "the agent did not get the terminal: {text:?}"
+    );
+}

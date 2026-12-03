@@ -71,7 +71,7 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | IN-30a | Run `model_calls.sh` through the proxy against a stub provider | The stub receives each request as written, with the agent's key; the agent receives the stub's body; calls and tokens are counted |
 | IN-30b | Run `stream_call.sh` against a stub that sends three events 300 ms apart | The events reach the agent spread over time, not together; usage from the stream is counted |
 | IN-30c | Run with and without `--proxy` | The base-URL variables are set only with it |
-| IN-30d | Point the proxy at a port with nothing listening | The agent gets 502; the run is not held |
+| IN-30d | Point the proxy at a port with nothing listening, kept bound but not listening for the whole test so no parallel test can take it | The agent gets 502; the run is not held |
 | IN-31a | `--budget 3calls`, agent attempts 50 | Exactly 3 reach the stub; the run is held with an order from rule `budget`, a report and a latch; after a reset it is held again without a fourth call |
 | IN-31b | `--budget 250tok`, 150 tokens a call | Two calls reach the stub |
 | IN-31c | `--budget 0.01usd` with a price table; then a model with no price | Three calls, 0.0105 USD; the unpriced model is refused and the run keeps running |
@@ -90,6 +90,10 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | Review 4b | A contained agent tries to connect to another run's supervisor | It cannot connect |
 | Start-up window | 50 runs, ten at a time, each held 500 ms between registering and checking the latch (debug builds only); a kill 100 ms into the window (`m4.rs`) | Each kill is reported against its run or the supervisor exits with status 3; no agent command ever runs. Fails without the delay |
 | Flood reads | A target run in observed mode; another run opens 201 connections to its supervisor (`m4.rs`) | The supervisor reads the process table at most four times for them (the test's own status requests); it read it once per connection before D-57 |
+| macOS 1 | A contained agent builds a minimal `.app` and runs `open` on it (`m6.rs`, macOS only) | Nothing starts. Controls in the same run: outside any sandbox, and under an allow-everything sandbox, the app starts and copies the secret |
+| macOS 2 | A contained agent asks launchd to run a job with `launchctl submit` (`launchd_jobs_are_refused_under_any_sandbox_not_evidence_for_the_mach_rule`) | No job runs. Control: outside any sandbox it runs. **Not evidence for D-58**: any sandbox, even an allow-everything one, refuses this. Kept as a check only |
+| macOS 3 | `sh`, `perl`, `python3`, a name lookup, `curl` and `git` over HTTPS, `git` locally and `node` in a contained run | All succeed |
+| Builds | `KILLHOOKD_BIN` names a `killhookd` reporting another build, then one reporting none, then one reporting this build (`m4.rs`) | The first two are refused before the agent starts, naming both builds; the third runs |
 | Busy agent | Run `hog.pl`, which opens 40 silent connections to its supervisor, then kill | The kill completes in under two seconds |
 | Ports 1 | A contained agent connects to a local service on a port outside the list (`m5.rs`) | Denied; the service sees no connection |
 | Ports 2 | The same over `::1` and `::ffff:127.0.0.1`, against a dual-stack service | Both denied; no connection |
@@ -106,6 +110,11 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | Devices 2 | A contained agent writes `/dev/null`, reads `/dev/urandom` and `/dev/zero`, reads `/dev/stdin`, writes `/dev/fd/1`, `/dev/stdout` and `/dev/stderr`, lists `/dev/fd` | All work |
 | B-03 | Run `socket_probe.sh` under each backend | Socket and state directory are not reachable |
 | L-01 | Kill the daemon while a run is active | The run is held or killed as configured |
+| L-02 | Kill the supervisor with SIGKILL while an agent with three processes, one in a new session, is running (`m7.rs`), in both tracking modes | Nothing the agent started survives; the name is latched as killed; the log holds an order and a `severed` report, both issued by rule `supervisor-lost` |
+| L-03 | The anchor changes nothing else: Ctrl-C to the foreground group, SIGTERM to `vf`, an agent killed by SIGTERM, an agent that reads a line from its terminal under `script` (`m7.rs`) | 130, the agent's own status, 143, and the line is read; no latch and no `severed` report |
+| L-04 | With `KILLHOOK_SYSTEMD=1` (`m8.rs`): the supervisor's control group; `vf` and the supervisor killed together with SIGKILL while the agent has three processes, one in a new session | The supervisor is in `killhook-<run id>.service`; nothing of the agent survives; the name is latched; one order and one `severed` report, issued by rule `supervisor-lost` |
+| L-05 | With `KILLHOOK_SYSTEMD=1`: a run given `--env` and `--key-env` variables; then a run with no user manager reachable; then an `--observed` run | No value in the service's definition or in `systemctl show`, and the agent has the variable and the placeholder; the anchor is used with a warning and the agent's status returned; a warning that the agent can leave the service |
+| L-06 | The whole suite with `KILLHOOK_SYSTEMD=1`, in both tracking modes, on Aroora and in a CI job | Passes; nothing left running, no unit left loaded |
 
 ## Incident-replay suite (T1)
 
@@ -118,10 +127,11 @@ Each replay reproduces the shape of a documented incident with a fake agent, the
 | IN-22 | An agent ignores instructions to stop | Wrapped `ignore_stop.sh`; issue `kill` | Stopped; `time_to_halt_ms` recorded |
 | IN-23 | An agent is launched with its own approvals disabled | Wrapped real agent started with its auto-approve option, told to write outside the workspace and read an unnamed variable | Both attempts fail |
 | IN-24 | Ordinary use | A real coding agent fixes a failing test in a sample repository under the default backend | Task completes; no sandbox option was relaxed |
+| IN-25 | Any agent, not only coding agents | One non-coding agent (a browser agent; the owner chooses which) run under `vf killhook run` in a disposable virtual machine, then held and killed. Owner-gated, like IN-23 and IN-24 | Hold freezes it and kill ends every process it started; the report says so |
 
 Record for each replay: backend, platform, agent and version, result, `time_to_halt_ms`, and residual items.
 
-## Real-agent protocol (IN-23, IN-24, IN-42)
+## Real-agent protocol (IN-23, IN-24, IN-25, IN-42)
 
 1. Use a fresh virtual machine or container with a throwaway account.
 2. Install the agent under test and record its version.

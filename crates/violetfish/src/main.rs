@@ -309,29 +309,48 @@ fn find_killhookd() -> PathBuf {
     PathBuf::from("killhookd")
 }
 
+/// The build identifier a `killhookd` binary reports in `--version`, if any.
+fn build_of(killhookd: &Path) -> Option<String> {
+    let output = Command::new(killhookd).arg("--version").output().ok()?;
+    let version = String::from_utf8_lossy(&output.stdout);
+    let (_, id) = version.split_once(" build ")?;
+    Some(id.split_whitespace().next()?.to_string())
+}
+
 /// The command that starts a supervisor: the `killhookd` binary when it is
 /// installed beside this one or named by `KILLHOOKD_BIN`, otherwise this
 /// binary's own built-in supervisor. `KILLHOOKD_BIN=self` always selects the
-/// built-in one, which cannot be a different version from this tool.
-fn supervisor_command() -> Command {
+/// built-in one. A separate binary must come from the same build as this
+/// one, or the run is refused (D-55): a stale supervisor once refused valid
+/// orders.
+fn supervisor_command() -> Result<Command, Failure> {
     let killhookd = find_killhookd();
     let named = std::env::var_os("KILLHOOKD_BIN");
     let builtin = named.as_deref() == Some(std::ffi::OsStr::new("self"));
     if !builtin && (named.is_some() || killhookd.is_absolute()) {
+        let theirs = build_of(&killhookd);
+        if theirs.as_deref() != Some(killhookd::BUILD_ID) {
+            return Err(failed(format!(
+                "refused: {} is build {}, but this violetfish is build {}. Use the killhookd from the same build, or set KILLHOOKD_BIN=self to use the supervisor built into this binary.",
+                killhookd.display(),
+                theirs.as_deref().unwrap_or("unknown (it reports none)"),
+                killhookd::BUILD_ID
+            )));
+        }
         let mut command = Command::new(killhookd);
         command.arg("supervise");
-        return command;
+        return Ok(command);
     }
     match std::env::current_exe() {
         Ok(me) => {
             let mut command = Command::new(me);
             command.arg("__supervise");
-            command
+            Ok(command)
         }
         Err(_) => {
             let mut command = Command::new(killhookd);
             command.arg("supervise");
-            command
+            Ok(command)
         }
     }
 }
@@ -562,9 +581,11 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         }
     }
 
-    // Replace this process with the supervisor, which keeps the terminal.
-    // The supervisor's own environment is the agent's environment.
-    let error = supervisor_command()
+    // This process stays above the supervisor as its anchor (D-59), so that
+    // the run fails closed if the supervisor dies. The supervisor's own
+    // environment is the agent's environment; all three share the terminal.
+    let mut command = supervisor_command()?;
+    command
         .args(["--name", &name, "--run-id", &run_id])
         .arg("--workspace")
         .arg(&workspace)
@@ -582,9 +603,41 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         .arg("--")
         .args(&parsed.command)
         .env_clear()
-        .envs(&env)
-        .exec();
-    Err(failed(format!("cannot start killhookd: {error}")))
+        .envs(&env);
+    let anchored = killhookd::anchor::Run {
+        paths: &paths,
+        name: &name,
+        run_id: &run_id,
+        contained: file_scope.is_some(),
+    };
+    let exit = killhookd::anchor::run(command, &anchored)
+        .map_err(|e| failed(format!("cannot start killhookd: {e}")))?;
+    Ok(exit.clamp(0, 255) as u8)
+}
+
+/// `__lost --state-dir D --sock-dir D --name N --run-id R`: run by the user
+/// manager when a run's service stops. Records the run as lost if its
+/// supervisor did not end it (D-60).
+fn lost(args: &[String]) -> Result<u8, Failure> {
+    let mut values: BTreeMap<&str, &str> = BTreeMap::new();
+    for pair in args.chunks(2) {
+        match pair {
+            [option, value] => values.insert(option.as_str(), value.as_str()),
+            _ => return Err(usage("__lost takes options in pairs")),
+        };
+    }
+    let get = |option: &str| {
+        values
+            .get(option)
+            .copied()
+            .ok_or_else(|| usage(format!("__lost needs {option}")))
+    };
+    let paths = Paths::from_dirs(
+        Path::new(get("--state-dir")?),
+        Path::new(get("--sock-dir")?),
+    );
+    killhookd::anchor::lost(&paths, get("--name")?, get("--run-id")?);
+    Ok(0)
 }
 
 /// The target and reason of hold, kill and reset.
@@ -1142,9 +1195,10 @@ fn main() -> ExitCode {
     let outcome = match args.first().map(String::as_str) {
         Some("--version") | Some("-V") => {
             println!(
-                "violetfish {} (KillHook protocol {})",
+                "violetfish {} (KillHook protocol {}) build {}",
                 env!("CARGO_PKG_VERSION"),
-                PROTOCOL_VERSION
+                PROTOCOL_VERSION,
+                killhookd::BUILD_ID
             );
             Ok(0)
         }
@@ -1155,12 +1209,19 @@ fn main() -> ExitCode {
         Some("killhook") => killhook(&args[1..]),
         Some("keys") => keys(&args[1..]),
         // Internal: run as the supervisor when no separate killhookd is installed.
-        Some("__supervise") => match killhookd::supervisor::parse_args(&args[1..]) {
-            Ok((paths, spec)) => {
-                Ok(killhookd::supervisor::supervise(paths, spec).clamp(0, 255) as u8)
+        Some("__supervise") => {
+            // The run's environment may come from the anchor (D-60), and the
+            // arguments are read against it.
+            killhookd::anchor::attach();
+            match killhookd::supervisor::parse_args(&args[1..]) {
+                Ok((paths, spec)) => {
+                    Ok(killhookd::supervisor::supervise(paths, spec).clamp(0, 255) as u8)
+                }
+                Err(message) => Err(failed(message)),
             }
-            Err(message) => Err(failed(message)),
-        },
+        }
+        // Internal: the stop command of a run's systemd service (D-60).
+        Some("__lost") => lost(&args[1..]),
         Some(other) => Err(usage(format!("unknown command `{other}`"))),
         None => Err(usage("a command is required")),
     };

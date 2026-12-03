@@ -1015,8 +1015,33 @@ fn reap_children(window: Duration) {
     }
 }
 
-/// Runs the supervisor. Returns the exit status to use.
+/// Supervises one run and returns the agent's exit status. When started by
+/// an anchor (D-59), tells it on every way out that the run ended as meant;
+/// only a supervisor that dies leaves it untold. In a systemd service
+/// (D-60) a live marker stands for the run until then, which is how the
+/// service's stop command tells a lost supervisor from a finished run.
 pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
+    crate::anchor::attach();
+    let live = crate::anchor::live_marker(&paths, &spec.run_id);
+    let marked = !crate::anchor::in_service()
+        || paths
+            .ensure()
+            .and_then(|()| fs::write(&live, b""))
+            .map_err(|e| eprintln!("killhookd: cannot mark the run as live: {e}"))
+            .is_ok();
+    let record = paths.run_record(&spec.run_id);
+    let exit = if marked {
+        supervise_run(paths, spec)
+    } else {
+        1
+    };
+    let _ = fs::remove_file(record);
+    let _ = fs::remove_file(&live);
+    crate::anchor::finished(exit);
+    exit
+}
+
+fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
     if let Err(e) = paths.ensure() {
         eprintln!("killhookd: cannot prepare state directory: {e}");
         return 1;
@@ -1118,13 +1143,15 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     // Where the scope is enforced by a system tool rather than in this
     // process, the agent is started through that tool.
     let argv = match &spec.scope {
-        Some(file_scope) => scope::wrap(file_scope, &spec.command),
+        Some(file_scope) => scope::wrap_for(file_scope, Some(&socket), &spec.command),
         None => spec.command.clone(),
     };
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).current_dir(&spec.workspace);
     let (marker, run_id) = tracker.marker();
     command.env(marker, run_id);
+    // The anchor's pipe is the supervisor's alone.
+    command.env_remove(crate::anchor::FD_VARIABLE);
     // Held keys stay with the proxy: the agent has only their placeholders.
     for (name, _) in std::env::vars_os() {
         if name
@@ -1240,6 +1267,7 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
         }
     });
     let for_monitor = Arc::clone(&shared);
+    let mut reported: Vec<(i32, String)> = Vec::new();
     thread::spawn(move || loop {
         let observed = for_monitor.tracker.mode() == Mode::Observed;
         thread::sleep(if observed {
@@ -1252,6 +1280,15 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
         // it would miss processes that detach.
         if observed || !children.is_empty() {
             refresh_children(&for_monitor.tracker, &mut children);
+        }
+        drop(children);
+        // Without kernel help the anchor needs the list to fail closed.
+        if observed {
+            let members = for_monitor.tracker.members_with_start();
+            if members != reported {
+                crate::anchor::report_members(&members);
+                reported = members;
+            }
         }
     });
 
