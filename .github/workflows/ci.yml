@@ -12,14 +12,25 @@ jobs:
         include:
           - os: ubuntu-latest
             tracking: ""
+            systemd: ""
           # The process tracking used on macOS, exercised on Linux.
           - os: ubuntu-latest
             tracking: observed
+            systemd: ""
+          # Every run's supervisor as a systemd user service (D-60).
+          - os: ubuntu-latest
+            tracking: ""
+            systemd: "1"
           - os: macos-latest
             tracking: ""
+            systemd: ""
     runs-on: ${{ matrix.os }}
     env:
       KILLHOOK_TRACKING: ${{ matrix.tracking }}
+      KILLHOOK_SYSTEMD: ${{ matrix.systemd }}
+      # With H2 on, a missing user manager fails the tests instead of
+      # skipping them.
+      KILLHOOK_REQUIRE_SYSTEMD: ${{ matrix.systemd }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -31,6 +42,16 @@ jobs:
       # A runner with an older kernel fails the contained tests; that is the
       # sandbox refusing to run weaker than asked, not a code fault.
       - run: uname -sr
+      # A runner has no login session, so its user manager is started by
+      # lingering, and found through the runtime directory.
+      - name: Start a systemd user manager
+        if: matrix.systemd == '1'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          dir="/run/user/$(id -u)"
+          for _ in $(seq 1 100); do [ -S "$dir/systemd/private" ] && break; sleep 0.1; done
+          echo "XDG_RUNTIME_DIR=$dir" >> "$GITHUB_ENV"
+          XDG_RUNTIME_DIR="$dir" systemctl --user is-system-running --wait || true
       - run: cargo test --workspace --no-fail-fast
       - run: sh tests/agents/selfcheck.sh
       # What the macOS sandbox refused, to tell a missing allow rule from a

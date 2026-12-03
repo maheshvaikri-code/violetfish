@@ -16,6 +16,7 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Pass only named environment variables to the agent | `--env NAME`, `--env-file FILE` | IN-12 |
 | Freeze every process of a run | `vf killhook hold <name> --reason ...` | IN-13 |
 | End every process of a run, including detached and orphaned ones | `vf killhook kill <name> --reason ...` | IN-10, IN-13 |
+| Opt-in: the supervisor as a systemd user service, so that a contained run is stopped even if `vf` and the supervisor are killed together | `KILLHOOK_SYSTEMD=1` | D-60 |
 | A run does not outlive its supervisor: if the supervisor dies, `vf` stops what is left of the run, latches the name as killed and records a `severed` report issued by rule `supervisor-lost` | automatic | D-59 |
 | Refuse to start a held or killed name until it is reset | `vf killhook reset <name> --reason ...` | IN-14 |
 | List runs and latches | `vf killhook status [--json]` | IN-13 |
@@ -123,7 +124,9 @@ Expect the same pattern for anything installed under your home directory, and fo
 | Windows | Nothing | Not planned for 0.1 |
 | Network is open | A contained agent can call any API it has a credential for | Parked |
 | Name lookups are a way out | A contained agent can still resolve names: on Linux through port 53, on macOS through the resolver socket (`/private/var/run/mDNSResponder`), which the profile allows because every lookup needs it. A lookup can carry data out in the name it asks for, to any name server that the queried domain points at | Not planned for 0.1; would need a resolver the supervisor controls |
-| The anchor and the supervisor killed together | `vf` stays above the supervisor and fails the run closed if the supervisor dies alone (D-59). If both are killed at once, for example with SIGKILL from outside the run, nothing is left to do it: the agent keeps running inside its sandbox and the name is not latched | H2 (supervisor as a systemd user service), after its spike |
+| The anchor and the supervisor killed together | `vf` stays above the supervisor and fails the run closed if the supervisor dies alone (D-59). If both are killed at once, for example with SIGKILL from outside the run, nothing is left to do it: the agent keeps running inside its sandbox and the name is not latched. With `KILLHOOK_SYSTEMD=1` a contained run is covered (D-60); an uncontained one is not, see below | Default with D-60, after its checks |
+| With `KILLHOOK_SYSTEMD=1`, an uncontained run can leave its control group | An agent run with `--observed` can move itself into another of the user's services, and then outlives the run if `vf` and the supervisor die together. `vf` warns when this applies. A contained agent cannot: Landlock denies it any write under `/sys/fs/cgroup` | By design: use a contained run |
+| With `KILLHOOK_SYSTEMD=1`, Ctrl-Z and logout are untested | An interactive agent has a relayed terminal of its own, and the shell may not see `vf` as stopped on Ctrl-Z. With linger off the user manager may stop, and its runs with it, when the user's last session ends | Owner's checks before D-60 can become the default |
 | macOS: processes started in the last polling interval | Without a subreaper the anchor finds a lost run's processes beneath itself and in the list the supervisor last sent, every 50 ms. A process started after the last list and already orphaned when the supervisor dies is not found | No kernel help on macOS; not planned |
 | The operator key is a file | Anything running as the user outside a contained run can read it and sign orders. Signing separates operators and stops forgery and replay by a party without the key; it does not defend against the user's own account | Hardware or OS key storage, not planned for 0.1 |
 | Latches are files written by the CLI | The reset role is enforced by supervisors and by the CLI's own check, not by the file system | Goes away with a per-user daemon, if D-21 is revisited |
@@ -170,6 +173,14 @@ What this does not close:
 - **Shared memory.** `/dev` is readable, so `/dev/shm` files of the user's other programs are readable. System V shared memory and message queues are not covered by Landlock at all. *`/dev/shm` closed on 3 December 2026 (D-53), see below; System V is still open.*
 - **Inherited descriptors.** If the operator starts a run with its output connected to a datagram UNIX socket, the agent can aim that socket elsewhere.
 - **Programs that need local sockets** (a container client, `gpg-agent`, some editors' servers, Python's multiprocessing managers) fail inside a contained run. Python's `multiprocessing.Lock` already failed before this change, because `/dev/shm` is not writable.
+
+## The supervisor as a systemd user service, opt-in, 3 December 2026 (D-60, item H2)
+
+The anchor (D-59) cannot help if it is killed together with the supervisor. With `KILLHOOK_SYSTEMD=1`, the supervisor is the main process of a systemd user service of its own, and the user manager kills the service's whole control group when the supervisor exits, however it exits.
+
+- **Change.** `vf` starts the service with `systemd-run --user` and stays as the anchor, holding a socket to the supervisor. The run's whole environment, held keys included, goes over that socket, not into the service's definition. Terminal signals reach the run through it. The service's stop command latches the name and records the loss when the supervisor did not end the run. Without a reachable user manager, or off Linux, the run uses the anchor and says so. The anchor stays the default.
+- **Tested** by five new tests in `m8.rs`, which all failed first, on Ubuntu 26.04 with systemd 259. The supervisor runs in `killhook-<run id>.service`. With `vf` and the supervisor killed together, none of the agent's four processes (one in a new session) survives, the name is latched, and the order and report are written once, by rule. Neither a plain variable nor a held key appears in the service's definition or in `systemctl show`, and the agent still has the plain variable and the key's placeholder. With no user manager the run uses the anchor, warns, and returns the agent's status. An uncontained run is warned that it can leave the service. The whole suite also passes with `KILLHOOK_SYSTEMD=1` in both tracking modes, and a CI job runs it that way.
+- **Limits.** Contained runs only: an `--observed` agent can leave the control group (probe on Ubuntu 26.04: it moved itself into another of the user's services and survived). Ctrl-Z and logout with linger off are untested. Under a terminal the agent has its own pseudo-terminal, relayed by `systemd-run`.
 
 ## A run fails closed when its supervisor dies, 3 December 2026 (D-59, item H1)
 

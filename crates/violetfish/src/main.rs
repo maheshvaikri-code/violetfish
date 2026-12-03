@@ -608,10 +608,36 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         paths: &paths,
         name: &name,
         run_id: &run_id,
+        contained: file_scope.is_some(),
     };
     let exit = killhookd::anchor::run(command, &anchored)
         .map_err(|e| failed(format!("cannot start killhookd: {e}")))?;
     Ok(exit.clamp(0, 255) as u8)
+}
+
+/// `__lost --state-dir D --sock-dir D --name N --run-id R`: run by the user
+/// manager when a run's service stops. Records the run as lost if its
+/// supervisor did not end it (D-60).
+fn lost(args: &[String]) -> Result<u8, Failure> {
+    let mut values: BTreeMap<&str, &str> = BTreeMap::new();
+    for pair in args.chunks(2) {
+        match pair {
+            [option, value] => values.insert(option.as_str(), value.as_str()),
+            _ => return Err(usage("__lost takes options in pairs")),
+        };
+    }
+    let get = |option: &str| {
+        values
+            .get(option)
+            .copied()
+            .ok_or_else(|| usage(format!("__lost needs {option}")))
+    };
+    let paths = Paths::from_dirs(
+        Path::new(get("--state-dir")?),
+        Path::new(get("--sock-dir")?),
+    );
+    killhookd::anchor::lost(&paths, get("--name")?, get("--run-id")?);
+    Ok(0)
 }
 
 /// The target and reason of hold, kill and reset.
@@ -1183,12 +1209,19 @@ fn main() -> ExitCode {
         Some("killhook") => killhook(&args[1..]),
         Some("keys") => keys(&args[1..]),
         // Internal: run as the supervisor when no separate killhookd is installed.
-        Some("__supervise") => match killhookd::supervisor::parse_args(&args[1..]) {
-            Ok((paths, spec)) => {
-                Ok(killhookd::supervisor::supervise(paths, spec).clamp(0, 255) as u8)
+        Some("__supervise") => {
+            // The run's environment may come from the anchor (D-60), and the
+            // arguments are read against it.
+            killhookd::anchor::attach();
+            match killhookd::supervisor::parse_args(&args[1..]) {
+                Ok((paths, spec)) => {
+                    Ok(killhookd::supervisor::supervise(paths, spec).clamp(0, 255) as u8)
+                }
+                Err(message) => Err(failed(message)),
             }
-            Err(message) => Err(failed(message)),
-        },
+        }
+        // Internal: the stop command of a run's systemd service (D-60).
+        Some("__lost") => lost(&args[1..]),
         Some(other) => Err(usage(format!("unknown command `{other}`"))),
         None => Err(usage("a command is required")),
     };
