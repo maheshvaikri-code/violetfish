@@ -182,7 +182,17 @@ fn an_agent_does_not_outlive_a_supervisor_killed_with_sigkill() {
         (!latches.is_empty()).then_some(latches)
     });
     assert_eq!(latches[0]["state"], "killed", "{latches:?}");
-    let audit = fs::read_to_string(env.root.join("state/audit.jsonl")).unwrap_or_default();
+    // The latch lands first; the report follows the anchor's kill loop,
+    // which can take its whole five-second window. Wait for the report, but
+    // only so long, so that a report never written still fails the test.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let audit = loop {
+        let audit = fs::read_to_string(env.root.join("state/audit.jsonl")).unwrap_or_default();
+        if audit.lines().any(|line| line.contains("\"severed\"")) || Instant::now() >= deadline {
+            break audit;
+        }
+        sleep(Duration::from_millis(100));
+    };
     assert!(
         audit.lines().any(|line| line.contains("\"severed\"")),
         "no report of the loss: {audit}"
