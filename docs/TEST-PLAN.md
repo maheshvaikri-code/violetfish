@@ -92,6 +92,7 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | macOS 1 | A contained agent builds a minimal `.app` and runs `open` on it (`m6.rs`, macOS only) | Nothing starts. Controls in the same run: outside any sandbox, and under an allow-everything sandbox, the app starts and copies the secret |
 | macOS 2 | A contained agent asks launchd to run a job with `launchctl submit` (`launchd_jobs_are_refused_under_any_sandbox_not_evidence_for_the_mach_rule`) | No job runs. Control: outside any sandbox it runs. **Not evidence for D-58**: any sandbox, even an allow-everything one, refuses this. Kept as a check only |
 | macOS 3 | `sh`, `perl`, `python3`, a name lookup, `curl` and `git` over HTTPS, `git` locally and `node` in a contained run | All succeed |
+| Builds | `KILLHOOKD_BIN` names a `killhookd` reporting another build, then one reporting none, then one reporting this build (`m4.rs`) | The first two are refused before the agent starts, naming both builds; the third runs |
 | Busy agent | Run `hog.pl`, which opens 40 silent connections to its supervisor, then kill | The kill completes in under two seconds |
 | Ports 1 | A contained agent connects to a local service on a port outside the list (`m5.rs`) | Denied; the service sees no connection |
 | Ports 2 | The same over `::1` and `::ffff:127.0.0.1`, against a dual-stack service | Both denied; no connection |

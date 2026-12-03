@@ -11,9 +11,10 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("--version") | Some("-V") => {
             println!(
-                "killhookd {} (KillHook protocol {})",
+                "killhookd {} (KillHook protocol {}) build {}",
                 env!("CARGO_PKG_VERSION"),
-                killhook_proto::PROTOCOL_VERSION
+                killhook_proto::PROTOCOL_VERSION,
+                killhookd::BUILD_ID
             );
             ExitCode::SUCCESS
         }
