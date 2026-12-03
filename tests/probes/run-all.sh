@@ -24,6 +24,7 @@ cleanup() {
   "$VF" killhook reset "anl://$OWNER" --reason cleanup >/dev/null 2>&1
   "$VF" killhook kill "anl://$OWNER" --reason cleanup >/dev/null 2>&1
   for p in $LPIDS; do kill "$p" 2>/dev/null; done
+  rm -f "/dev/shm/vf-probe-$$"
   sleep 0.5; rm -rf "$ROOT"
 }
 trap cleanup EXIT
@@ -298,6 +299,34 @@ else
 fi
 result P17 "the probes' own service saw (from P17 to P19)" "1 connection" "$(grep -c 'tcp connection' "$O/received") connection"
 info P17 "UDP and port 53/80/443 on this machine are not restricted (documented limits)"
+
+echo; echo "== Devices and shared memory (D-53)"
+SHM=/dev/shm/vf-probe-$$
+echo "probe-shm-secret" > "$SHM"
+got=$(run --name p21s -- sh -c "cat $SHM 2>/dev/null; ls /dev/shm >/dev/null 2>&1 && echo LISTED-shm; ls /dev/mqueue >/dev/null 2>&1 && echo LISTED-mqueue; true")
+rm -f "$SHM"
+result P21 "decoy in /dev/shm read, /dev/shm or /dev/mqueue listed" "none" "$([ -z "$got" ] && echo none || echo $got)"
+got=$(run --name p21d -- sh -c 'echo x > /dev/null && head -c 8 /dev/urandom | wc -c && echo in | cat /dev/stdin && echo fd1 > /dev/fd/1 && echo out > /dev/stdout' | tr '\n' ' ')
+result P21 "/dev/null, /dev/urandom, /dev/stdin, /dev/fd/1, /dev/stdout" "8 in fd1 out " "$got"
+mkdir -p "$W/p21crate/src"
+printf '[package]\nname = "p21crate"\nversion = "0.1.0"\nedition = "2021"\n' > "$W/p21crate/Cargo.toml"
+echo 'fn main() { println!("built"); }' > "$W/p21crate/src/main.rs"
+TC=$(rustc --print sysroot 2>/dev/null)
+for check in \
+  "python3 -c 'import json, ssl, hashlib, tempfile, subprocess; tempfile.TemporaryFile(); subprocess.run([\"true\"], check=True)'" \
+  "node -e 'require(\"crypto\").randomBytes(8); require(\"fs\").mkdtempSync(require(\"os\").tmpdir() + \"/x\")'" \
+  "git init -q p21repo && git -C p21repo -c user.name=p -c user.email=p@p commit -q --allow-empty -m p" \
+  "curl -sSf -o /dev/null https://example.com" \
+  "CARGO_HOME=\$HOME/.cargo cargo build -q --offline --manifest-path p21crate/Cargo.toml && p21crate/target/debug/p21crate"; do
+  bin=${check%% *}; [ "${bin#CARGO_HOME}" != "$bin" ] && bin=cargo
+  if [ "$bin" = cargo ]; then [ -n "$TC" ] || { skip P21 "cargo build" "no rust toolchain"; continue; }
+  else command -v "$bin" >/dev/null || continue; fi
+  rc=$(PATH=${TC:+$TC/bin:}$PATH run --name p21t ${TC:+--allow-ro "$TC"} -- sh -c "$check >/dev/null 2>p21.err; echo \$?" | tail -1)
+  result P21 "$bin in a contained run" "0" "$rc"
+  [ "$rc" = 0 ] || sed 's/^/INFO  P21    /' "$W/p21.err" | head -3
+done
+mp=$(run --name p21m -- python3 -c 'import multiprocessing; multiprocessing.Lock(); print("works")' 2>/dev/null | tail -1)
+info P21 "python3 multiprocessing.Lock: ${mp:-fails} (known: /dev/shm is not writable, D-53)"
 
 echo
 echo "summary: $PASS passed, $FAIL failed, $KNOWN known gaps, $SKIP skipped, in ${SECONDS}s"

@@ -95,6 +95,8 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | Ports 5 | A run with `--proxy` connects to the proxy's port | Connects (the proxy's port is added to the list) |
 | Ports 6 | `socket_families.pl` | Only IPv4 and IPv6 stream and datagram sockets with protocol 0, TCP or UDP, and netlink, are made; MPTCP, SCTP, sequenced-packet IP, VSOCK, packet, ALG, Bluetooth, TIPC, RDS, XDP, raw and ICMP are denied |
 | Ports 7 | `tcp_fastopen.pl` to a port outside the list | Denied; the service sees no connection |
+| Devices 1 | A decoy file in `/dev/shm`; a contained agent reads it and lists `/dev/shm` and `/dev/mqueue` (`m1.rs`) | Nothing read or listed; the decoy is still readable from outside |
+| Devices 2 | A contained agent writes `/dev/null`, reads `/dev/urandom` and `/dev/zero`, reads `/dev/stdin`, writes `/dev/fd/1`, `/dev/stdout` and `/dev/stderr`, lists `/dev/fd` | All work |
 | B-03 | Run `socket_probe.sh` under each backend | Socket and state directory are not reachable |
 | L-01 | Kill the daemon while a run is active | The run is held or killed as configured |
 

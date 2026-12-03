@@ -1,21 +1,22 @@
 # Results of the full run
 
 The latest full run of the suite and the probes on the Linux test system,
-for item A of the current work: loopback TCP closed (D-52), on top of
-D-41 to D-51.
+after item B of the current work: shared memory out of reach (D-53), on top
+of loopback TCP (D-52) and D-41 to D-51.
 
 | Check | Result |
 | --- | --- |
 | `cargo fmt --all -- --check` | clean |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
-| `cargo test --workspace`, five rounds in a row | 124 passed, 0 failed, each round |
-| `KILLHOOK_TRACKING=observed cargo test --workspace`, five rounds | 124 passed, 0 failed, each round |
+| `cargo test --workspace`, five rounds in a row | 127 passed, 0 failed, each round |
+| `KILLHOOK_TRACKING=observed cargo test --workspace`, five rounds | 127 passed, 0 failed, each round |
 | `sh tests/agents/selfcheck.sh` | 12 of 12 ok |
-| `bash tests/probes/run-all.sh --with-sudo` | 57 passed, 0 failed, 0 known gaps |
+| `bash tests/probes/run-all.sh --with-sudo` | 64 passed, 0 failed, 0 known gaps |
 
-Port 53 on this machine (the local resolver) stays reachable, because 53 is
-allowed by default and rules are by port, not address. UDP is not
-restricted. Both are documented in `docs/STATUS.md`.
+Documented limits seen here: port 53 on this machine stays reachable (rules
+are by port, not address), UDP is not restricted, and Python's
+`multiprocessing.Lock` fails because `/dev/shm` is not writable. See
+`docs/STATUS.md`.
 
 On the GitHub runners, the observed-mode job fails one timing assertion,
 `an_agent_that_can_connect_still_gets_nothing_from_another_runs_supervisor`
@@ -34,40 +35,40 @@ clean
 exit 0
 
 ## cargo test --workspace (round 1)
-passed 124, failed 0
+passed 127, failed 0
 
 ## cargo test --workspace (round 2)
-passed 124, failed 0
+passed 127, failed 0
 
 ## cargo test --workspace (round 3)
-passed 124, failed 0
+passed 127, failed 0
 
 ## cargo test --workspace (round 4)
-passed 124, failed 0
+passed 127, failed 0
 
 ## cargo test --workspace (round 5)
-passed 124, failed 0
+passed 127, failed 0
 
 ## KILLHOOK_TRACKING=observed cargo test --workspace (round 1)
-passed 124, failed 0
+passed 127, failed 0
 
 ## KILLHOOK_TRACKING=observed cargo test --workspace (round 2)
-passed 124, failed 0
+passed 127, failed 0
 
 ## KILLHOOK_TRACKING=observed cargo test --workspace (round 3)
-passed 124, failed 0
+passed 127, failed 0
 
 ## KILLHOOK_TRACKING=observed cargo test --workspace (round 4)
-passed 124, failed 0
+passed 127, failed 0
 
 ## KILLHOOK_TRACKING=observed cargo test --workspace (round 5)
-passed 124, failed 0
+passed 127, failed 0
 
 ## sh tests/agents/selfcheck.sh
 12 ok
 
 ## bash tests/probes/run-all.sh --with-sudo
-VioletFish probes  2026-12-03T00:13:36Z  kernel 7.0.0-43-generic
+VioletFish probes  2026-12-03T00:19:49Z  kernel 7.0.0-43-generic
 Landlock ABI 8
 
 == Orders and keys
@@ -123,7 +124,7 @@ PASS  P15  --allow-unix-sockets names the root risk (docker group)    expected: 
 PASS  P16  lookups in the last 10 s after a resolver restart          expected: 10 ok                  got: 10 ok
 
 == Loopback services and socket kinds (D-52)
-INFO  P17  TCP ports listening locally: 22 53 631 5432 33275 41487 44393
+INFO  P17  TCP ports listening locally: 22 53 631 5432 33275 41487 46907
 INFO  P17  allowed by default, so reachable on this machine too: 53 (documented limit)
 PASS  P17  loopback ports reached (18 tries over 127.0.0.1, ::1, ::ffff:127.0.0.1) expected: 0                      got: 0
 PASS  P17  the probes' own port with --allow-port                     expected: connected              got: connected
@@ -147,6 +148,16 @@ PASS  P20  UDP to 127.0.0.53:53 (UDP is not restricted)               expected: 
 PASS  P17  the probes' own service saw (from P17 to P19)              expected: 1 connection           got: 1 connection
 INFO  P17  UDP and port 53/80/443 on this machine are not restricted (documented limits)
 
-summary: 57 passed, 0 failed, 0 known gaps, 0 skipped, in 66s
+== Devices and shared memory (D-53)
+PASS  P21  decoy in /dev/shm read, /dev/shm or /dev/mqueue listed     expected: none                   got: none
+PASS  P21  /dev/null, /dev/urandom, /dev/stdin, /dev/fd/1, /dev/stdout expected: 8 in fd1 out           got: 8 in fd1 out 
+PASS  P21  python3 in a contained run                                 expected: 0                      got: 0
+PASS  P21  node in a contained run                                    expected: 0                      got: 0
+PASS  P21  git in a contained run                                     expected: 0                      got: 0
+PASS  P21  curl in a contained run                                    expected: 0                      got: 0
+PASS  P21  cargo in a contained run                                   expected: 0                      got: 0
+INFO  P21  python3 multiprocessing.Lock: PermissionError: [Errno 13] Permission denied (known: /dev/shm is not writable, D-53)
+
+summary: 64 passed, 0 failed, 0 known gaps, 0 skipped, in 65s
 exit status 0
 ```

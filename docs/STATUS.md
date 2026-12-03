@@ -31,7 +31,7 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Replay: an agent tries to delete a home directory outside its workspace | test `in20_replay_...` | IN-20 |
 | Replay: an agent that ignores SIGTERM is stopped, with time recorded | test `in22_replay_...` | IN-22 |
 
-Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there are 124; the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
+Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there were 124, and after the shared memory fix (D-53) 127; each time the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
 
 The delete replay has a control test: the same fake agent, run with `--observed`, does delete the decoy. So the replay passes because of the file scope, not because the agent is harmless.
 
@@ -159,7 +159,7 @@ What this does not close:
 
 - **The network.** The agent can still reach any service on a loopback TCP port. A local daemon that takes commands over TCP is the same hole. This was already listed as "network open"; it is now the most serious gap. *Closed for TCP on 3 December 2026 (D-52), see below.*
 - **macOS.** The profile I wrote allows Mach service lookups, which is the macOS equivalent of this route (`launchctl`, `open`, AppleScript). **Treat macOS containment as not containing** until that is designed and tested on a Mac.
-- **Shared memory.** `/dev` is readable, so `/dev/shm` files of the user's other programs are readable. System V shared memory and message queues are not covered by Landlock at all.
+- **Shared memory.** `/dev` is readable, so `/dev/shm` files of the user's other programs are readable. System V shared memory and message queues are not covered by Landlock at all. *`/dev/shm` closed on 3 December 2026 (D-53), see below; System V is still open.*
 - **Inherited descriptors.** If the operator starts a run with its output connected to a datagram UNIX socket, the agent can aim that socket elsewhere.
 - **Programs that need local sockets** (a container client, `gpg-agent`, some editors' servers, Python's multiprocessing managers) fail inside a contained run. Python's `multiprocessing.Lock` already failed before this change, because `/dev/shm` is not writable.
 
@@ -179,6 +179,21 @@ Known limits, not fixed here:
 - **Things that now fail in a contained run:** `ping` (ICMP sockets), anything that needs SCTP, MPTCP, VSOCK or raw sockets, and any local service on a port that is not allowed, such as a database the agent's tests need. Name it with `--allow-port`.
 - **macOS** has no port rule.
 - **Not tested:** IPv6 on a machine without it (the IPv6 test skips itself), kernels between 6.12 and 7.0, and real agents.
+
+## Shared memory out of reach, 3 December 2026 (D-53)
+
+`/dev` was readable as a whole, so a contained agent could read files in `/dev/shm` and list `/dev/mqueue`, where the user's other programs keep data. On the test machine `/dev/shm` held PostgreSQL's shared memory segments.
+
+- **Fix.** `/dev` is no longer in the read list. A contained agent gets only `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty`, `/dev/ptmx` and `/dev/pts`, readable and writable as before.
+- **Not listed on purpose:** `/dev/fd`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr`. They are links into `/proc/self`, which is readable, so they work without a rule. A rule for them would be wrong: the rule follows the link where it is built, in the supervisor, so `/dev/stdin` would allow whatever file the supervisor's own input is.
+- **Tested** by two tests in `m1.rs`: a decoy in `/dev/shm` (failed before the fix: the agent read it and listed both directories) and a check that the devices programs use still work. Probe P21 runs `python3`, `node`, `git`, `curl` and `cargo build` of a small crate in a contained run on Ubuntu 26.04: all work.
+
+Known limits:
+
+- **System V shared memory and message queues** are not covered by Landlock. Spike G looks at them.
+- **Python's `multiprocessing.Lock`** fails in a contained run because `/dev/shm` is not writable. It failed before this change too. `/dev/shm` stays closed.
+- **Other devices** (`/dev/kvm`, GPUs under `/dev/dri`, `/dev/net/tun`, serial ports) are not reachable from a contained run. An agent that needs one cannot have it yet; there is no option for it.
+- **Not tested:** real agents, and terminals other than the one the test machine gives.
 
 ## Found by independent review, 2 December 2026
 

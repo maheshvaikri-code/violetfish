@@ -49,3 +49,4 @@ non-zero if anything fails. `RESULTS.md` holds the latest full run.
 | P18 | Sockets the port rule does not cover cannot be made: MPTCP, SCTP, sequenced-packet IP, VSOCK, packet, ALG, Bluetooth, TIPC, XDP | D-52 |
 | P19 | `sendto` with `MSG_FASTOPEN` to a port that is not allowed is refused | D-52 |
 | P20 | UDP to the local resolver still works (UDP is not restricted) | D-52 |
+| P21 | `/dev/shm` and `/dev/mqueue` are out of reach; the devices programs use still work; `python3`, `node`, `git`, `curl` and `cargo build` work in a contained run | D-53 |

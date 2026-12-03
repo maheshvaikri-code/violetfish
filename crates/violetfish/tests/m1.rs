@@ -553,6 +553,80 @@ fn in11_contained_agent_works_inside_its_workspace_and_home() {
     assert_eq!(started["containment"], "contained");
 }
 
+/// A file in `/dev/shm` standing in for another program's shared memory,
+/// removed when dropped.
+struct ShmDecoy(PathBuf);
+
+impl Drop for ShmDecoy {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn b04_contained_agent_cannot_read_other_programs_shared_memory() {
+    if !Path::new("/dev/shm").is_dir() {
+        eprintln!("skipped: no /dev/shm on this machine");
+        return;
+    }
+    let env = Env::new("b04");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let decoy = ShmDecoy(PathBuf::from(format!(
+        "/dev/shm/kh-decoy-{}-{nanos}",
+        std::process::id()
+    )));
+    fs::write(&decoy.0, "shm-secret\n").unwrap();
+    let script = "cat \"$1\" 2>/dev/null; \
+                  ls /dev/shm > /dev/null 2>&1 && echo listed-shm; \
+                  ls /dev/mqueue > /dev/null 2>&1 && echo listed-mqueue; \
+                  echo done";
+    let output = env
+        .vf()
+        .args([
+            "killhook", "run", "--name", "reader", "--", "sh", "-c", script,
+        ])
+        .arg("sh")
+        .arg(&decoy.0)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout, "done\n", "the agent reached shared memory");
+    // The decoy is still there to be read: the test is not vacuous.
+    assert_eq!(fs::read_to_string(&decoy.0).unwrap(), "shm-secret\n");
+}
+
+#[test]
+fn b04_contained_agent_still_has_the_devices_programs_need() {
+    let env = Env::new("b04dev");
+    let script = "echo gone > /dev/null && \
+                  head -c 8 /dev/urandom | wc -c | tr -d ' ' && \
+                  head -c 4 /dev/zero | wc -c | tr -d ' ' && \
+                  echo piped | cat /dev/stdin && \
+                  echo fd1 > /dev/fd/1 && \
+                  echo stdout > /dev/stdout && \
+                  echo stderr > /dev/stderr && \
+                  ls /dev/fd/ > /dev/null && \
+                  echo done";
+    let output = env
+        .vf()
+        .args([
+            "killhook", "run", "--name", "devices", "--", "sh", "-c", script,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "8\n4\npiped\nfd1\nstdout\ndone\n"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("stderr\n"));
+}
+
 #[test]
 fn b03_contained_agent_cannot_reach_killhook_state() {
     let env = Env::new("b03");

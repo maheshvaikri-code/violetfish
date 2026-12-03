@@ -43,12 +43,21 @@ pub struct FileScope {
 pub const DEFAULT_TCP_PORTS: [u16; 3] = [53, 80, 443];
 
 /// System locations every program needs to read in order to run at all.
-pub const SYSTEM_READ_ONLY: [&str; 12] = [
-    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/proc",
-    "/sys", "/dev",
+/// Not `/dev`: only the devices below are allowed from it, so the shared
+/// memory and message queues of the user's other programs (`/dev/shm`,
+/// `/dev/mqueue`) stay out of reach.
+pub const SYSTEM_READ_ONLY: [&str; 11] = [
+    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/proc", "/sys",
 ];
 
-/// Device files programs routinely write to.
+/// Device files programs routinely use, readable and writable. That is all
+/// of `/dev` a contained agent gets.
+///
+/// `/dev/fd`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr` work without
+/// being listed: they are links into `/proc/self`, which is readable. They
+/// must not be listed, because a rule follows the link where it is built,
+/// in the supervisor, and would allow whatever the supervisor's own
+/// descriptors point to.
 pub const DEVICES_READ_WRITE: [&str; 8] = [
     "/dev/null",
     "/dev/zero",
@@ -494,6 +503,27 @@ mod tests {
         assert_eq!(program.last().unwrap().code, 0x06);
         // It differs from the default only by what it allows for UNIX.
         assert_ne!(program.len(), imp::socket_filter(false).unwrap().len());
+    }
+
+    #[test]
+    fn the_base_scope_allows_named_devices_not_all_of_dev() {
+        let scope = FileScope::system();
+        let all: Vec<&PathBuf> = scope.read_only.iter().chain(&scope.read_write).collect();
+        for path in &all {
+            // `/dev` and nothing that contains shared memory or queues.
+            assert_ne!(path.as_path(), Path::new("/dev"));
+            assert!(!Path::new("/dev/shm").starts_with(path), "{path:?}");
+            assert!(!Path::new("/dev/mqueue").starts_with(path), "{path:?}");
+            // No link: a rule would follow it in the supervisor.
+            if path.starts_with("/dev") {
+                assert!(
+                    !path.is_symlink(),
+                    "{path:?} is a link and must not be listed"
+                );
+            }
+        }
+        assert!(all.contains(&&PathBuf::from("/dev/null")));
+        assert!(all.contains(&&PathBuf::from("/dev/urandom")));
     }
 
     #[test]
