@@ -1,23 +1,21 @@
 # Results of the full run
 
 The latest full run of the suite and the probes on the Linux test system,
-after item E of the current work: a supervisor from another build is refused
-(D-55), on top of D-58, D-57, D-52 to D-54, IN-30 and D-41 to D-51.
+after item F of the current work: the start-up window reached in a test
+(D-56), merged onto the stack up to the systemd service (D-60), with D-59,
+D-55, D-58, D-57, D-52 to D-54, IN-30 and D-41 to D-51 beneath it.
 
 | Check | Result |
 | --- | --- |
 | `cargo fmt --all -- --check` | clean |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
-| `cargo test --workspace`, five rounds in a row | 139 passed, 0 failed, each round |
-| `KILLHOOK_TRACKING=observed cargo test --workspace`, five rounds | 139 passed, 0 failed, each round |
+| `cargo test --workspace`, five rounds in a row | 150 passed, 0 failed, each round |
+| `KILLHOOK_TRACKING=observed cargo test --workspace`, five rounds | 150 passed, 0 failed, each round |
+| `KILLHOOK_SYSTEMD=1 cargo test --workspace`, five rounds | 150 passed, 0 failed, each round |
+| `KILLHOOK_SYSTEMD=1 KILLHOOK_TRACKING=observed cargo test --workspace`, five rounds | 150 passed, 0 failed, each round |
+| `killhook-*` units left loaded afterwards | 0 |
 | `sh tests/agents/selfcheck.sh` | 12 of 12 ok |
 | `bash tests/probes/run-all.sh --with-sudo` | 66 passed, 0 failed, 0 known gaps |
-
-The first full run of this item failed one round: `in30d` (an unreachable
-provider) in observed mode, round 4. It did not recur in 30 further runs of
-`m3` or in this run. It is an existing test; the likely cause is that it
-frees a port and expects nothing to listen on it while other tests take
-free ports in parallel. Not changed here.
 
 Documented limits seen here: port 53 on this machine stays reachable (rules
 are by port, not address), UDP is not restricted, and Python's
@@ -28,7 +26,7 @@ are by port, not address), UDP is not restricted, and Python's
 
 ```
 ## Machine
-Ubuntu 26.04.1 LTS, kernel 7.0.0-43-generic, Landlock ABI 8, rustc 1.98.0 (88d9e12ae 2026-08-18)
+Ubuntu 26.04.1 LTS, kernel 7.0.0-44-generic, Landlock ABI 8, rustc 1.98.0 (88d9e12ae 2026-08-18)
 
 ## cargo fmt --all -- --check
 clean
@@ -36,41 +34,74 @@ clean
 ## cargo clippy --workspace --all-targets -- -D warnings
 exit 0
 
-## cargo test --workspace (round 1)
-passed 139, failed 0
+## subreaper: cargo test --workspace (round 1)
+passed 150, failed 0
 
-## cargo test --workspace (round 2)
-passed 139, failed 0
+## subreaper: cargo test --workspace (round 2)
+passed 150, failed 0
 
-## cargo test --workspace (round 3)
-passed 139, failed 0
+## subreaper: cargo test --workspace (round 3)
+passed 150, failed 0
 
-## cargo test --workspace (round 4)
-passed 139, failed 0
+## subreaper: cargo test --workspace (round 4)
+passed 150, failed 0
 
-## cargo test --workspace (round 5)
-passed 139, failed 0
+## subreaper: cargo test --workspace (round 5)
+passed 150, failed 0
 
-## KILLHOOK_TRACKING=observed cargo test --workspace (round 1)
-passed 139, failed 0
+## observed: KILLHOOK_TRACKING=observed cargo test --workspace (round 1)
+passed 150, failed 0
 
-## KILLHOOK_TRACKING=observed cargo test --workspace (round 2)
-passed 139, failed 0
+## observed: KILLHOOK_TRACKING=observed cargo test --workspace (round 2)
+passed 150, failed 0
 
-## KILLHOOK_TRACKING=observed cargo test --workspace (round 3)
-passed 139, failed 0
+## observed: KILLHOOK_TRACKING=observed cargo test --workspace (round 3)
+passed 150, failed 0
 
-## KILLHOOK_TRACKING=observed cargo test --workspace (round 4)
-passed 139, failed 0
+## observed: KILLHOOK_TRACKING=observed cargo test --workspace (round 4)
+passed 150, failed 0
 
-## KILLHOOK_TRACKING=observed cargo test --workspace (round 5)
-passed 139, failed 0
+## observed: KILLHOOK_TRACKING=observed cargo test --workspace (round 5)
+passed 150, failed 0
+
+## h2: cargo test --workspace (round 1)
+passed 150, failed 0
+
+## h2: cargo test --workspace (round 2)
+passed 150, failed 0
+
+## h2: cargo test --workspace (round 3)
+passed 150, failed 0
+
+## h2: cargo test --workspace (round 4)
+passed 150, failed 0
+
+## h2: cargo test --workspace (round 5)
+passed 150, failed 0
+
+## h2-observed: KILLHOOK_TRACKING=observed cargo test --workspace (round 1)
+passed 150, failed 0
+
+## h2-observed: KILLHOOK_TRACKING=observed cargo test --workspace (round 2)
+passed 150, failed 0
+
+## h2-observed: KILLHOOK_TRACKING=observed cargo test --workspace (round 3)
+passed 150, failed 0
+
+## h2-observed: KILLHOOK_TRACKING=observed cargo test --workspace (round 4)
+passed 150, failed 0
+
+## h2-observed: KILLHOOK_TRACKING=observed cargo test --workspace (round 5)
+passed 150, failed 0
+
+## units left loaded
+0
 
 ## sh tests/agents/selfcheck.sh
 12 ok
 
 ## bash tests/probes/run-all.sh --with-sudo
-VioletFish probes  2026-12-03T05:33:53Z  kernel 7.0.0-43-generic
+VioletFish probes  2026-12-03T18:56:51Z  kernel 7.0.0-44-generic
 Landlock ABI 8
 
 == Orders and keys
@@ -126,7 +157,7 @@ PASS  P15  --allow-unix-sockets names the root risk (docker group)    expected: 
 PASS  P16  lookups in the last 10 s after a resolver restart          expected: 10 ok                  got: 10 ok
 
 == Loopback services and socket kinds (D-52)
-INFO  P17  TCP ports listening locally: 22 53 631 5432 33275 41487 48265
+INFO  P17  TCP ports listening locally: 22 53 631 5432 41487 45639 57871
 INFO  P17  allowed by default, so reachable on this machine too: 53 (documented limit)
 PASS  P17  loopback ports reached (18 tries over 127.0.0.1, ::1, ::ffff:127.0.0.1) expected: 0                      got: 0
 PASS  P17  the probes' own port with --allow-port                     expected: connected              got: connected

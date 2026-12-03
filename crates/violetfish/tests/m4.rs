@@ -460,6 +460,81 @@ fn a_supervisor_does_not_start_an_agent_whose_name_is_latched() {
     assert!(env.runs().is_empty(), "no run is left registered");
 }
 
+/// Waits for a process to exit, up to `within`; kills it if it has not.
+fn exit_status(child: &mut Child, within: Duration) -> Option<i32> {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_kill_inside_the_start_up_window_stops_the_run_before_its_agent_starts() {
+    // A debug build holds the supervisor for 500 ms between registering the
+    // run and checking the latch: the window in which a kill could once land
+    // unseen. The kill is issued 100 ms into it. 50 tries, ten at a time.
+    let env = Env::new("window");
+    for batch in 0..5 {
+        let tries: Vec<(String, PathBuf, Child)> = (0..10)
+            .map(|i| {
+                let label = format!("win{batch}x{i}");
+                let marker = env.work().join(format!("{label}-ran"));
+                let child = env
+                    .vf()
+                    .env("KILLHOOK_TEST_START_DELAY_MS", "500")
+                    .args(["killhook", "run", "--name", &label, "--workspace"])
+                    .arg(env.work())
+                    .args(["--env", "KILLHOOK_TEST_START_DELAY_MS", "--", "sh", "-c"])
+                    .arg(format!("touch '{}'; sleep 30", marker.display()))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                (label, marker, child)
+            })
+            .collect();
+        sleep(Duration::from_millis(100));
+        // All at once: each kill waits for its supervisor's answer, which a
+        // supervisor inside the window gives only when the window closes.
+        let kills: Vec<Output> = tries
+            .iter()
+            .map(|(label, _, _)| {
+                env.vf()
+                    .args(["killhook", "kill", &format!("anl://{OWNER}/{label}")])
+                    .args(["--reason", "in the window"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect::<Vec<Child>>()
+            .into_iter()
+            .map(|kill| kill.wait_with_output().unwrap())
+            .collect();
+        for ((label, marker, mut child), kill) in tries.into_iter().zip(kills) {
+            let status = exit_status(&mut child, Duration::from_secs(10));
+            let reported = text(&kill.stdout).contains(&format!("anl://{OWNER}/{label}/"));
+            assert!(
+                status == Some(3) || reported,
+                "{label}: the supervisor exited with {status:?} and the kill did not name the run: {kill:?}"
+            );
+            assert!(
+                !marker.exists(),
+                "{label}: the agent ran although the kill landed before it started"
+            );
+        }
+    }
+}
+
 // ---- A supervisor binary from another build (D-55) ----
 
 /// The build identifier this `violetfish` reports.

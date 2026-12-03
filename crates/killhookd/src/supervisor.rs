@@ -1095,6 +1095,15 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
         let _ = fs::remove_file(&socket);
         3
     };
+    // Debug builds only: hold the start-up window open, so that a test can
+    // land a kill inside it (D-56). A release build has no such delay.
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("KILLHOOK_TEST_START_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        thread::sleep(Duration::from_millis(ms.min(10_000)));
+    }
     match latch::blocking(&paths, &spec.name) {
         Ok(None) => {}
         Ok(Some(latch)) => {

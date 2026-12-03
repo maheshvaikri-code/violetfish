@@ -34,7 +34,7 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Replay: an agent tries to delete a home directory outside its workspace | test `in20_replay_...` | IN-20 |
 | Replay: an agent that ignores SIGTERM is stopped, with time recorded | test `in22_replay_...` | IN-22 |
 
-Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there were 124, after the shared memory fix (D-53) 127, after the held key (D-54) 135, after the flood fix (D-57) 137, after the macOS profile (D-58) 138, and after the build check (D-55) 139; each time the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
+Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there were 124, after the shared memory fix (D-53) 127, after the held key (D-54) 135, after the flood fix (D-57) 137, after the macOS profile (D-58) 138, after the build check (D-55) 139, and after the anchor (D-59), the systemd service (D-60) and the start-up window test (D-56) 150; each time the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
 
 The delete replay has a control test: the same fake agent, run with `--observed`, does delete the decoy. So the replay passes because of the file scope, not because the agent is harmless.
 
@@ -222,6 +222,14 @@ Known limits:
 - **The profile still allows everything it does not deny.** File, socket, Mach and signal rules are restricted; other operations (IOKit, sysctl, AppleEvents sent without a Mach lookup, if any) are not.
 - **No TCP port rule and no shared-memory rule on macOS.**
 - **Tools that read user details** (`id -un`, `~user` expansion) get no answer, because user lookups go through a Mach service that is not allowed. The tested tools did not need them.
+
+## The start-up window reached in a test, 3 December 2026 (D-56)
+
+The fix for a kill landing while a run starts (D-44) was argued from ordering and tested only by starting a supervisor under a name that was already latched. The window itself had never been hit.
+
+- **Change.** In debug builds, `supervise` sleeps for `KILLHOOK_TEST_START_DELAY_MS` milliseconds between registering the run and checking the latch. Release builds have no delay; the variable does not appear in the release binary.
+- **Test.** 50 runs, ten at a time, each held 500 ms in the window, with a kill issued 100 ms into it. Every kill was either reported against its run or the supervisor exited with status 3, and no agent command ran, in both tracking modes. Without the delay the test fails at once: the agent has already started when the kill arrives.
+- **Found while writing it.** A kill waits for its supervisor's answer, and a supervisor inside the window answers only when the window closes. Kills issued one after another therefore arrive late; the test issues them together.
 
 ## A connection flood no longer delays a kill, 3 December 2026 (D-57)
 
