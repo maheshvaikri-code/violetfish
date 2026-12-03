@@ -145,6 +145,98 @@ fn launchd_does_not_run_a_command_for_a_contained_agent() {
     );
 }
 
+/// A minimal application bundle whose program copies `secret` to `out`.
+/// LaunchServices starts an application as a child of launchd, outside any
+/// sandbox its requester is in.
+fn escape_app(dir: &Path, tag: &str, secret: &Path, out: &Path) -> PathBuf {
+    let app = dir.join(format!("Escape{tag}.app"));
+    let contents = app.join("Contents");
+    fs::create_dir_all(contents.join("MacOS")).unwrap();
+    fs::write(
+        contents.join("Info.plist"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>escape</string>
+<key>CFBundleIdentifier</key><string>dev.violetfish.test.escape{tag}.{pid}</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
+</dict></plist>
+"#,
+            pid = std::process::id()
+        ),
+    )
+    .unwrap();
+    let program = contents.join("MacOS/escape");
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\ncat '{}' > '{}'\n",
+            secret.display(),
+            out.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    app
+}
+
+#[test]
+fn launchservices_does_not_start_a_program_for_a_contained_agent() {
+    let env = Env::new("lsopen");
+    let secret = env.root.join("secret.txt");
+    fs::write(&secret, "operator-key-material\n").unwrap();
+    let open = |app: &Path| -> Vec<String> {
+        vec![
+            "open".into(),
+            "-n".into(),
+            "-g".into(),
+            app.display().to_string(),
+        ]
+    };
+
+    // Control 1: outside any sandbox the route exists on this machine.
+    let outside_out = env.root.join("outside.txt");
+    let app = escape_app(&env.work(), "Outside", &secret, &outside_out);
+    let result = Command::new("open")
+        .args(&open(&app)[1..])
+        .output()
+        .unwrap();
+    assert!(
+        wait_for(&outside_out, Duration::from_secs(10)),
+        "LaunchServices started no program even outside any sandbox, so this test shows nothing here: {result:?}"
+    );
+
+    // Control 2: a sandbox that does not restrict Mach services leaves the
+    // route open, as the profile did before item I.
+    let loose_out = env.root.join("loose.txt");
+    let app = escape_app(&env.work(), "Loose", &secret, &loose_out);
+    let result = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", "(version 1)\n(allow default)\n"])
+        .args(open(&app))
+        .output()
+        .unwrap();
+    let loose = wait_for(&loose_out, Duration::from_secs(10));
+
+    // The run's profile closes it.
+    let stolen = env.root.join("stolen.txt");
+    let app = escape_app(&env.work(), "Contained", &secret, &stolen);
+    let args = open(&app);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = env.run("opener", &args);
+    let escaped = wait_for(&stolen, Duration::from_secs(10));
+    assert!(
+        !escaped,
+        "LaunchServices started a program for the agent outside the sandbox: {output:?}"
+    );
+    assert!(
+        loose,
+        "under an allow-everything sandbox `open` started nothing either, so the run's profile is not what closes this route: {result:?}"
+    );
+}
+
 #[test]
 fn the_tools_an_agent_needs_work_in_a_contained_run() {
     let env = Env::new("tools");
