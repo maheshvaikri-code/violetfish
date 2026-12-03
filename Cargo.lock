@@ -500,6 +500,7 @@ version = "0.0.1"
 dependencies = [
  "killhook-proto",
  "killhookd",
+ "libc",
  "serde_json",
 ]
 
