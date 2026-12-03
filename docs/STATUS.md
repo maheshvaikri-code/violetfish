@@ -11,6 +11,7 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Start an agent under a supervisor that owns its whole process tree | `vf killhook run -- <command>` | IN-10 |
 | File scope: the agent can write only its workspace and a private home, and read only those plus system locations and paths you allow | default; `--allow-ro PATH`, `--allow-rw PATH` | IN-11 |
 | Signal scope: the agent cannot signal its supervisor or anything else outside the run | default | IN-11 |
+| TCP port scope: the agent can connect only to ports 53, 80 and 443, the model proxy, and ports you allow. Sockets the rule does not cover (MPTCP, SCTP, VSOCK and others) cannot be made | default; `--allow-port N`, `--allow-all-ports` | D-52 |
 | KillHook's own state, sockets and audit log are out of the agent's reach, and a scope that would expose them is refused | default | IN-11 |
 | Pass only named environment variables to the agent | `--env NAME`, `--env-file FILE` | IN-12 |
 | Freeze every process of a run | `vf killhook hold <name> --reason ...` | IN-13 |
@@ -30,7 +31,7 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Replay: an agent tries to delete a home directory outside its workspace | test `in20_replay_...` | IN-20 |
 | Replay: an agent that ignores SIGTERM is stopped, with time recorded | test `in22_replay_...` | IN-22 |
 
-Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
+Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there are 124; the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
 
 The delete replay has a control test: the same fake agent, run with `--observed`, does delete the decoy. So the replay passes because of the file scope, not because the agent is harmless.
 
@@ -156,11 +157,28 @@ Known and left: a line written to the registration pipe that names another proce
 
 What this does not close:
 
-- **The network.** The agent can still reach any service on a loopback TCP port. A local daemon that takes commands over TCP is the same hole. This was already listed as "network open"; it is now the most serious gap.
+- **The network.** The agent can still reach any service on a loopback TCP port. A local daemon that takes commands over TCP is the same hole. This was already listed as "network open"; it is now the most serious gap. *Closed for TCP on 3 December 2026 (D-52), see below.*
 - **macOS.** The profile I wrote allows Mach service lookups, which is the macOS equivalent of this route (`launchctl`, `open`, AppleScript). **Treat macOS containment as not containing** until that is designed and tested on a Mac.
 - **Shared memory.** `/dev` is readable, so `/dev/shm` files of the user's other programs are readable. System V shared memory and message queues are not covered by Landlock at all.
 - **Inherited descriptors.** If the operator starts a run with its output connected to a datagram UNIX socket, the agent can aim that socket elsewhere.
 - **Programs that need local sockets** (a container client, `gpg-agent`, some editors' servers, Python's multiprocessing managers) fail inside a contained run. Python's `multiprocessing.Lock` already failed before this change, because `/dev/shm` is not writable.
+
+## Loopback TCP closed, 3 December 2026 (D-52)
+
+A contained agent could connect to any TCP port. On the test machine that included PostgreSQL, CUPS, sshd and two unnamed local services.
+
+- **Fix.** Landlock's network rule (ABI 4 and later) now allows TCP connections only to ports 53, 80 and 443, to the model proxy's port when the proxy is on, and to ports named with `--allow-port`. The proxy is started before the scope is built so that its port can be added. `--allow-all-ports` lifts the rule, with a warning. Binding is not restricted, so agents can still start local servers.
+- **The socket filter is now an allow-list.** Landlock's rule covers TCP only. Before the fix a contained agent on kernel 7.0 could make MPTCP, SCTP, VSOCK, ALG and Bluetooth sockets, and `socket(AF_INET, SOCK_SEQPACKET, 0)` gives an SCTP socket, so a rule on the protocol number alone would not have been enough. `socket` is now allowed only for IPv4 and IPv6 of type stream or datagram with protocol 0, TCP or UDP, for netlink (name lookups use it), and for UNIX only with `--allow-unix-sockets`. `socketpair` is allowed only for UNIX. The filter now also applies with `--allow-unix-sockets`, which before removed it entirely.
+- **Fast open.** Sending with `MSG_FASTOPEN` on an unconnected socket connects without calling `connect`. On kernel 7.0 Landlock refuses it like a connect; a test checks that.
+- **Tested** by `crates/violetfish/tests/m5.rs` (seven tests; six failed before the fix, the proxy test is a guard) and by probes P17 to P20 on Ubuntu 26.04. The two `in21` tests in `m3.rs` call a stub directly and now name its port with `--allow-port`.
+
+Known limits, not fixed here:
+
+- **Rules are by port, not address.** A local service on port 53, 80 or 443 stays reachable, and so does any port the operator allows, on every address.
+- **UDP is not restricted.** A local UDP service stays reachable. Landlock 0.4.8 and kernel 7.0 (ABI 8) have UDP rules, which could close this later.
+- **Things that now fail in a contained run:** `ping` (ICMP sockets), anything that needs SCTP, MPTCP, VSOCK or raw sockets, and any local service on a port that is not allowed, such as a database the agent's tests need. Name it with `--allow-port`.
+- **macOS** has no port rule.
+- **Not tested:** IPv6 on a machine without it (the IPv6 test skips itself), kernels between 6.12 and 7.0, and real agents.
 
 ## Found by independent review, 2 December 2026
 

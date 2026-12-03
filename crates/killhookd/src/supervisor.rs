@@ -1046,22 +1046,9 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     // The supervisor must outlive terminal signals aimed at the agent.
     set_signals(libc::SIG_IGN);
 
-    // Build the file scope now, while this process has a single thread, and
-    // enforce it in the child just before the agent starts.
-    let mut prepared = match &spec.scope {
-        Some(file_scope) => match scope::prepare(file_scope) {
-            Ok(prepared) => Some(prepared),
-            Err(message) => {
-                eprintln!("killhookd: {message}");
-                let _ = fs::remove_file(&socket);
-                return 1;
-            }
-        },
-        None => None,
-    };
-
     // The proxy has to be listening before the agent starts, because the
-    // agent's environment carries its address.
+    // agent's environment carries its address, and before the scope is
+    // built, because the agent must be allowed to connect to its port.
     let (proxy, trips) = match spec.proxy.clone().map(Proxy::start) {
         Some(Ok((proxy, trips))) => (Some(proxy), Some(trips)),
         Some(Err(e)) => {
@@ -1070,6 +1057,26 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
             return 1;
         }
         None => (None, None),
+    };
+
+    // Build the file scope now and enforce it in the child just before the
+    // agent starts.
+    let mut prepared = match &spec.scope {
+        Some(file_scope) => {
+            let mut file_scope = file_scope.clone();
+            if let (Some(ports), Some(proxy)) = (file_scope.tcp_ports.as_mut(), &proxy) {
+                ports.push(proxy.port());
+            }
+            match scope::prepare(&file_scope) {
+                Ok(prepared) => Some(prepared),
+                Err(message) => {
+                    eprintln!("killhookd: {message}");
+                    let _ = fs::remove_file(&socket);
+                    return 1;
+                }
+            }
+        }
+        None => None,
     };
 
     // Where the scope is enforced by a system tool rather than in this
@@ -1228,6 +1235,15 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     exit
 }
 
+/// A TCP port a contained agent may connect to: 1 to 65535.
+pub fn parse_port(value: &str) -> Result<u16, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| format!("--allow-port needs a port from 1 to 65535, not `{value}`"))
+}
+
 /// Parses the arguments of `killhookd supervise`.
 pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut name = None;
@@ -1239,6 +1255,8 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut proxy: Option<proxy::Config> = None;
     let mut observe_processes = false;
     let mut allow_unix_sockets = false;
+    let mut allow_all_ports = false;
+    let mut tcp_ports: Vec<u16> = Vec::new();
     let mut register_dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1249,6 +1267,11 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
         }
         if key == "--allow-unix-sockets" {
             allow_unix_sockets = true;
+            i += 1;
+            continue;
+        }
+        if key == "--allow-all-ports" {
+            allow_all_ports = true;
             i += 1;
             continue;
         }
@@ -1281,6 +1304,7 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
                 .read_write
                 .push(PathBuf::from(value)),
             "--register-dir" => register_dir = Some(PathBuf::from(value)),
+            "--allow-port" => tcp_ports.push(parse_port(&value)?),
             "--budget" => {
                 proxy.get_or_insert_with(proxy::Config::default).budget =
                     Some(proxy::Budget::parse(&value)?)
@@ -1331,6 +1355,8 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
         scope: file_scope.map(|mut scope| {
             scope.protected = vec![paths.state.clone(), paths.sock.clone()];
             scope.allow_unix_sockets = allow_unix_sockets;
+            // Only the ports named; none at all if none are.
+            scope.tcp_ports = (!allow_all_ports).then_some(tcp_ports);
             scope
         }),
         proxy,

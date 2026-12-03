@@ -55,6 +55,7 @@ Newest entries go at the end. "Proposed" entries need the maintainer's confirmat
 | D-49 | 2026-12-02 | A latch file that cannot be read or parsed still latches the name its file name encodes, as killed, until a reset removes it. Before, it counted as no latch | Proposed |
 | D-50 | 2026-12-02 | The socket filter allows a UNIX socket pair only of type stream or sequenced-packet, and refuses every other type. Replaces "refuses datagram pairs" in D-46, which a raw pair got around | Proposed |
 | D-51 | 2026-12-02 | The target of `/etc/resolv.conf`, when it is outside `/etc`, is readable in a contained run: the whole directory for the known resolver directories, otherwise the one file | Proposed |
+| D-52 | 2026-12-03 | A contained agent on Linux may connect over TCP only to the allowed ports, on any address: 53, 80, 443, the model proxy's port when the proxy is on, and ports named with `--allow-port`. `--allow-all-ports` lifts the rule, with a warning. Binding is not restricted. The socket filter becomes an allow-list for `socket`: IPv4 and IPv6 of type stream or datagram with protocol 0, TCP or UDP, netlink, and UNIX only with `--allow-unix-sockets`; and for `socketpair`: UNIX only. The filter now applies with `--allow-unix-sockets` too. Closes the loopback TCP part of D-48 | Proposed |
 
 ## Open, awaiting a spike or a check
 

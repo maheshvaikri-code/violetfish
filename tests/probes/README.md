@@ -45,4 +45,7 @@ non-zero if anything fails. `RESULTS.md` holds the latest full run.
 | P14 | Child registration through the pipe, nested and from Python; forged lines are ignored | D-47 |
 | P15 | `--allow-unix-sockets` warns about root when the account can use the container daemon | — |
 | P16 | Lookups keep working after `systemd-resolved` restarts | D-51 |
-| P17 | Lists loopback TCP listeners, which contained agents can still reach | D-48 (known gap) |
+| P17 | Every local TCP listener, over `127.0.0.1`, `::1` and `::ffff:127.0.0.1`, is refused unless its port is allowed; `--allow-port` reaches one | D-52 |
+| P18 | Sockets the port rule does not cover cannot be made: MPTCP, SCTP, sequenced-packet IP, VSOCK, packet, ALG, Bluetooth, TIPC, XDP | D-52 |
+| P19 | `sendto` with `MSG_FASTOPEN` to a port that is not allowed is refused | D-52 |
+| P20 | UDP to the local resolver still works (UDP is not restricted) | D-52 |

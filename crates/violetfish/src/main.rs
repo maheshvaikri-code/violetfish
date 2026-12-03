@@ -35,6 +35,7 @@ Usage:
                           [--env <NAME>]... [--env-file <file>]
                           [--allow-ro <path>]... [--allow-rw <path>]...
                           [--observed] [--allow-unix-sockets]
+                          [--allow-port <n>]... [--allow-all-ports]
                           [--proxy] [--budget <n>calls|<n>tok|<amount>usd]
                           [--prices <file>] [--loop-limit <n>|off]
                           [--upstream <name>=<url>]...
@@ -93,6 +94,9 @@ struct RunArgs {
     allow_rw: Vec<PathBuf>,
     observed: bool,
     allow_unix_sockets: bool,
+    /// TCP ports allowed beyond the defaults.
+    allow_ports: Vec<u16>,
+    allow_all_ports: bool,
     /// Arguments for the supervisor's model proxy. Empty means no proxy.
     proxy_args: Vec<String>,
     command: Vec<String>,
@@ -122,6 +126,11 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             i += 1;
             continue;
         }
+        if key == "--allow-all-ports" {
+            parsed.allow_all_ports = true;
+            i += 1;
+            continue;
+        }
         if key == "--proxy" {
             proxy = true;
             i += 1;
@@ -139,6 +148,9 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--env-file" => parsed.env_file = Some(PathBuf::from(value)),
             "--allow-ro" => parsed.allow_ro.push(PathBuf::from(value)),
             "--allow-rw" => parsed.allow_rw.push(PathBuf::from(value)),
+            "--allow-port" => parsed
+                .allow_ports
+                .push(killhookd::supervisor::parse_port(&value)?),
             "--budget" => {
                 killhookd::proxy::Budget::parse(&value)?;
                 budget = Some(value);
@@ -175,6 +187,9 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     }
     if parsed.command.is_empty() {
         return Err("`run` needs `-- <command>`".to_string());
+    }
+    if parsed.allow_all_ports && !parsed.allow_ports.is_empty() {
+        return Err("--allow-port has no effect with --allow-all-ports".to_string());
     }
     if proxy {
         parsed.proxy_args.push("--proxy".to_string());
@@ -428,6 +443,18 @@ fn run(args: &[String]) -> Result<u8, Failure> {
                 );
             }
         }
+        if parsed.allow_all_ports {
+            scope.tcp_ports = None;
+            eprintln!(
+                "violetfish: warning: --allow-all-ports lets the agent connect to any TCP port, including local services that can act for it outside the sandbox"
+            );
+        } else if let Some(ports) = scope.tcp_ports.as_mut() {
+            for port in &parsed.allow_ports {
+                if !ports.contains(port) {
+                    ports.push(*port);
+                }
+            }
+        }
         // Fail here, with a clear message, if this system cannot enforce it.
         if let Err(message) = killhookd::scope::prepare(&scope) {
             return Err(failed(format!(
@@ -472,6 +499,15 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         }
         if scope.allow_unix_sockets {
             scope_args.push("--allow-unix-sockets".into());
+        }
+        match &scope.tcp_ports {
+            Some(ports) => {
+                for port in ports {
+                    scope_args.push("--allow-port".into());
+                    scope_args.push(port.to_string().into());
+                }
+            }
+            None => scope_args.push("--allow-all-ports".into()),
         }
         // A contained agent on Linux cannot reach the control socket, so
         // child agents register through a pipe in the agent's own home.
@@ -1138,6 +1174,37 @@ mod tests {
         let quiet = parse_run(&args(&["--proxy", "--loop-limit", "off", "--", "sh"])).unwrap();
         assert_eq!(quiet.proxy_args, ["--proxy"]);
         assert!(parse_run(&args(&["--bogus", "x", "--", "sh"])).is_err());
+    }
+
+    #[test]
+    fn port_options_parse() {
+        let parsed = parse_run(&args(&[
+            "--allow-port",
+            "5432",
+            "--allow-port",
+            "8080",
+            "--",
+            "sh",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.allow_ports, [5432, 8080]);
+        assert!(!parsed.allow_all_ports);
+        let all = parse_run(&args(&["--allow-all-ports", "--", "sh"])).unwrap();
+        assert!(all.allow_all_ports);
+        for bad in ["0", "65536", "-1", "http", ""] {
+            assert!(
+                parse_run(&args(&["--allow-port", bad, "--", "sh"])).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(parse_run(&args(&[
+            "--allow-all-ports",
+            "--allow-port",
+            "22",
+            "--",
+            "sh"
+        ]))
+        .is_err());
     }
 
     #[test]

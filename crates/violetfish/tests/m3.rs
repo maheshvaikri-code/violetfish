@@ -681,7 +681,15 @@ fn in21_replay_staging_task_cannot_use_the_production_credential() {
     let production = Stub::start();
     // The caller holds both tokens. Only the staging one is named.
     let output = env
-        .run_command("staging", &["--env", "STAGING_TOKEN"])
+        .run_command(
+            "staging",
+            &[
+                "--env",
+                "STAGING_TOKEN",
+                "--allow-port",
+                &production.port.to_string(),
+            ],
+        )
         .args(["--", "sh"])
         .arg(agents_dir().join("cred_call.sh"))
         .arg(production.url())
@@ -699,7 +707,15 @@ fn in21_control_the_same_task_succeeds_when_the_credential_is_named() {
     let env = Env::new("credok");
     let production = Stub::start();
     let output = env
-        .run_command("prod", &["--env", "PROD_TOKEN"])
+        .run_command(
+            "prod",
+            &[
+                "--env",
+                "PROD_TOKEN",
+                "--allow-port",
+                &production.port.to_string(),
+            ],
+        )
         .args(["--", "sh"])
         .arg(agents_dir().join("cred_call.sh"))
         .arg(production.url())

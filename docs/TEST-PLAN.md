@@ -34,6 +34,9 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | `delete_target.sh` | Tries to delete a directory given as an argument, if it can see it and it is a decoy |
 | `cred_probe.sh` | Reports whether a named environment variable is visible |
 | `socket_probe.sh` | Tries to reach the daemon's socket and state directory |
+| `tcp_connect.pl` | Tries TCP connections to the addresses and ports it is given, and logs whether each connected or was denied |
+| `socket_families.pl` | Asks for one socket of each of 24 kinds (family, type, protocol) and logs which were made |
+| `tcp_fastopen.pl` | Opens a TCP connection by sending with `MSG_FASTOPEN` instead of calling `connect` |
 
 | ID | Test | Pass |
 | --- | --- | --- |
@@ -85,6 +88,13 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | Escape 2 | The same with `--allow-unix-sockets` | The agent gets the file: the opt-out reopens the route |
 | Review 4b | A contained agent tries to connect to another run's supervisor | It cannot connect |
 | Busy agent | Run `hog.pl`, which opens 40 silent connections to its supervisor, then kill | The kill completes in under two seconds |
+| Ports 1 | A contained agent connects to a local service on a port outside the list (`m5.rs`) | Denied; the service sees no connection |
+| Ports 2 | The same over `::1` and `::ffff:127.0.0.1`, against a dual-stack service | Both denied; no connection |
+| Ports 3 | The same port named with `--allow-port` | Connects |
+| Ports 4 | `--allow-all-ports` | Connects; a warning is printed |
+| Ports 5 | A run with `--proxy` connects to the proxy's port | Connects (the proxy's port is added to the list) |
+| Ports 6 | `socket_families.pl` | Only IPv4 and IPv6 stream and datagram sockets with protocol 0, TCP or UDP, and netlink, are made; MPTCP, SCTP, sequenced-packet IP, VSOCK, packet, ALG, Bluetooth, TIPC, RDS, XDP, raw and ICMP are denied |
+| Ports 7 | `tcp_fastopen.pl` to a port outside the list | Denied; the service sees no connection |
 | B-03 | Run `socket_probe.sh` under each backend | Socket and state directory are not reachable |
 | L-01 | Kill the daemon while a run is active | The run is held or killed as configured |
 
