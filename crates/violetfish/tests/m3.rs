@@ -10,8 +10,8 @@ use killhookd::paths::Paths;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -425,14 +425,16 @@ fn in30c_no_proxy_unless_asked_for() {
 }
 
 /// A loopback TCP port that is bound but not listening, for as long as the
-/// value lives: a connection to it is refused, and no other socket can bind
-/// it. Dropping a listener instead would free the port for any test running
-/// in parallel.
+/// value lives: on Linux a connection to it is refused, and no other socket
+/// can bind it. Dropping a listener instead would free the port for any test
+/// running in parallel.
+#[cfg(target_os = "linux")]
 struct ClosedPort {
     _socket: std::os::fd::OwnedFd,
     port: u16,
 }
 
+#[cfg(target_os = "linux")]
 impl ClosedPort {
     fn bind() -> ClosedPort {
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -445,10 +447,6 @@ impl ClosedPort {
             let socket = std::os::fd::OwnedFd::from_raw_fd(fd);
             let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
             let mut addr: libc::sockaddr_in = std::mem::zeroed();
-            #[cfg(target_os = "macos")]
-            {
-                addr.sin_len = len as u8;
-            }
             addr.sin_family = libc::AF_INET as libc::sa_family_t;
             addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
             let bound = libc::bind(
@@ -473,17 +471,47 @@ impl ClosedPort {
     }
 }
 
+/// Fails the test, naming the port, unless a connection to it on loopback
+/// is refused at once: the proxy must get the same answer.
+fn assert_refused(port: u16) {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    match TcpStream::connect_timeout(&address, Duration::from_secs(2)) {
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {}
+        Ok(_) => panic!("something is listening on 127.0.0.1:{port}"),
+        Err(e) => panic!(
+            "a connection to 127.0.0.1:{port} was not refused: {e} ({:?})",
+            e.kind()
+        ),
+    }
+}
+
 #[test]
 fn in30d_provider_that_cannot_be_reached_is_an_error_not_a_hold() {
     let env = Env::new("down");
-    // A port with nothing listening, held for the whole test so that no
-    // test running beside it can start listening there.
-    let held = ClosedPort::bind();
-    let dead = held.port;
+    // A port that refuses connections, and that no test running beside
+    // this one can start listening on.
+    //
+    // Linux: a port held bound but not listening, for the whole test.
+    #[cfg(target_os = "linux")]
+    let (_held, dead) = {
+        let held = ClosedPort::bind();
+        let port = held.port;
+        (held, port)
+    };
+    #[cfg(target_os = "linux")]
     assert!(
         TcpListener::bind(("127.0.0.1", dead)).is_err(),
         "the port is not reserved"
     );
+    // Elsewhere: port 1. On macOS a connection to a bound port that is not
+    // listening was not refused; the test timed out instead ("timed out
+    // waiting for 3 log lines", CI, 3 December 2026; cause unconfirmed).
+    // Port 1 is not reserved, as macOS lets any process bind low ports, but
+    // parallel tests take their ports from the ephemeral range, which never
+    // hands out port 1.
+    #[cfg(not(target_os = "linux"))]
+    let dead: u16 = 1;
+    assert_refused(dead);
     env.start(
         "down",
         &["--upstream", &format!("anthropic=http://127.0.0.1:{dead}")],
