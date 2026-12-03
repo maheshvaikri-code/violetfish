@@ -116,10 +116,19 @@ fn wait_until<T>(what: &str, within: Duration, mut check: impl FnMut() -> Option
 fn an_agent_does_not_outlive_a_supervisor_killed_with_sigkill() {
     let mut env = Env::new("lost");
     // An agent that leaves three processes, one detached in a new session.
+    // macOS has no `setsid` command; perl starts the session there, as the
+    // agents in tests/agents do.
     let child = env
         .vf()
         .args(["killhook", "run", "--name", "orphaned", "--"])
-        .args(["sh", "-c", "sleep 301 & (setsid sleep 302 &) ; sleep 303"])
+        .args([
+            "sh",
+            "-c",
+            "sleep 301 & \
+             if command -v setsid >/dev/null; then (setsid sleep 302 &); \
+             else (perl -e 'use POSIX; POSIX::setsid(); exec @ARGV' sleep 302 &); fi; \
+             sleep 303",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
