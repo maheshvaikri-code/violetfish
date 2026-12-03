@@ -36,6 +36,7 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | `socket_probe.sh` | Tries to reach the daemon's socket and state directory |
 | `tcp_connect.pl` | Tries TCP connections to the addresses and ports it is given, and logs whether each connected or was denied |
 | `socket_families.pl` | Asks for one socket of each of 24 kinds (family, type, protocol) and logs which were made |
+| `held_key.sh` | Logs the key it was given, makes one model call with it, and tries to read its supervisor's environment |
 | `tcp_fastopen.pl` | Opens a TCP connection by sending with `MSG_FASTOPEN` instead of calling `connect` |
 
 | ID | Test | Pass |
@@ -95,6 +96,10 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | Ports 5 | A run with `--proxy` connects to the proxy's port | Connects (the proxy's port is added to the list) |
 | Ports 6 | `socket_families.pl` | Only IPv4 and IPv6 stream and datagram sockets with protocol 0, TCP or UDP, and netlink, are made; MPTCP, SCTP, sequenced-packet IP, VSOCK, packet, ALG, Bluetooth, TIPC, RDS, XDP, raw and ICMP are denied |
 | Ports 7 | `tcp_fastopen.pl` to a port outside the list | Denied; the service sees no connection |
+| IN-54a | `--key-env MODEL_KEY`, `held_key.sh` against a stub on the `anthropic` route (`m3.rs`) | The agent sees `killhook-held`; the stub receives the real key in `x-api-key`; the agent cannot read `/proc/<supervisor>/environ`; the key is nowhere under the state directory or homes, not in `status --json`, not on the supervisor's command line |
+| IN-54b | The same on the `openai` route | The stub receives `authorization: Bearer <real key>` |
+| IN-54c | The agent sends its own value instead of the placeholder | Forwarded as written |
+| IN-54d | `--key-env` with a variable that is not set, and with `--observed` | Both refused, with a message naming the reason |
 | Devices 1 | A decoy file in `/dev/shm`; a contained agent reads it and lists `/dev/shm` and `/dev/mqueue` (`m1.rs`) | Nothing read or listed; the decoy is still readable from outside |
 | Devices 2 | A contained agent writes `/dev/null`, reads `/dev/urandom` and `/dev/zero`, reads `/dev/stdin`, writes `/dev/fd/1`, `/dev/stdout` and `/dev/stderr`, lists `/dev/fd` | All work |
 | B-03 | Run `socket_probe.sh` under each backend | Socket and state directory are not reachable |

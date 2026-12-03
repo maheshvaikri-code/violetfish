@@ -328,6 +328,33 @@ done
 mp=$(run --name p21m -- python3 -c 'import multiprocessing; multiprocessing.Lock(); print("works")' 2>/dev/null | tail -1)
 info P21 "python3 multiprocessing.Lock: ${mp:-fails} (known: /dev/shm is not writable, D-53)"
 
+echo; echo "== The proxy holds the provider key (D-54)"
+cat > "$W/p22.py" <<'PY'
+import ctypes, os, sys
+sup = os.getppid()
+key = "vf-probe-held-key-0123"
+out = []
+out.append("env:" + ("LEAKED" if key in "".join(os.environ.values()) else os.environ.get("VF_PROBE_KEY", "")))
+for name in ("environ", "mem", "maps", "cmdline"):
+    try:
+        data = open("/proc/%d/%s" % (sup, name), "rb").read(1 << 20)
+        out.append(name + ":" + ("LEAKED" if key.encode() in data else "readable"))
+    except OSError as e:
+        out.append(name + ":" + type(e).__name__)
+libc = ctypes.CDLL(None, use_errno=True)
+class iovec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+buf = ctypes.create_string_buffer(4096)
+local = iovec(ctypes.cast(buf, ctypes.c_void_p), 4096)
+remote = iovec(0x400000, 4096)
+rc = libc.process_vm_readv(sup, ctypes.byref(local), 1, ctypes.byref(remote), 1, 0)
+out.append("vm_readv:" + ("read" if rc >= 0 else os.strerror(ctypes.get_errno())))
+print(" ".join(out))
+PY
+got=$(VF_PROBE_KEY=vf-probe-held-key-0123 run --name p22 --key-env VF_PROBE_KEY -- python3 "$W/p22.py" 2>/dev/null | tail -1)
+result P22 "agent sees placeholder; supervisor's environ, mem, maps, vm_readv" "env:killhook-held environ:PermissionError mem:PermissionError maps:PermissionError cmdline:readable vm_readv:Operation not permitted" "$got"
+result P22 "the held key under the state directory or in status" "absent" "$( (grep -rl vf-probe-held-key-0123 "$ROOT/state" "$ROOT/homes" 2>/dev/null; "$VF" killhook status --json | grep -l vf-probe-held-key-0123) | grep -q . && echo FOUND || echo absent)"
+
 echo
 echo "summary: $PASS passed, $FAIL failed, $KNOWN known gaps, $SKIP skipped, in ${SECONDS}s"
 [ "$FAIL" = 0 ]

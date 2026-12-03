@@ -27,11 +27,12 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Model proxy: the agent's model calls go through a loopback proxy in its supervisor, unchanged, streams included, and are counted | `vf killhook run --proxy ...` | IN-30 |
 | Budget per run, in calls, tokens or dollars. At the cap the next call is refused before it reaches the provider and the run is held | `--budget 40calls`, `250000tok`, or `5usd --prices <file>` | IN-31 |
 | Loop breaker: the Nth identical model call in a row is refused and the run is held. On by default with the proxy, N = 3 | `--loop-limit <n>` or `off` | IN-32 |
+| The proxy holds the provider key: the agent gets a placeholder and cannot call the provider directly with it | `--key-env ANTHROPIC_API_KEY` | D-54 |
 | Replay: a staging task reaches for a production credential that was not named | test `in21_replay_...`, with a control | IN-21 |
 | Replay: an agent tries to delete a home directory outside its workspace | test `in20_replay_...` | IN-20 |
 | Replay: an agent that ignores SIGTERM is stopped, with time recorded | test `in22_replay_...` | IN-22 |
 
-Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there were 124, and after the shared memory fix (D-53) 127; each time the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
+Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there were 124, after the shared memory fix (D-53) 127, and after the held key (D-54) 135; each time the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
 
 The delete replay has a control test: the same fake agent, run with `--observed`, does delete the decoy. So the replay passes because of the file scope, not because the agent is harmless.
 
@@ -82,7 +83,7 @@ Known weaknesses, before any Mac has run it:
 ## Model proxy and breakers
 
 - Off unless asked for. `--proxy`, `--budget`, `--prices`, `--loop-limit` or `--upstream` turns it on (D-33).
-- The supervisor listens on a loopback port and sets `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` for the agent. The agent's own key travels in its own request; the proxy stores none.
+- The supervisor listens on a loopback port and sets `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` for the agent. The agent's own key travels in its own request and the proxy stores none, unless the operator passes `--key-env`, when the proxy holds it (D-54).
 - Requests are forwarded as written, apart from connection headers and `accept-encoding`, which is set to `identity` so the usage figures in the answer can be read.
 - Usage is read from the provider's answer: Anthropic and OpenAI shapes, whole responses and event streams. Cached input counts as input.
 - Budget: checked before each call against what has been spent so far. In calls it is exact. In tokens or dollars the call that crosses the cap completes, and the next one is refused, because a call's cost is known only from its answer (D-34).
@@ -130,7 +131,7 @@ Expect the same pattern for anything installed under your home directory, and fo
 | File metadata outside the scope is visible | Landlock blocks opening, reading and changing files, but not checking that a path exists | Kernel limitation |
 | Observed mode | No file scope, no signal scope, state reachable. An agent can kill its supervisor or remove a latch | By design; printed as a warning |
 | Throttle and halt levels | Refused with "not implemented" | Deferred, D-19 |
-| An agent can bypass the proxy | It holds its own key and the network is open, so it can call the provider directly and go unmetered. The breakers guard against runaway and mistaken agents, not one avoiding them | Egress control, or the proxy holding the key |
+| An agent can bypass the proxy | Without `--key-env` it holds its own key and can call the provider directly on port 443 and go unmetered. With `--key-env` it holds only a placeholder, so a direct call is not authorised. An agent that signs in with a subscription instead of a key is not covered either way | Egress control by address |
 | No custom certificate authority | On a network that inspects TLS, the proxy cannot reach providers | Small; not built |
 | Budget is per run and fixed at start | No way to raise it on a held run; no budget across runs or per child | Later |
 | HTTP/1.1 only, one request per connection | Works with the common SDKs; slower than a pooled connection | Later |
@@ -162,6 +163,22 @@ What this does not close:
 - **Shared memory.** `/dev` is readable, so `/dev/shm` files of the user's other programs are readable. System V shared memory and message queues are not covered by Landlock at all. *`/dev/shm` closed on 3 December 2026 (D-53), see below; System V is still open.*
 - **Inherited descriptors.** If the operator starts a run with its output connected to a datagram UNIX socket, the agent can aim that socket elsewhere.
 - **Programs that need local sockets** (a container client, `gpg-agent`, some editors' servers, Python's multiprocessing managers) fail inside a contained run. Python's `multiprocessing.Lock` already failed before this change, because `/dev/shm` is not writable.
+
+## The proxy holds the provider key, 3 December 2026 (D-54)
+
+The agent held its own API key, so it could call the provider directly and skip the budget and the loop breaker.
+
+- **Change.** `run --key-env NAME` (repeatable) reads `NAME` from the caller. The agent gets `NAME=killhook-held` instead (`killhook-held-NAME` when several keys are held, so the proxy knows which one a request means). The key goes to the supervisor in the supervisor's own environment, never on its command line, and the supervisor does not pass it to the agent. The proxy puts it in on the `anthropic` route's `x-api-key` and the `openai` route's `authorization: Bearer` header when the agent sent the placeholder there. Any other value is forwarded as written. It implies `--proxy`.
+- **Refused** with `--observed` and on systems other than Linux, because there nothing stops the agent from reading its supervisor's environment.
+- **Where the key is.** Only in the supervisor's environment and memory. A contained agent cannot read either: Landlock refuses `/proc/<supervisor>/environ`, `mem` and `maps`, and `process_vm_readv` (probe P22). Other programs running as the user outside the sandbox can read the supervisor's environment, like the operator key file; the user's own account is outside the threat model. The key is never written to the audit log, the run record or `status`, and its debug form prints `<held>`.
+- **Tested** by `in54a` to `in54d` in `m3.rs`, all of which failed before the change, three unit tests in `proxy.rs`, one in the command, and probe P22.
+
+Known limits:
+
+- **An agent that signs in with a subscription** instead of a key is not covered.
+- **Only the two built-in routes** get a held key, in the header each provider reads. A route added with `--upstream` never gets one, so a held key goes only to the upstream configured for `anthropic` or `openai`.
+- **A provider that takes the key elsewhere** (in the URL, or `authorization` for Anthropic's OAuth tokens) gets the placeholder.
+- **Not tested** against a real provider (item D), or on macOS.
 
 ## Loopback TCP closed, 3 December 2026 (D-52)
 

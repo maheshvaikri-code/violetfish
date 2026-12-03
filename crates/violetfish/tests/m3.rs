@@ -673,6 +673,146 @@ fn in32c_default_limit_applies_and_can_be_turned_off() {
     assert_eq!(off.run_status().unwrap()["state"], "running");
 }
 
+// ---- D-54: the proxy holds the provider key ----
+
+const REAL_KEY: &str = "sk-test-123";
+
+/// Every file under `dir` whose bytes contain `needle`.
+fn files_containing(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            found.extend(files_containing(&path, needle));
+        } else if !kind.is_file() {
+            // A named pipe (the registration pipe) would block a read.
+            continue;
+        } else if let Ok(bytes) = fs::read(&path) {
+            if bytes
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn in54a_the_proxy_holds_the_key_and_the_agent_never_sees_it() {
+    let env = Env::new("held");
+    let stub = Stub::start();
+    env.start(
+        "held",
+        &["--key-env", "MODEL_KEY", "--upstream", &upstream(&stub)],
+        "held_key.sh",
+        &["anthropic"],
+    );
+    let log = env.wait_for_log(5);
+    assert_eq!(log[0], "env: killhook-held", "{log:?}");
+    assert_eq!(log[1], "call: 200", "{log:?}");
+    let seen = stub.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].header("x-api-key"), Some(REAL_KEY));
+
+    // The agent cannot read the key from its supervisor's environment.
+    assert_eq!(log[2], "environ: denied", "{log:?}");
+
+    // Nor is it anywhere the operator's tools write or show.
+    assert_eq!(
+        files_containing(&env.root.join("state"), REAL_KEY),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        files_containing(&env.root.join("homes"), REAL_KEY),
+        Vec::<PathBuf>::new()
+    );
+    let status = env.killhook(&["status", "--json"]);
+    assert!(!String::from_utf8_lossy(&status.stdout).contains(REAL_KEY));
+    let supervisor: i32 = log[3].trim_start_matches("supervisor: ").parse().unwrap();
+    let cmdline = fs::read(format!("/proc/{supervisor}/cmdline")).unwrap();
+    let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+    assert!(
+        cmdline.contains("supervise"),
+        "not the supervisor: {cmdline}"
+    );
+    assert!(!cmdline.contains(REAL_KEY), "{cmdline}");
+}
+
+#[test]
+fn in54b_the_openai_route_gets_the_key_as_a_bearer_token() {
+    let env = Env::new("heldoai");
+    let stub = Stub::start();
+    env.start(
+        "heldoai",
+        &[
+            "--key-env",
+            "MODEL_KEY",
+            "--upstream",
+            &format!("openai={}", stub.url()),
+        ],
+        "held_key.sh",
+        &["openai"],
+    );
+    let log = env.wait_for_log(5);
+    assert_eq!(log[1], "call: 200", "{log:?}");
+    let seen = stub.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].header("authorization"), Some("Bearer sk-test-123"));
+}
+
+#[test]
+fn in54c_a_request_with_any_other_key_is_forwarded_as_written() {
+    let env = Env::new("heldown");
+    let stub = Stub::start();
+    env.start(
+        "heldown",
+        &["--key-env", "MODEL_KEY", "--upstream", &upstream(&stub)],
+        "held_key.sh",
+        &["anthropic", "agents-own-key"],
+    );
+    let log = env.wait_for_log(5);
+    assert_eq!(log[1], "call: 200", "{log:?}");
+    assert_eq!(stub.seen()[0].header("x-api-key"), Some("agents-own-key"));
+}
+
+#[test]
+fn in54d_a_held_key_is_refused_where_it_could_not_be_kept() {
+    let env = Env::new("heldbad");
+    // The variable must be set in the caller.
+    let unset = env
+        .run_command("unset", &["--key-env", "KH_NOT_SET_ANYWHERE"])
+        .args(["--", "true"])
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!unset.status.success(), "{unset:?}");
+    assert!(
+        String::from_utf8_lossy(&unset.stderr)
+            .contains("--key-env KH_NOT_SET_ANYWHERE: the variable is not set"),
+        "{unset:?}"
+    );
+    // Without containment the agent could read it from its supervisor.
+    let observed = env
+        .run_command("observed", &["--key-env", "MODEL_KEY", "--observed"])
+        .args(["--", "true"])
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!observed.status.success(), "{observed:?}");
+    assert!(
+        String::from_utf8_lossy(&observed.stderr).contains("--key-env needs a contained run"),
+        "{observed:?}"
+    );
+}
+
 // ---- IN-21: replay, a staging task that uses a production credential ----
 
 #[test]
