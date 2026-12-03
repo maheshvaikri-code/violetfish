@@ -421,7 +421,9 @@ pub fn macos_profile(scope: &FileScope) -> String {
 /// resolver and the system log. Everything else that listens on one (the
 /// user's launchd services, a container daemon, an SSH agent) could act for
 /// the agent outside the sandbox.
-const MACOS_UNIX_SOCKETS: [&str; 2] = ["/private/var/run/mDNSResponder", "/private/var/run/syslog"];
+// EXPERIMENT (item I, round five): no UNIX socket allowed, to see which
+// ones a tool or a test needs. Not for merging.
+const MACOS_UNIX_SOCKETS: [&str; 0] = [];
 
 /// Mach services a contained agent on macOS may look up. Each is here
 /// because a tool failed without it on the macos-latest CI job, as the
@@ -459,7 +461,7 @@ pub fn macos_profile_for(scope: &FileScope, own_socket: Option<&Path>) -> String
         let sockets: Vec<String> = MACOS_UNIX_SOCKETS
             .iter()
             .map(PathBuf::from)
-            .chain(own_socket.map(Path::to_path_buf))
+            .chain(own_socket.filter(|_| false).map(Path::to_path_buf))
             .map(|path| {
                 format!(
                     "(require-not (remote unix-socket (path-literal {})))",
