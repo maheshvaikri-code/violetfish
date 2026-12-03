@@ -174,6 +174,20 @@ impl Tracker {
         }
     }
 
+    /// The members already seen, by id and start time (observed mode), for
+    /// the anchor. Empty beneath this supervisor, where the anchor finds
+    /// the run's processes by parentage instead.
+    pub fn members_with_start(&self) -> Vec<(i32, String)> {
+        if self.mode == Mode::Subreaper {
+            return Vec::new();
+        }
+        let seen = self.seen.lock().unwrap();
+        seen.members
+            .iter()
+            .map(|(pid, start)| (*pid, start.clone()))
+            .collect()
+    }
+
     /// The id of the run this tracker follows.
     pub fn run_id(&self) -> &str {
         &self.run_id

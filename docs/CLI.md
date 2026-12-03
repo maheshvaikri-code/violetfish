@@ -146,7 +146,7 @@ Human-readable by default. `--json` prints records in the shapes defined in `spe
 | 2 | Usage error |
 | 3 | Refused: the name or an ancestor is latched |
 | 4 | The daemon could not be reached or started |
-| 5 | Order applied but something is residual (`severed`) |
+| 5 | Order applied but something is residual (`severed`). For `run`: also when the supervisor died before the run ended and `vf` failed the run closed (D-59) |
 | other | For `run` without `--detach`: the command's own exit status |
 
 `--reason` is required for `hold`, `kill` and `reset`, because the protocol requires every order and reset to carry one.

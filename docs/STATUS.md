@@ -16,6 +16,7 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Pass only named environment variables to the agent | `--env NAME`, `--env-file FILE` | IN-12 |
 | Freeze every process of a run | `vf killhook hold <name> --reason ...` | IN-13 |
 | End every process of a run, including detached and orphaned ones | `vf killhook kill <name> --reason ...` | IN-10, IN-13 |
+| A run does not outlive its supervisor: if the supervisor dies, `vf` stops what is left of the run, latches the name as killed and records a `severed` report issued by rule `supervisor-lost` | automatic | D-59 |
 | Refuse to start a held or killed name until it is reset | `vf killhook reset <name> --reason ...` | IN-14 |
 | List runs and latches | `vf killhook status [--json]` | IN-13 |
 | One schema-shaped report per run per order, in an append-only log | `vf killhook report [--json]` | IN-15 |
@@ -78,7 +79,7 @@ Known weaknesses, before any Mac has run it:
 - The profile is the least certain part. Its syntax may be rejected (the run then refuses to start), or the read rules may be too tight for real tools, which often use `/private/var/folders`. File names and sizes stay visible everywhere; only contents and directory listings are denied.
 - `sandbox-exec` is marked deprecated by Apple, though still shipped and used by other tools.
 - Each look at the process table starts a `ps`: about 20 a second per run. On Linux in this mode a hold took 74 ms and a kill 58 ms, against 24 and 13 ms with kernel tracking.
-- There is still no lease: if the supervisor is killed from outside, the agent keeps running (inside its sandbox).
+- There is still no lease: if the supervisor is killed from outside, the agent keeps running (inside its sandbox). *On 3 December 2026 `vf` began failing the run closed when its supervisor dies (D-59), see below; on macOS this relies on the process list and has run only on CI.*
 
 ## Model proxy and breakers
 
@@ -122,7 +123,8 @@ Expect the same pattern for anything installed under your home directory, and fo
 | Windows | Nothing | Not planned for 0.1 |
 | Network is open | A contained agent can call any API it has a credential for | Parked |
 | Name lookups are a way out | A contained agent can still resolve names: on Linux through port 53, on macOS through the resolver socket (`/private/var/run/mDNSResponder`), which the profile allows because every lookup needs it. A lookup can carry data out in the name it asks for, to any name server that the queried domain points at | Not planned for 0.1; would need a resolver the supervisor controls |
-| No lease | If the supervisor is killed from outside the run, the run continues unsupervised | S2 |
+| The anchor and the supervisor killed together | `vf` stays above the supervisor and fails the run closed if the supervisor dies alone (D-59). If both are killed at once, for example with SIGKILL from outside the run, nothing is left to do it: the agent keeps running inside its sandbox and the name is not latched | H2 (supervisor as a systemd user service), after its spike |
+| macOS: processes started in the last polling interval | Without a subreaper the anchor finds a lost run's processes beneath itself and in the list the supervisor last sent, every 50 ms. A process started after the last list and already orphaned when the supervisor dies is not found | No kernel help on macOS; not planned |
 | The operator key is a file | Anything running as the user outside a contained run can read it and sign orders. Signing separates operators and stops forgery and replay by a party without the key; it does not defend against the user's own account | Hardware or OS key storage, not planned for 0.1 |
 | Latches are files written by the CLI | The reset role is enforced by supervisors and by the CLI's own check, not by the file system | Goes away with a per-user daemon, if D-21 is revisited |
 | Enrolment is local | There is no way yet to distribute or rotate operator keys across machines | With the hosted or remote mode |
@@ -168,6 +170,14 @@ What this does not close:
 - **Shared memory.** `/dev` is readable, so `/dev/shm` files of the user's other programs are readable. System V shared memory and message queues are not covered by Landlock at all. *`/dev/shm` closed on 3 December 2026 (D-53), see below; System V is still open.*
 - **Inherited descriptors.** If the operator starts a run with its output connected to a datagram UNIX socket, the agent can aim that socket elsewhere.
 - **Programs that need local sockets** (a container client, `gpg-agent`, some editors' servers, Python's multiprocessing managers) fail inside a contained run. Python's `multiprocessing.Lock` already failed before this change, because `/dev/shm` is not writable.
+
+## A run fails closed when its supervisor dies, 3 December 2026 (D-59, item H1)
+
+Spike H showed that a supervisor killed with SIGKILL left the agent running: four of its processes survived, unlatched, and nothing could stop them by name.
+
+- **Change.** `vf killhook run` now starts the supervisor beneath it and stays as an anchor, instead of replacing itself with it. Both hold the subreaper role on Linux. Over a pipe the supervisor sends an explicit `finished` marker before it exits and, in observed tracking, the run's processes with their start times. If the pipe closes without `finished`, the anchor latches the name as killed, writes an order and a report issued by rule `supervisor-lost`, stops everything beneath it and every reported process whose start time still matches, reports `severed` and exits with 5. The supervisor is not restarted.
+- **Tested** on Ubuntu 26.04 in both tracking modes by `m7.rs`. The SIGKILL test failed first ("4 of the agent's 4 processes outlived their supervisor") and now passes: nothing survives, the name is latched, and the order and report name the rule. Four further tests show nothing changed for the user: Ctrl-C to the foreground group ends the run with 130 and no latch; a SIGTERM to `vf` is ignored as before and the agent's own status (7) comes back; an agent killed by SIGTERM gives 143; an agent reading from its terminal under `script` gets the line typed.
+- **Limits.** If the anchor and the supervisor are killed together, the run is not failed closed (H2 would cover this). On macOS the anchor knows only the processes the supervisor last listed (every 50 ms) and those still beneath it. A run now has one more process, the anchor, which only waits.
 
 ## A supervisor from another build is refused, 3 December 2026 (D-55)
 
