@@ -61,6 +61,13 @@
         model only to the extent needed to define what an order does. The issuance and delegation of
         grants, the registration exchange, discovery of agents, and the means by which a location is
         confined are out of scope for this revision.</t>
+        <t>KillHook applies to any autonomous agent, whatever its task. Nothing in the name syntax,
+        the order, the stop levels or the report depends on what an agent does. Agents differ in
+        where they run, and that determines how an implementation carries out an order: an agent
+        that runs as processes on a system the operator controls can be stopped by a supervisor at
+        that location; an agent hosted by another party is stopped by that party acting on the
+        order, or is cut off from the operator's resources by revoking its grants; an agent that
+        shares a process with other agents requires a stop point inside that runtime.</t>
         <t>KillHook does not detect misbehaviour. It specifies how a decision to stop is expressed,
         authenticated, carried out and verified. The decision may come from a human operator or from
         an automatic rule.</t>
