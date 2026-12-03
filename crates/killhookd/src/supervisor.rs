@@ -105,6 +105,8 @@ struct Shared {
     insiders: AtomicUsize,
     /// Connections from outside any run being served right now.
     outsiders: AtomicUsize,
+    /// Process-table readings made to classify callers (see `classify`).
+    reads_for_callers: AtomicU64,
     /// Orders and resets this supervisor has already acted on.
     applied: Mutex<BTreeSet<String>>,
     /// The epoch of the latest hold or kill applied to this run, by anyone.
@@ -770,6 +772,10 @@ fn status(shared: &Shared) -> Value {
             "started_at": shared.started_at,
             "containment": shared.spec.containment(),
             "tracking": shared.tracker.mode().as_str(),
+            // Readings of the process table: in all, and those made to tell
+            // who a caller is. The second must not grow with connections.
+            "process_table_reads": procs::table_reads(),
+            "process_table_reads_for_callers": shared.reads_for_callers.load(Ordering::Relaxed),
         }
     })
 }
@@ -836,10 +842,8 @@ enum Peer {
 /// carries another run's marker, or if any process above it is the
 /// supervisor of a registered run. Either sign is enough, because an agent
 /// can drop the marker but cannot change who started it.
-fn in_another_run(shared: &Shared, pid: i32) -> bool {
-    if procs::env_value(pid, track::MARKER).is_some() {
-        return true;
-    }
+/// Whether a registered supervisor other than this one is above `pid`.
+fn below_another_supervisor(shared: &Shared, pid: i32) -> bool {
     let me = std::process::id() as i32;
     let supervisors: Vec<i32> = crate::client::list_runs(&shared.paths)
         .unwrap_or_default()
@@ -848,23 +852,46 @@ fn in_another_run(shared: &Shared, pid: i32) -> bool {
         .map(|pid| pid as i32)
         .filter(|pid| *pid != me)
         .collect();
-    procs::ancestors_in(&procs::snapshot(), pid)
+    procs::ancestors(pid)
         .iter()
         .any(|ancestor| supervisors.contains(ancestor))
 }
 
+/// Classifies a caller and counts the process-table readings that took.
 fn classify(shared: &Shared, stream: &UnixStream) -> Peer {
-    match peer_pid(stream) {
-        Some(pid) => {
-            if shared.tracker.live().iter().any(|p| p.pid == pid) {
-                Peer::Inside(pid)
-            } else if in_another_run(shared, pid) {
-                Peer::OtherRun
-            } else {
-                Peer::Operator
-            }
+    let before = procs::table_reads_here();
+    let peer = classify_caller(shared, stream);
+    shared
+        .reads_for_callers
+        .fetch_add(procs::table_reads_here() - before, Ordering::Relaxed);
+    peer
+}
+
+/// Who a caller is, without a fresh reading of the process table for the
+/// run's own members: a connection must not cost a reading, or many of them
+/// delay the operator's (D-57).
+///
+/// * A process of the run, as the tracker already knows it, is inside.
+/// * Otherwise the run marker decides: this run's marker is inside in
+///   observed mode, where the tracker counts marked processes as members
+///   anyway; any other marker, or this run's marker on a process that is not
+///   beneath this supervisor in subreaper mode, is another run.
+/// * Without a marker, a registered supervisor above the caller makes it
+///   another run. Anything else is the operator.
+fn classify_caller(shared: &Shared, stream: &UnixStream) -> Peer {
+    let Some(pid) = peer_pid(stream) else {
+        return Peer::Unknown;
+    };
+    if shared.tracker.is_member(pid) {
+        return Peer::Inside(pid);
+    }
+    match procs::env_value(pid, track::MARKER) {
+        Some(id) if id == shared.tracker.run_id() && shared.tracker.mode() == Mode::Observed => {
+            Peer::Inside(pid)
         }
-        None => Peer::Unknown,
+        Some(_) => Peer::OtherRun,
+        None if below_another_supervisor(shared, pid) => Peer::OtherRun,
+        None => Peer::Operator,
     }
 }
 
@@ -1151,6 +1178,7 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
         op: Mutex::new(()),
         insiders: AtomicUsize::new(0),
         outsiders: AtomicUsize::new(0),
+        reads_for_callers: AtomicU64::new(0),
         applied: Mutex::new(BTreeSet::new()),
         last_stop: AtomicU64::new(0),
         proxy,

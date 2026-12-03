@@ -88,6 +88,7 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | Resolver | A contained agent reads `/etc/resolv.conf` | Readable, including where it is a link into `/run` (the link rule is unit-tested; the layout depends on the machine) |
 | Escape 2 | The same with `--allow-unix-sockets` | The agent gets the file: the opt-out reopens the route |
 | Review 4b | A contained agent tries to connect to another run's supervisor | It cannot connect |
+| Flood reads | A target run in observed mode; another run opens 201 connections to its supervisor (`m4.rs`) | The supervisor reads the process table at most four times for them (the test's own status requests); it read it once per connection before D-57 |
 | Busy agent | Run `hog.pl`, which opens 40 silent connections to its supervisor, then kill | The kill completes in under two seconds |
 | Ports 1 | A contained agent connects to a local service on a port outside the list (`m5.rs`) | Denied; the service sees no connection |
 | Ports 2 | The same over `::1` and `::ffff:127.0.0.1`, against a dual-stack service | Both denied; no connection |

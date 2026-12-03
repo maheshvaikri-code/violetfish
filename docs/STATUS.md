@@ -32,7 +32,7 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Replay: an agent tries to delete a home directory outside its workspace | test `in20_replay_...` | IN-20 |
 | Replay: an agent that ignores SIGTERM is stopped, with time recorded | test `in22_replay_...` | IN-22 |
 
-Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there were 124, after the shared memory fix (D-53) 127, and after the held key (D-54) 135; each time the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
+Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there were 124, after the shared memory fix (D-53) 127, after the held key (D-54) 135, and after the flood fix (D-57) 137; each time the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
 
 The delete replay has a control test: the same fake agent, run with `--observed`, does delete the decoy. So the replay passes because of the file scope, not because the agent is harmless.
 
@@ -163,6 +163,16 @@ What this does not close:
 - **Shared memory.** `/dev` is readable, so `/dev/shm` files of the user's other programs are readable. System V shared memory and message queues are not covered by Landlock at all. *`/dev/shm` closed on 3 December 2026 (D-53), see below; System V is still open.*
 - **Inherited descriptors.** If the operator starts a run with its output connected to a datagram UNIX socket, the agent can aim that socket elsewhere.
 - **Programs that need local sockets** (a container client, `gpg-agent`, some editors' servers, Python's multiprocessing managers) fail inside a contained run. Python's `multiprocessing.Lock` already failed before this change, because `/dev/shm` is not writable.
+
+## A connection flood no longer delays a kill, 3 December 2026 (D-57)
+
+On the GitHub runners, in observed mode (the macOS-style tracking), the operator's kill of a run took 5.9 s while another run held 200 connections to its supervisor, against a 2 s limit.
+
+- **Cause, confirmed.** The supervisor classified every caller by reading the whole process table, which in observed mode starts `ps`, under a lock the tracker held for the whole reading. 200 connections meant 200 readings, one at a time, ahead of the operator's. On Aroora (12 cores) the kill took 1.53 to 1.55 s in observed mode against 0.04 to 0.06 s in subreaper mode, so the 2 s test passed there and failed only on slower machines.
+- **Fix.** A caller is classified from what the tracker already knows, without a fresh reading: members already seen (observed mode) or the chain of parents above the caller (subreaper mode, read from its own `/proc/<pid>/stat` files), then the run marker, then whether a registered supervisor is above it. The tracker's lock is no longer held while `ps` runs. Measured by hand on Aroora after the fix: 0.06 s in observed mode.
+- **Tested by count, not time.** `status` now reports `process_table_reads` and `process_table_reads_for_callers`. A new test in `m4.rs` floods a run in observed mode with 201 connections from another run and allows at most four readings for callers. It failed before the fix with 204 readings on any machine. The existing 2 s test is unchanged; the observed-mode CI job passing again is the confirmation.
+- **Behaviour change.** In observed mode a process carrying this run's marker is treated as inside even before the tracker has seen it. The tracker already counted such processes as members, so this adds no trust the run did not already give the marker. In subreaper mode the marker alone never makes a caller inside.
+- **macOS.** Reading a caller's marker there still starts `ps` once per connection, but no longer under a lock, so connections do not queue behind each other or the operator's. Not run on a Mac.
 
 ## The proxy holds the provider key, 3 December 2026 (D-54)
 

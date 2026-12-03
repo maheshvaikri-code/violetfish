@@ -52,6 +52,9 @@ pub struct Tracker {
     root: i32,
     run_id: String,
     seen: Mutex<Seen>,
+    /// Held for a whole reading, so readings apply in order. `seen` is held
+    /// only to update it, never while `ps` runs, so `is_member` is quick.
+    reading: Mutex<()>,
 }
 
 /// Brings the member set up to date from one reading of the process table.
@@ -114,6 +117,7 @@ impl Tracker {
                 last_sweep: None,
                 primary: None,
             }),
+            reading: Mutex::new(()),
         }
     }
 
@@ -136,22 +140,43 @@ impl Tracker {
         if self.mode == Mode::Subreaper {
             return procs::live_descendants(self.root);
         }
-        let mut seen = self.seen.lock().unwrap();
-        let due = seen.last_sweep.is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
-        let marked = if sweep || due {
-            seen.last_sweep = Some(Instant::now());
+        let _reading = self.reading.lock().unwrap();
+        let (sweep, primary) = {
+            let mut seen = self.seen.lock().unwrap();
+            let due = seen.last_sweep.is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
+            if sweep || due {
+                seen.last_sweep = Some(Instant::now());
+            }
+            (sweep || due, seen.primary)
+        };
+        let marked = if sweep {
             procs::marked(MARKER, &self.run_id)
         } else {
             Vec::new()
         };
         let table = procs::snapshot_with_start();
-        let primary = seen.primary;
+        let mut seen = self.seen.lock().unwrap();
         update(&mut seen.members, &table, self.root, primary, &marked);
         table
             .iter()
             .map(|(proc, _)| *proc)
             .filter(|proc| seen.members.contains_key(&proc.pid) && proc.is_live())
             .collect()
+    }
+
+    /// Whether `pid` is a process of the run, without reading the process
+    /// table: from the members already seen (observed), or from the chain
+    /// of parents above it (beneath this supervisor).
+    pub fn is_member(&self, pid: i32) -> bool {
+        match self.mode {
+            Mode::Subreaper => procs::ancestors(pid).contains(&self.root),
+            Mode::Observed => self.seen.lock().unwrap().members.contains_key(&pid),
+        }
+    }
+
+    /// The id of the run this tracker follows.
+    pub fn run_id(&self) -> &str {
+        &self.run_id
     }
 
     /// Every live process of the run, as far as is known.
@@ -277,6 +302,37 @@ mod tests {
         ];
         update(&mut members, &table, 100, Some(101), &[102]);
         assert_eq!(pids(&members), [101]);
+    }
+
+    #[test]
+    fn membership_is_answered_without_reading_the_process_table() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        // Beneath this process: a member in subreaper mode, found from its
+        // chain of parents.
+        let beneath = Tracker::new(Mode::Subreaper, "t-unit-member");
+        let reads = procs::table_reads_here();
+        assert!(beneath.is_member(pid));
+        assert!(!beneath.is_member(1));
+        if cfg!(target_os = "linux") {
+            assert_eq!(procs::table_reads_here(), reads, "no table was read");
+        }
+        // Observed: only what a reading has already found.
+        let observed = Tracker::new(Mode::Observed, "t-unit-member");
+        observed.set_primary(pid);
+        let reads = procs::table_reads_here();
+        assert!(!observed.is_member(pid), "not seen yet");
+        assert_eq!(procs::table_reads_here(), reads, "no table was read");
+        assert!(observed.live().iter().any(|p| p.pid == pid));
+        assert!(observed.is_member(pid));
+        assert!(!observed.is_member(1));
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

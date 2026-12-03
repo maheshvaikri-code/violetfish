@@ -354,6 +354,69 @@ fn an_agent_that_can_connect_still_gets_nothing_from_another_runs_supervisor() {
     );
 }
 
+#[test]
+fn a_flood_from_another_run_costs_its_supervisor_no_process_table_reads() {
+    // In observed mode every reading of the process table starts `ps`. If
+    // each connection reads it, 200 connections queue ahead of the
+    // operator's order (seen on CI: a kill took 5.9 s). Counted rather than
+    // timed, so the result does not depend on the machine's speed.
+    let env = Env::new("floodreads");
+    let child = env
+        .vf()
+        .env("KILLHOOK_TRACKING", "observed")
+        .args(["killhook", "run", "--name", "target", "--workspace"])
+        .arg(env.work())
+        .arg("--allow-ro")
+        .arg(agents_dir())
+        .args(["--", "sh"])
+        .arg(agents_dir().join("ignore_stop.sh"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    env.started.lock().unwrap().push(child);
+    let target = env.wait_for_run("target");
+    let reads = || {
+        let run = env.run_named("target").unwrap();
+        assert_eq!(run["tracking"], "observed", "{run}");
+        run["process_table_reads_for_callers"].as_u64().unwrap()
+    };
+    let before = reads();
+    let socket = client::list_runs(&env.paths())
+        .unwrap()
+        .into_iter()
+        .find(|run| run.name == target)
+        .unwrap()
+        .socket;
+    env.start_with(
+        "prowler",
+        &["--allow-unix-sockets"],
+        "perl",
+        "other_run.pl",
+        &[socket.to_str().unwrap()],
+    );
+    let log = wait_for_probe(&env);
+    // The prowler opens up to 200; macOS's default limit of 256 open files
+    // stops it sooner. A hundred is a flood either way.
+    let held: usize = log[1]
+        .strip_prefix("holding ")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{log:?}"));
+    assert!(held >= 100, "{log:?}");
+    let during = reads() - before;
+    // Only the test's own two status requests may read the table.
+    assert!(
+        during <= 4,
+        "{during} process-table reads for {} connections from another run",
+        held + 1
+    );
+    assert!(env
+        .killhook(&["kill", &target, "--reason", "done"])
+        .status
+        .success());
+}
+
 // ---- A kill landing while a run is starting ----
 
 #[test]
