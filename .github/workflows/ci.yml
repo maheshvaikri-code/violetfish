@@ -33,3 +33,8 @@ jobs:
       - run: uname -sr
       - run: cargo test --workspace
       - run: sh tests/agents/selfcheck.sh
+      # What the macOS sandbox refused, to tell a missing allow rule from a
+      # real failure.
+      - name: Sandbox denials
+        if: failure() && runner.os == 'macOS'
+        run: log show --last 30m --style compact --predicate 'eventMessage CONTAINS "deny("' | grep -v 'kernel\[0\]: (AppleMobileFileIntegrity)' | tail -400
