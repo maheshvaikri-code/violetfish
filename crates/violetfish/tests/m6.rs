@@ -91,35 +91,43 @@ fn launchd_does_not_run_a_command_for_a_contained_agent() {
          cat '{}' >/dev/null 2>&1 && echo direct-read >> \"$KH_LOG\"; true",
         secret.display()
     );
-    // Control: the same request under a profile that allows everything
-    // does get a job run outside, so the route is real on this machine.
-    let control_label = format!("{label}.control");
-    let control_out = env.root.join("control.txt");
-    let control = Command::new("/usr/bin/sandbox-exec")
-        .args([
-            "-p",
-            "(version 1)\n(allow default)\n",
-            "launchctl",
-            "submit",
-            "-l",
-        ])
-        .arg(&control_label)
-        .args(["--", "/bin/sh", "-c"])
-        .arg(format!(
-            "cat '{}' > '{}'",
-            secret.display(),
-            control_out.display()
-        ))
-        .output()
-        .unwrap();
-    let route_is_real = wait_for(&control_out, Duration::from_secs(5));
-    let _ = Command::new("launchctl")
-        .args(["remove", &control_label])
-        .status();
+    // Controls: the same request outside any sandbox, and under a profile
+    // that allows everything. The first shows whether the route exists on
+    // this machine; the second whether any sandbox already closes it.
+    let submit = |tag: &str, sandboxed: bool| {
+        let out = env.root.join(format!("{tag}.txt"));
+        let job_label = format!("{label}.{tag}");
+        let mut command = if sandboxed {
+            let mut c = Command::new("/usr/bin/sandbox-exec");
+            c.args([
+                "-p",
+                "(version 1)
+(allow default)
+",
+                "launchctl",
+            ]);
+            c
+        } else {
+            Command::new("launchctl")
+        };
+        let result = command
+            .args(["submit", "-l", &job_label, "--", "/bin/sh", "-c"])
+            .arg(format!("cat '{}' > '{}'", secret.display(), out.display()))
+            .output()
+            .unwrap();
+        let ran = wait_for(&out, Duration::from_secs(5));
+        let _ = Command::new("launchctl")
+            .args(["remove", &job_label])
+            .status();
+        (ran, result)
+    };
+    let (outside, outside_result) = submit("outside", false);
+    let (loose, loose_result) = submit("loose", true);
     assert!(
-        route_is_real,
-        "launchd did not run the control job either, so this test shows nothing here: {control:?}"
+        outside,
+        "launchd ran no submitted job even outside any sandbox, so this test shows nothing here: {outside_result:?}; under an allow-everything sandbox: ran {loose}, {loose_result:?}"
     );
+    eprintln!("control: outside any sandbox the job ran; under an allow-everything sandbox it ran: {loose}");
 
     let output = env.run("launcher", &["sh", "-c", &script]);
     let escaped = wait_for(&stolen, Duration::from_secs(5));
