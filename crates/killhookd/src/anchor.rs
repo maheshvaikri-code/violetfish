@@ -18,6 +18,14 @@
 //!
 //! The supervisor is not restarted: a new one could not recover the agent's
 //! processes.
+//!
+//! With `KILLHOOK_SYSTEMD=1` (D-60) the supervisor is instead the main
+//! process of a systemd user service of its own, and the user manager kills
+//! the service's control group when it exits, even if the anchor died too.
+//! The anchor then holds a socket rather than a pipe: the service does not
+//! inherit the anchor's descriptors. Over it go the run's environment, the
+//! `finished` marker, and the terminal signals the anchor receives. The
+//! service's stop command, not the anchor, records a lost supervisor.
 
 use crate::audit;
 use crate::latch::{self, Latch};
@@ -31,7 +39,9 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -39,6 +49,13 @@ use std::time::{Duration, Instant};
 
 /// The variable that gives the supervisor its end of the anchor's pipe.
 pub const FD_VARIABLE: &str = "KILLHOOK_ANCHOR_FD";
+
+/// Under systemd (D-60): the anchor's socket, the one variable passed into
+/// the service.
+pub const SOCKET_VARIABLE: &str = "KILLHOOK_ANCHOR_SOCKET";
+
+/// Set to 1 to run the supervisor as a systemd user service (D-60).
+pub const SYSTEMD_VARIABLE: &str = "KILLHOOK_SYSTEMD";
 
 /// The rule named in the order and report the anchor writes.
 pub const RULE: &str = "supervisor-lost";
@@ -53,6 +70,21 @@ const KILL_WINDOW: Duration = Duration::from_secs(5);
 // ---- The supervisor's side ----
 
 static PIPE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
+static ATTACHED: std::sync::Once = std::sync::Once::new();
+static IN_SERVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this supervisor runs in a systemd service under an anchor (D-60).
+pub fn in_service() -> bool {
+    IN_SERVICE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Present while a supervisor in a service is supervising its run, and
+/// removed on every way it ends the run as meant. The service's stop
+/// command finds it only after a lost supervisor. Not the run's record:
+/// `status` removes a record whose supervisor is gone.
+pub fn live_marker(paths: &Paths, run_id: &str) -> std::path::PathBuf {
+    paths.runs().join(format!("{run_id}.live"))
+}
 
 fn pipe() -> &'static Mutex<Option<File>> {
     PIPE.get_or_init(|| Mutex::new(None))
@@ -60,8 +92,70 @@ fn pipe() -> &'static Mutex<Option<File>> {
 
 /// Takes the supervisor's end of the pipe from the environment, if it was
 /// started by an anchor, and keeps it from any process the supervisor
-/// starts. Call once, first thing.
+/// starts. Under systemd (D-60) connects to the anchor's socket instead and
+/// takes the whole environment from it. Call first thing, before anything
+/// reads the environment; later calls do nothing.
 pub fn attach() {
+    ATTACHED.call_once(|| {
+        if let Some(path) = std::env::var_os(SOCKET_VARIABLE) {
+            if let Err(e) = attach_socket(Path::new(&path)) {
+                eprintln!(
+                    "killhookd: cannot reach the anchor at {}: {e}",
+                    path.to_string_lossy()
+                );
+                std::process::exit(1);
+            }
+        } else {
+            attach_pipe();
+        }
+    });
+}
+
+/// The signals an anchor may ask the supervisor to pass on to the run, as a
+/// terminal would have: to the supervisor's process group, which the
+/// supervisor itself ignores them in.
+const FORWARDED: [i32; 3] = [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP];
+
+fn attach_socket(path: &Path) -> io::Result<()> {
+    let stream = UnixStream::connect(path)?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut first = String::new();
+    reader.read_line(&mut first)?;
+    let message: Value =
+        serde_json::from_str(&first).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let env = message["env"]
+        .as_object()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no environment"))?;
+    // The service's own environment is the user manager's, not the run's:
+    // the run's comes whole from the anchor, as it would through exec.
+    for (name, _) in std::env::vars_os() {
+        std::env::remove_var(name);
+    }
+    for (name, value) in env {
+        if let Some(value) = value.as_str() {
+            std::env::set_var(name, value);
+        }
+    }
+    *pipe().lock().unwrap() = Some(File::from(OwnedFd::from(stream)));
+    IN_SERVICE.store(true, std::sync::atomic::Ordering::Relaxed);
+    thread::spawn(move || {
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some(signal) = message["signal"].as_i64().map(|s| s as i32) {
+                if FORWARDED.contains(&signal) {
+                    // SAFETY: kill(2) on this process's own group.
+                    unsafe { libc::kill(0, signal) };
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+fn attach_pipe() {
     let Some(fd) = std::env::var(FD_VARIABLE)
         .ok()
         .and_then(|value| value.parse::<i32>().ok())
@@ -92,9 +186,10 @@ pub fn report_members(members: &[(i32, String)]) {
     send(&json!({ "members": members }));
 }
 
-/// Tells the anchor the run ended as the supervisor meant it to.
-pub fn finished() {
-    send(&json!({ "finished": true }));
+/// Tells the anchor the run ended as the supervisor meant it to, and with
+/// which exit status.
+pub fn finished(exit: i32) {
+    send(&json!({ "finished": true, "exit": exit }));
     *pipe().lock().unwrap() = None;
 }
 
@@ -104,6 +199,8 @@ pub fn finished() {
 #[derive(Default)]
 struct Heard {
     finished: bool,
+    /// The run's exit status, as the supervisor gave it.
+    exit: Option<i32>,
     /// Process id to start time, as last reported.
     members: BTreeMap<i32, String>,
 }
@@ -113,6 +210,9 @@ pub struct Run<'a> {
     pub paths: &'a Paths,
     pub name: &'a str,
     pub run_id: &'a str,
+    /// Whether the agent has a file scope (Landlock), which keeps it from
+    /// leaving its control group (D-60).
+    pub contained: bool,
 }
 
 fn become_subreaper() {
@@ -123,10 +223,40 @@ fn become_subreaper() {
     }
 }
 
-/// Starts the supervisor with `command` beneath this process, waits for it,
-/// and returns its exit status in shell convention. If it dies without
-/// finishing the run, fails the run closed first and returns 5.
-pub fn run(mut command: Command, run: &Run) -> io::Result<i32> {
+/// Starts the supervisor with `command` and waits for the run, returning
+/// its exit status in shell convention. With `KILLHOOK_SYSTEMD=1` and a
+/// reachable systemd user manager, the supervisor is the main process of a
+/// user service of its own (D-60); otherwise it runs beneath this process
+/// (D-59). Either way a supervisor that dies leaves the run failed closed,
+/// and this returns 5.
+pub fn run(command: Command, run: &Run) -> io::Result<i32> {
+    if std::env::var(SYSTEMD_VARIABLE).as_deref() == Ok("1") {
+        #[cfg(target_os = "linux")]
+        match service::user_manager() {
+            Ok(()) => {
+                if !run.contained {
+                    eprintln!(
+                        "violetfish: warning: an uncontained agent can leave the service's control group, and then outlives the run if the anchor and the supervisor die together (D-60)"
+                    );
+                }
+                return service::run(command, run);
+            }
+            Err(why) => eprintln!(
+                "violetfish: warning: {SYSTEMD_VARIABLE} is set, but {why}; this run uses the anchor (D-59) instead"
+            ),
+        }
+        #[cfg(not(target_os = "linux"))]
+        eprintln!(
+            "violetfish: warning: {SYSTEMD_VARIABLE} is set, but runs use systemd on Linux only; this run uses the anchor (D-59) instead"
+        );
+    }
+    run_beneath(command, run)
+}
+
+/// Starts the supervisor beneath this process, waits for it, and returns
+/// its exit status in shell convention. If it dies without finishing the
+/// run, fails the run closed first and returns 5.
+fn run_beneath(mut command: Command, run: &Run) -> io::Result<i32> {
     become_subreaper();
     for signal in IGNORED {
         // SAFETY: setting a signal to SIG_IGN is always safe.
@@ -169,6 +299,7 @@ pub fn run(mut command: Command, run: &Run) -> io::Result<i32> {
                 let mut heard = heard.lock().unwrap();
                 if message["finished"] == true {
                     heard.finished = true;
+                    heard.exit = message["exit"].as_i64().map(|exit| exit as i32);
                 } else if let Some(members) = message["members"].as_array() {
                     heard.members = members
                         .iter()
@@ -196,13 +327,14 @@ pub fn run(mut command: Command, run: &Run) -> io::Result<i32> {
     let _ = listener.join();
     let heard = heard.lock().unwrap();
     if heard.finished {
-        return Ok(if libc::WIFEXITED(status) {
+        // The status the supervisor gave, which is the one it exits with.
+        return Ok(heard.exit.unwrap_or(if libc::WIFEXITED(status) {
             libc::WEXITSTATUS(status)
         } else if libc::WIFSIGNALED(status) {
             128 + libc::WTERMSIG(status)
         } else {
             1
-        });
+        }));
     }
     let why = if libc::WIFSIGNALED(status) {
         format!(
@@ -212,7 +344,7 @@ pub fn run(mut command: Command, run: &Run) -> io::Result<i32> {
     } else {
         "the supervisor exited without ending the run".to_string()
     };
-    fail_closed(run, &heard.members, &why);
+    fail_closed(run, &heard.members, &why, true);
     Ok(5)
 }
 
@@ -247,10 +379,19 @@ fn reap() {
     }
 }
 
-fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str) {
+/// Latches the name, writes an order and a `severed` report issued by rule,
+/// and removes the lost supervisor's record and socket. With `stop`, the
+/// anchor first stops what it can find of the run, and tells the user;
+/// without, this is the service's stop command, and the run's processes are
+/// already gone (systemd killed its control group).
+fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool) {
     let issued_ms = now_ms();
     let id = names::new_record_id("o");
-    let reason = format!("{why}; the anchor stopped what it could find");
+    let reason = if stop {
+        format!("{why}; the anchor stopped what it could find")
+    } else {
+        format!("{why}; systemd killed the run's control group")
+    };
     // Latched first, so nothing starts under the name again unseen.
     let _ = latch::set(
         run.paths,
@@ -281,6 +422,9 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str) {
     let mut stopped: Vec<i32> = Vec::new();
     let deadline = Instant::now() + KILL_WINDOW;
     let left = loop {
+        if !stop {
+            break Vec::new();
+        }
         let live = remaining(members);
         if live.is_empty() || Instant::now() >= deadline {
             break live;
@@ -325,13 +469,21 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str) {
             "residual": left.iter().map(|p| item(p.pid, "residual")).collect::<Vec<_>>(),
             // Never "killed": without the supervisor nothing can confirm it.
             "result": "severed",
-            "reported_by": format!("anchor@pid:{}", std::process::id()),
+            "reported_by": format!(
+                "{}@pid:{}",
+                if stop { "anchor" } else { "stop-command" },
+                std::process::id()
+            ),
             "reported_at": now_rfc3339(),
         }),
     );
     // The run's record and socket belong to a supervisor that is gone.
     let _ = std::fs::remove_file(run.paths.run_record(run.run_id));
     let _ = std::fs::remove_file(run.paths.run_socket(run.run_id));
+    if !stop {
+        // The anchor, if it lives, tells the user.
+        return;
+    }
     eprintln!(
         "killhook: {} lost its supervisor: {why}. {} process(es) stopped, {} left; the name is latched as killed (order {id}). Reset it with: violetfish killhook reset {} --reason <text>",
         run.name,
@@ -339,4 +491,291 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str) {
         left.len(),
         run.name
     );
+}
+
+/// The service's stop command under systemd (D-60), run by the user manager
+/// after the supervisor's process has exited and its control group has been
+/// killed. A supervisor that ended the run as meant removed its live marker
+/// first, so a marker still present means the supervisor was lost: the name
+/// is latched as killed and the loss recorded, here, by whoever removes the
+/// marker, so once. This holds even if the anchor died with the supervisor.
+pub fn lost(paths: &Paths, name: &str, run_id: &str) {
+    if std::fs::remove_file(live_marker(paths, run_id)).is_err() {
+        return;
+    }
+    let run = Run {
+        paths,
+        name,
+        run_id,
+        contained: true,
+    };
+    fail_closed(
+        &run,
+        &BTreeMap::new(),
+        "the supervisor's service stopped before the run ended",
+        false,
+    );
+}
+
+/// The supervisor as the main process of a systemd user service of its
+/// own (D-60), with `KillMode=control-group` and `Restart=no`: when it
+/// exits, however it exits, the user manager kills every process left in
+/// the service's control group.
+#[cfg(target_os = "linux")]
+mod service {
+    use super::*;
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    /// How long the supervisor has to reach the anchor once its service
+    /// starts.
+    const CONNECT_WITHIN: Duration = Duration::from_secs(30);
+
+    /// Whether a user manager can take a service now.
+    pub fn user_manager() -> Result<(), String> {
+        let output = Command::new("systemctl")
+            .args(["--user", "is-system-running"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| format!("systemctl cannot be run ({e})"))?;
+        match String::from_utf8_lossy(&output.stdout).trim() {
+            "running" | "degraded" => Ok(()),
+            "" => Err("no systemd user manager is reachable".to_string()),
+            state => Err(format!("the systemd user manager is {state}")),
+        }
+    }
+
+    /// One argument of a command line in a unit property, quoted as systemd
+    /// reads it.
+    fn quoted(arg: &str) -> String {
+        if !arg.is_empty()
+            && arg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/._-=:,+@".contains(c))
+        {
+            return arg.to_string();
+        }
+        format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+
+    static SIGNALS: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" fn on_signal(signal: libc::c_int) {
+        let fd = SIGNALS.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let byte = signal as u8;
+            // SAFETY: write(2) is async-signal-safe; one byte from a local.
+            unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+        }
+    }
+
+    /// Whether the process at the other end of `stream` is this user's and
+    /// runs in `unit`: only the run's own supervisor is given its
+    /// environment.
+    fn in_unit(stream: &UnixStream, unit: &str) -> bool {
+        // SAFETY: getsockopt fills a ucred of the size given.
+        let peer = unsafe {
+            let mut cred: libc::ucred = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let got = libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast(),
+                &mut len,
+            );
+            (got == 0 && cred.uid == libc::getuid()).then_some(cred.pid)
+        };
+        let suffix = format!("/{unit}");
+        peer.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok())
+            .is_some_and(|cgroup| cgroup.lines().any(|line| line.ends_with(&suffix)))
+    }
+
+    fn stop(unit: &str) {
+        let _ = Command::new("systemctl")
+            .args(["--user", "kill", "--signal=SIGKILL", unit])
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    /// Waits until the user manager has finished with `unit`, its stop
+    /// command included.
+    fn settled(unit: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let state = Command::new("systemctl")
+                .args(["--user", "is-active", unit])
+                .stderr(Stdio::null())
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            if !matches!(
+                state.as_str(),
+                "active" | "activating" | "deactivating" | "reloading"
+            ) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub fn run(command: Command, run: &Run) -> io::Result<i32> {
+        let unit = format!("killhook-{}.service", run.run_id);
+        let path = run.paths.sock.join(format!("{}.anchor", run.run_id));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path)?;
+        let result = serve(command, run, &unit, &path, &listener);
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    fn serve(
+        command: Command,
+        run: &Run,
+        unit: &str,
+        path: &Path,
+        listener: &UnixListener,
+    ) -> io::Result<i32> {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        // The run's whole environment goes over the socket, never into the
+        // service's definition, which the user manager writes to disk and
+        // shows to any process of the user.
+        let env: serde_json::Map<String, Value> = command
+            .get_envs()
+            .filter_map(|(name, value)| {
+                Some((name.to_str()?.to_string(), Value::from(value?.to_str()?)))
+            })
+            .collect();
+        let me = std::env::current_exe()?;
+        let hook: Vec<String> = [
+            me.to_string_lossy().as_ref(),
+            "__lost",
+            "--state-dir",
+            run.paths.state.to_string_lossy().as_ref(),
+            "--sock-dir",
+            run.paths.sock.to_string_lossy().as_ref(),
+            "--name",
+            run.name,
+            "--run-id",
+            run.run_id,
+        ]
+        .iter()
+        .map(|arg| quoted(arg))
+        .collect();
+        let mut service = Command::new("systemd-run");
+        service
+            .args(["--user", "--quiet", "--wait", "--collect"])
+            // A terminal of its own, relayed, when this one has a terminal;
+            // the same descriptors otherwise.
+            .args(["--pty", "--pipe"])
+            .arg("--expand-environment=no")
+            // This directory, if it still exists when a command starts: the
+            // stop command must run even after the workspace is removed.
+            .arg("-p")
+            .arg(format!(
+                "WorkingDirectory=-{}",
+                std::env::current_dir()?.display()
+            ))
+            .arg(format!("--unit={unit}"))
+            .args(["-p", "KillMode=control-group", "-p", "Restart=no"])
+            .arg("-p")
+            .arg(format!("ExecStopPost=:{}", hook.join(" ")))
+            .arg("-E")
+            .arg(format!("{SOCKET_VARIABLE}={}", path.display()))
+            .arg("--")
+            .arg(command.get_program())
+            .args(command.get_args());
+
+        // The terminal's signals reach this process, not the service: they
+        // are passed on to the supervisor, which gives them to the run as
+        // the terminal would have. SIGTERM to this process stays ignored.
+        let mut ends = [0i32; 2];
+        // SAFETY: `ends` has room for the two descriptors.
+        if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: pipe2() just returned these two descriptors, owned here.
+        let (signals_in, signals_out) =
+            unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        // Kept open for the life of this process, so the handler never
+        // writes to a descriptor reused for something else.
+        SIGNALS.store(signals_out.into_raw_fd(), Ordering::Relaxed);
+        // SAFETY: setting dispositions; the handler only writes one byte.
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            for signal in FORWARDED {
+                libc::signal(signal, on_signal as *const () as libc::sighandler_t);
+            }
+        }
+
+        let mut child = service.spawn()?;
+        let deadline = Instant::now() + CONNECT_WITHIN;
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) if in_unit(&stream, unit) => break stream,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+            // The service ended before its supervisor reached this point: the
+            // agent never started, and systemd-run has said why.
+            if let Some(status) = child.try_wait()? {
+                return Ok(status.code().unwrap_or(1));
+            }
+            if Instant::now() >= deadline {
+                stop(unit);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("the supervisor did not start in {unit}"),
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        stream.set_nonblocking(false)?;
+        let writer = Arc::new(Mutex::new(stream.try_clone()?));
+        writeln!(writer.lock().unwrap(), "{}", json!({ "env": env }))?;
+
+        {
+            let writer = Arc::clone(&writer);
+            thread::spawn(move || {
+                let mut signals = File::from(signals_in);
+                let mut byte = [0u8; 1];
+                while let Ok(1) = io::Read::read(&mut signals, &mut byte) {
+                    let _ = writeln!(writer.lock().unwrap(), "{}", json!({ "signal": byte[0] }));
+                }
+            });
+        }
+
+        // The run lasts as long as the supervisor holds its end.
+        let mut heard = Heard::default();
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { break };
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if message["finished"] == true {
+                heard.finished = true;
+                heard.exit = message["exit"].as_i64().map(|exit| exit as i32);
+            }
+        }
+        let status = child.wait()?;
+        settled(unit);
+        if heard.finished {
+            return Ok(heard.exit.or(status.code()).unwrap_or(1));
+        }
+        // The supervisor was lost. The user manager has killed the service's
+        // control group, and its stop command has latched the name.
+        eprintln!(
+            "killhook: {} lost its supervisor; systemd killed its service {unit}, and the name is latched as killed. Reset it with: violetfish killhook reset {} --reason <text>",
+            run.name, run.name
+        );
+        Ok(5)
+    }
 }

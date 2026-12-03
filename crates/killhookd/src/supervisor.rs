@@ -1015,14 +1015,29 @@ fn reap_children(window: Duration) {
     }
 }
 
-/// Runs the supervisor. Returns the exit status to use.
 /// Supervises one run and returns the agent's exit status. When started by
 /// an anchor (D-59), tells it on every way out that the run ended as meant;
-/// only a supervisor that dies leaves it untold.
+/// only a supervisor that dies leaves it untold. In a systemd service
+/// (D-60) a live marker stands for the run until then, which is how the
+/// service's stop command tells a lost supervisor from a finished run.
 pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     crate::anchor::attach();
-    let exit = supervise_run(paths, spec);
-    crate::anchor::finished();
+    let live = crate::anchor::live_marker(&paths, &spec.run_id);
+    let marked = !crate::anchor::in_service()
+        || paths
+            .ensure()
+            .and_then(|()| fs::write(&live, b""))
+            .map_err(|e| eprintln!("killhookd: cannot mark the run as live: {e}"))
+            .is_ok();
+    let record = paths.run_record(&spec.run_id);
+    let exit = if marked {
+        supervise_run(paths, spec)
+    } else {
+        1
+    };
+    let _ = fs::remove_file(record);
+    let _ = fs::remove_file(&live);
+    crate::anchor::finished(exit);
     exit
 }
 

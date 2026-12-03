@@ -111,6 +111,9 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | L-01 | Kill the daemon while a run is active | The run is held or killed as configured |
 | L-02 | Kill the supervisor with SIGKILL while an agent with three processes, one in a new session, is running (`m7.rs`), in both tracking modes | Nothing the agent started survives; the name is latched as killed; the log holds an order and a `severed` report, both issued by rule `supervisor-lost` |
 | L-03 | The anchor changes nothing else: Ctrl-C to the foreground group, SIGTERM to `vf`, an agent killed by SIGTERM, an agent that reads a line from its terminal under `script` (`m7.rs`) | 130, the agent's own status, 143, and the line is read; no latch and no `severed` report |
+| L-04 | With `KILLHOOK_SYSTEMD=1` (`m8.rs`): the supervisor's control group; `vf` and the supervisor killed together with SIGKILL while the agent has three processes, one in a new session | The supervisor is in `killhook-<run id>.service`; nothing of the agent survives; the name is latched; one order and one `severed` report, issued by rule `supervisor-lost` |
+| L-05 | With `KILLHOOK_SYSTEMD=1`: a run given `--env` and `--key-env` variables; then a run with no user manager reachable; then an `--observed` run | No value in the service's definition or in `systemctl show`, and the agent has the variable and the placeholder; the anchor is used with a warning and the agent's status returned; a warning that the agent can leave the service |
+| L-06 | The whole suite with `KILLHOOK_SYSTEMD=1`, in both tracking modes, on Aroora and in a CI job | Passes; nothing left running, no unit left loaded |
 
 ## Incident-replay suite (T1)
 

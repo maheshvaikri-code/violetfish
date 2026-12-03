@@ -117,6 +117,7 @@ Keys live under the state directory, which a contained agent cannot reach.
 | `KILLHOOK_STATE_DIR` | Where state, sockets, keys and the audit log are kept |
 | `KILLHOOK_HOMES_DIR` | Where the private homes of contained agents are kept |
 | `KILLHOOK_TRACKING` | `observed` makes the supervisor track processes by watching the process table, as it must on macOS. For testing that path on Linux |
+| `KILLHOOK_SYSTEMD` | `1` runs the supervisor as a systemd user service of its own, on Linux, so that a contained run is stopped even if `vf` and the supervisor are killed together (D-60). Without a reachable user manager the run uses the default anchor and says so |
 | `KILLHOOKD_BIN` | The supervisor binary to use. `self` selects the one built into `violetfish`. Unset, a `killhookd` beside `violetfish` is used if present, else the built-in one. A separate `killhookd` must report the same build as `violetfish --version`, or the run is refused naming both builds (D-55) |
 
 ## report

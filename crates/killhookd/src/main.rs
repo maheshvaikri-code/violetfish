@@ -18,13 +18,18 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Some("supervise") => match parse_args(&args[1..]) {
-            Ok((paths, spec)) => ExitCode::from(supervise(paths, spec).clamp(0, 255) as u8),
-            Err(message) => {
-                eprintln!("killhookd: {message}");
-                ExitCode::from(2)
+        Some("supervise") => {
+            // The run's environment may come from the anchor (D-60), and the
+            // arguments are read against it.
+            killhookd::anchor::attach();
+            match parse_args(&args[1..]) {
+                Ok((paths, spec)) => ExitCode::from(supervise(paths, spec).clamp(0, 255) as u8),
+                Err(message) => {
+                    eprintln!("killhookd: {message}");
+                    ExitCode::from(2)
+                }
             }
-        },
+        }
         _ => {
             eprintln!("killhookd: start runs with `violetfish killhook run -- <command>`.");
             ExitCode::from(2)
