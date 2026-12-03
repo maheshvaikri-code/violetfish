@@ -136,6 +136,10 @@ Expect the same pattern for anything installed under your home directory, and fo
 | No custom certificate authority | On a network that inspects TLS, the proxy cannot reach providers | Small; not built |
 | Budget is per run and fixed at start | No way to raise it on a held run; no budget across runs or per child | Later |
 | HTTP/1.1 only, one request per connection | Works with the common SDKs; slower than a pooled connection | Later |
+| Hosted agents are not covered | An agent that runs at another party has no local process for a supervisor to stop. KillHook's answer is that party acting on the order, or revoking the agent's grants; this implementation has neither | Not in 0.1 |
+| Several agents in one server process | A supervisor stops processes, so a kill stops every agent in that process. Stopping one of them needs a stop point inside that runtime | Not in 0.1 |
+| Agents spread over several machines | One supervisor covers one run on one machine. Parts of an agent elsewhere are not tracked | Not in 0.1 |
+| The model proxy speaks only two interfaces | Anthropic's and OpenAI's. An agent using another provider's interface is not metered, and gets no held key | Later |
 
 ## Sandbox escape through local services, found 2 December 2026
 
