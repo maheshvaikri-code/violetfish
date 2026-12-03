@@ -417,13 +417,13 @@ pub fn macos_profile(scope: &FileScope) -> String {
     macos_profile_for(scope, None)
 }
 
-/// UNIX sockets a contained agent on macOS may connect to: the name
-/// resolver and the system log. Everything else that listens on one (the
+/// UNIX sockets a contained agent on macOS may connect to, besides its own
+/// run's supervisor socket: only the name resolver, without which every
+/// lookup by host name fails. Everything else that listens on one (the
 /// user's launchd services, a container daemon, an SSH agent) could act for
-/// the agent outside the sandbox.
-// EXPERIMENT (item I, round five): no UNIX socket allowed, to see which
-// ones a tool or a test needs. Not for merging.
-const MACOS_UNIX_SOCKETS: [&str; 0] = [];
+/// the agent outside the sandbox. Shown by experiment on the macos-latest CI
+/// job; see the item I pull request.
+const MACOS_UNIX_SOCKETS: [&str; 1] = ["/private/var/run/mDNSResponder"];
 
 /// Mach services a contained agent on macOS may look up. Each is here
 /// because a tool failed without it on the macos-latest CI job, as the
@@ -461,7 +461,7 @@ pub fn macos_profile_for(scope: &FileScope, own_socket: Option<&Path>) -> String
         let sockets: Vec<String> = MACOS_UNIX_SOCKETS
             .iter()
             .map(PathBuf::from)
-            .chain(own_socket.filter(|_| false).map(Path::to_path_buf))
+            .chain(own_socket.map(Path::to_path_buf))
             .map(|path| {
                 format!(
                     "(require-not (remote unix-socket (path-literal {})))",
@@ -662,7 +662,7 @@ mod tests {
         let profile = macos_profile_for(&scope, Some(socket));
         // UNIX sockets: denied unless named, the run's own one included.
         assert!(profile.contains(
-            r#"(deny network-outbound (require-all (remote unix-socket (path-regex #"^/")) (require-not (remote unix-socket (path-literal "/private/var/run/mDNSResponder"))) (require-not (remote unix-socket (path-literal "/private/var/run/syslog"))) (require-not (remote unix-socket (path-literal "/nonexistent/sock/r-1.sock")))))"#
+            r#"(deny network-outbound (require-all (remote unix-socket (path-regex #"^/")) (require-not (remote unix-socket (path-literal "/private/var/run/mDNSResponder"))) (require-not (remote unix-socket (path-literal "/nonexistent/sock/r-1.sock")))))"#
         ), "{profile}");
         // Mach services: denied unless named; nothing that starts programs.
         assert!(
