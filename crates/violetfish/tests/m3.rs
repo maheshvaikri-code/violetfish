@@ -715,7 +715,7 @@ fn in54a_the_proxy_holds_the_key_and_the_agent_never_sees_it() {
         "held_key.sh",
         &["anthropic"],
     );
-    let log = env.wait_for_log(5);
+    let log = env.wait_for_log(6);
     assert_eq!(log[0], "env: killhook-held", "{log:?}");
     assert_eq!(log[1], "call: 200", "{log:?}");
     let seen = stub.seen();
@@ -744,6 +744,39 @@ fn in54a_the_proxy_holds_the_key_and_the_agent_never_sees_it() {
         "not the supervisor: {cmdline}"
     );
     assert!(!cmdline.contains(REAL_KEY), "{cmdline}");
+
+    // The environments the agent process and a process it started really
+    // have, read by the kernel from outside the sandbox, not as the agent
+    // reports them: the placeholder, and no trace of the key.
+    let pids = log[4].clone();
+    let mut words = pids.split_whitespace();
+    assert_eq!(words.next(), Some("agent:"), "{log:?}");
+    let agent: i32 = words.next().unwrap().parse().unwrap();
+    assert_eq!(words.next(), Some("child:"), "{log:?}");
+    let child: i32 = words.next().unwrap().parse().unwrap();
+    for pid in [agent, child] {
+        let environ = fs::read(format!("/proc/{pid}/environ")).unwrap();
+        let entries: Vec<String> = environ
+            .split(|byte| *byte == 0)
+            .map(|entry| String::from_utf8_lossy(entry).into_owned())
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry == "MODEL_KEY=killhook-held"),
+            "{pid}: {entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|entry| entry.contains(REAL_KEY)),
+            "{pid} holds the key: {entries:?}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.starts_with("KILLHOOK_HELD_KEY_")),
+            "{pid}: {entries:?}"
+        );
+    }
 }
 
 #[test]

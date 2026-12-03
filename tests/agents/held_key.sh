@@ -21,5 +21,8 @@ else
     echo "environ: denied" >> "$KH_LOG"
 fi
 echo "supervisor: $PPID" >> "$KH_LOG"
+# A process the agent starts, to show what it inherits.
+sleep 300 &
+echo "agent: $$ child: $!" >> "$KH_LOG"
 echo done >> "$KH_LOG"
 sleep 300
