@@ -397,12 +397,19 @@ fn a_flood_from_another_run_costs_its_supervisor_no_process_table_reads() {
         &[socket.to_str().unwrap()],
     );
     let log = wait_for_probe(&env);
-    assert_eq!(log[1], "holding 200", "{log:?}");
+    // The prowler opens up to 200; macOS's default limit of 256 open files
+    // stops it sooner. A hundred is a flood either way.
+    let held: usize = log[1]
+        .strip_prefix("holding ")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{log:?}"));
+    assert!(held >= 100, "{log:?}");
     let during = reads() - before;
     // Only the test's own two status requests may read the table.
     assert!(
         during <= 4,
-        "{during} process-table reads for 201 connections from another run"
+        "{during} process-table reads for {} connections from another run",
+        held + 1
     );
     assert!(env
         .killhook(&["kill", &target, "--reason", "done"])
