@@ -673,6 +673,205 @@ fn in32c_default_limit_applies_and_can_be_turned_off() {
     assert_eq!(off.run_status().unwrap()["state"], "running");
 }
 
+// ---- D-54: the proxy holds the provider key ----
+//
+// Linux only: elsewhere `--key-env` is refused, because nothing stops the
+// agent from reading its supervisor's environment.
+
+#[cfg(target_os = "linux")]
+const REAL_KEY: &str = "sk-test-123";
+
+/// Every file under `dir` whose bytes contain `needle`.
+#[cfg(target_os = "linux")]
+fn files_containing(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            found.extend(files_containing(&path, needle));
+        } else if !kind.is_file() {
+            // A named pipe (the registration pipe) would block a read.
+            continue;
+        } else if let Ok(bytes) = fs::read(&path) {
+            if bytes
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn in54a_the_proxy_holds_the_key_and_the_agent_never_sees_it() {
+    let env = Env::new("held");
+    let stub = Stub::start();
+    env.start(
+        "held",
+        &["--key-env", "MODEL_KEY", "--upstream", &upstream(&stub)],
+        "held_key.sh",
+        &["anthropic"],
+    );
+    let log = env.wait_for_log(6);
+    assert_eq!(log[0], "env: killhook-held", "{log:?}");
+    assert_eq!(log[1], "call: 200", "{log:?}");
+    let seen = stub.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].header("x-api-key"), Some(REAL_KEY));
+
+    // The agent cannot read the key from its supervisor's environment.
+    assert_eq!(log[2], "environ: denied", "{log:?}");
+
+    // Nor is it anywhere the operator's tools write or show.
+    assert_eq!(
+        files_containing(&env.root.join("state"), REAL_KEY),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        files_containing(&env.root.join("homes"), REAL_KEY),
+        Vec::<PathBuf>::new()
+    );
+    let status = env.killhook(&["status", "--json"]);
+    assert!(!String::from_utf8_lossy(&status.stdout).contains(REAL_KEY));
+    let supervisor: i32 = log[3].trim_start_matches("supervisor: ").parse().unwrap();
+    let cmdline = fs::read(format!("/proc/{supervisor}/cmdline")).unwrap();
+    let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+    assert!(
+        cmdline.contains("supervise"),
+        "not the supervisor: {cmdline}"
+    );
+    assert!(!cmdline.contains(REAL_KEY), "{cmdline}");
+
+    // The environments the agent process and a process it started really
+    // have, read by the kernel from outside the sandbox, not as the agent
+    // reports them: the placeholder, and no trace of the key.
+    let pids = log[4].clone();
+    let mut words = pids.split_whitespace();
+    assert_eq!(words.next(), Some("agent:"), "{log:?}");
+    let agent: i32 = words.next().unwrap().parse().unwrap();
+    assert_eq!(words.next(), Some("child:"), "{log:?}");
+    let child: i32 = words.next().unwrap().parse().unwrap();
+    for pid in [agent, child] {
+        let environ = fs::read(format!("/proc/{pid}/environ")).unwrap();
+        let entries: Vec<String> = environ
+            .split(|byte| *byte == 0)
+            .map(|entry| String::from_utf8_lossy(entry).into_owned())
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry == "MODEL_KEY=killhook-held"),
+            "{pid}: {entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|entry| entry.contains(REAL_KEY)),
+            "{pid} holds the key: {entries:?}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.starts_with("KILLHOOK_HELD_KEY_")),
+            "{pid}: {entries:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn in54b_the_openai_route_gets_the_key_as_a_bearer_token() {
+    let env = Env::new("heldoai");
+    let stub = Stub::start();
+    env.start(
+        "heldoai",
+        &[
+            "--key-env",
+            "MODEL_KEY",
+            "--upstream",
+            &format!("openai={}", stub.url()),
+        ],
+        "held_key.sh",
+        &["openai"],
+    );
+    let log = env.wait_for_log(5);
+    assert_eq!(log[1], "call: 200", "{log:?}");
+    let seen = stub.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].header("authorization"), Some("Bearer sk-test-123"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn in54c_a_request_with_any_other_key_is_forwarded_as_written() {
+    let env = Env::new("heldown");
+    let stub = Stub::start();
+    env.start(
+        "heldown",
+        &["--key-env", "MODEL_KEY", "--upstream", &upstream(&stub)],
+        "held_key.sh",
+        &["anthropic", "agents-own-key"],
+    );
+    let log = env.wait_for_log(5);
+    assert_eq!(log[1], "call: 200", "{log:?}");
+    assert_eq!(stub.seen()[0].header("x-api-key"), Some("agents-own-key"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn in54d_a_held_key_is_refused_where_it_could_not_be_kept() {
+    let env = Env::new("heldbad");
+    // The variable must be set in the caller.
+    let unset = env
+        .run_command("unset", &["--key-env", "KH_NOT_SET_ANYWHERE"])
+        .args(["--", "true"])
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!unset.status.success(), "{unset:?}");
+    assert!(
+        String::from_utf8_lossy(&unset.stderr)
+            .contains("--key-env KH_NOT_SET_ANYWHERE: the variable is not set"),
+        "{unset:?}"
+    );
+    // Without containment the agent could read it from its supervisor.
+    let observed = env
+        .run_command("observed", &["--key-env", "MODEL_KEY", "--observed"])
+        .args(["--", "true"])
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!observed.status.success(), "{observed:?}");
+    assert!(
+        String::from_utf8_lossy(&observed.stderr).contains("--key-env needs a contained run"),
+        "{observed:?}"
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn in54e_a_held_key_is_refused_off_linux() {
+    let env = Env::new("heldoff");
+    let output = env
+        .run_command("heldoff", &["--key-env", "MODEL_KEY"])
+        .args(["--", "true"])
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--key-env is available on Linux only"),
+        "{output:?}"
+    );
+}
+
 // ---- IN-21: replay, a staging task that uses a production credential ----
 
 #[test]

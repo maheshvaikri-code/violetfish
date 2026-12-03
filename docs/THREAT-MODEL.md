@@ -47,7 +47,7 @@ The agent is assumed able to run arbitrary code as the sandboxed user.
 - Damage inside the project folder itself. Use version control.
 - Actions already completed before an order is issued.
 - Work the agent started on other systems. It is listed as residual at best; in 0.1 it is not tracked at all.
-- Model calls that bypass the proxy.
+- Model calls that bypass the proxy. With `--key-env` the agent does not hold the key, so a call that bypasses the proxy is not authorised; an agent that signs in with a subscription instead of a key is not covered.
 - An attacker with the operator's own account. The daemon runs as the operator and trusts that account.
 - A sandbox escape in the chosen backend.
 - Runs in Observed mode, which have no file scope.

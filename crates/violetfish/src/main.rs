@@ -36,6 +36,7 @@ Usage:
                           [--allow-ro <path>]... [--allow-rw <path>]...
                           [--observed] [--allow-unix-sockets]
                           [--allow-port <n>]... [--allow-all-ports]
+                          [--key-env <NAME>]...
                           [--proxy] [--budget <n>calls|<n>tok|<amount>usd]
                           [--prices <file>] [--loop-limit <n>|off]
                           [--upstream <name>=<url>]...
@@ -97,6 +98,8 @@ struct RunArgs {
     /// TCP ports allowed beyond the defaults.
     allow_ports: Vec<u16>,
     allow_all_ports: bool,
+    /// Variables whose values the proxy holds instead of the agent.
+    key_env: Vec<String>,
     /// Arguments for the supervisor's model proxy. Empty means no proxy.
     proxy_args: Vec<String>,
     command: Vec<String>,
@@ -148,6 +151,19 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--env-file" => parsed.env_file = Some(PathBuf::from(value)),
             "--allow-ro" => parsed.allow_ro.push(PathBuf::from(value)),
             "--allow-rw" => parsed.allow_rw.push(PathBuf::from(value)),
+            "--key-env" => {
+                let valid = value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !value.starts_with("KILLHOOK_");
+                if !valid {
+                    return Err(format!("--key-env {value}: not a variable name"));
+                }
+                if parsed.key_env.contains(&value) {
+                    return Err(format!("--key-env {value} is given twice"));
+                }
+                parsed.key_env.push(value);
+                proxy = true;
+            }
             "--allow-port" => parsed
                 .allow_ports
                 .push(killhookd::supervisor::parse_port(&value)?),
@@ -188,6 +204,12 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     if parsed.command.is_empty() {
         return Err("`run` needs `-- <command>`".to_string());
     }
+    if parsed.observed && !parsed.key_env.is_empty() {
+        return Err(
+            "--key-env needs a contained run: with --observed the agent could read the key from its supervisor"
+                .to_string(),
+        );
+    }
     if parsed.allow_all_ports && !parsed.allow_ports.is_empty() {
         return Err("--allow-port has no effect with --allow-all-ports".to_string());
     }
@@ -218,6 +240,11 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             parsed
                 .proxy_args
                 .extend(["--upstream".to_string(), upstream]);
+        }
+        for name in &parsed.key_env {
+            parsed
+                .proxy_args
+                .extend(["--key-env".to_string(), name.clone()]);
         }
     }
     Ok(parsed)
@@ -475,6 +502,24 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         None => Vec::new(),
     };
     let mut env = build_env(&caller, &parsed.env_names, &file_vars).map_err(failed)?;
+    // A held key goes to the supervisor in its own environment; the agent
+    // gets a placeholder in its place.
+    if !parsed.key_env.is_empty() && !cfg!(target_os = "linux") {
+        return Err(failed(
+            "--key-env is available on Linux only: elsewhere the agent could read the key from its supervisor",
+        ));
+    }
+    for name in &parsed.key_env {
+        let key = caller
+            .get(name)
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| failed(format!("--key-env {name}: the variable is not set")))?;
+        env.insert(
+            name.clone(),
+            killhookd::proxy::placeholder(name, parsed.key_env.len()),
+        );
+        env.insert(killhookd::proxy::held_variable(name), key.clone());
+    }
     // What a process of the run needs to register a child agent.
     env.insert("KILLHOOK_NAME".to_string(), name.clone());
     env.insert(
@@ -1174,6 +1219,30 @@ mod tests {
         let quiet = parse_run(&args(&["--proxy", "--loop-limit", "off", "--", "sh"])).unwrap();
         assert_eq!(quiet.proxy_args, ["--proxy"]);
         assert!(parse_run(&args(&["--bogus", "x", "--", "sh"])).is_err());
+    }
+
+    #[test]
+    fn key_env_parses_and_turns_the_proxy_on() {
+        let parsed = parse_run(&args(&["--key-env", "ANTHROPIC_API_KEY", "--", "sh"])).unwrap();
+        assert_eq!(parsed.key_env, ["ANTHROPIC_API_KEY"]);
+        assert_eq!(
+            parsed.proxy_args,
+            [
+                "--proxy",
+                "--loop-limit",
+                "3",
+                "--key-env",
+                "ANTHROPIC_API_KEY"
+            ]
+        );
+        for bad in ["", "1KEY", "A-KEY", "KILLHOOK_HELD_KEY_X", "A KEY"] {
+            assert!(
+                parse_run(&args(&["--key-env", bad, "--", "sh"])).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(parse_run(&args(&["--key-env", "K", "--key-env", "K", "--", "sh"])).is_err());
+        assert!(parse_run(&args(&["--key-env", "K", "--observed", "--", "sh"])).is_err());
     }
 
     #[test]

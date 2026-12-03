@@ -6,10 +6,13 @@
 //! that fails either check is answered locally, never reaches the provider,
 //! and trips a hold on the run.
 //!
-//! The proxy stores no keys: the agent's own authorisation header is passed
-//! through. An agent that does not use the base-URL variables is not metered.
+//! By default the proxy stores no keys: the agent's own authorisation header
+//! is passed through. With `--key-env` the proxy holds the key instead: the
+//! agent gets a placeholder, and the proxy puts the key in on the way out
+//! (D-54). An agent that does not use the base-URL variables is not metered.
 
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -135,6 +138,63 @@ pub fn parse_upstream(text: &str) -> Result<(String, String), String> {
     Ok((name.to_string(), url.trim_end_matches('/').to_string()))
 }
 
+/// What an agent is given in place of a key the proxy holds.
+pub const HELD_PLACEHOLDER: &str = "killhook-held";
+
+/// The placeholder for the held key in variable `name`, when `count` keys
+/// are held. One key needs no name; several do, so the proxy knows which
+/// key a request asks for.
+pub fn placeholder(name: &str, count: usize) -> String {
+    if count <= 1 {
+        HELD_PLACEHOLDER.to_string()
+    } else {
+        format!("{HELD_PLACEHOLDER}-{name}")
+    }
+}
+
+/// The variable that carries a held key from the command to the
+/// supervisor, in the supervisor's environment, never on its command line.
+/// The supervisor does not pass it on to the agent.
+pub fn held_variable(name: &str) -> String {
+    format!("KILLHOOK_HELD_KEY_{name}")
+}
+
+/// A provider key the proxy holds for the agent.
+#[derive(Clone)]
+pub struct HeldKey {
+    placeholder: String,
+    key: String,
+}
+
+impl HeldKey {
+    pub fn new(placeholder: String, key: String) -> HeldKey {
+        HeldKey { placeholder, key }
+    }
+}
+
+/// Never prints the key, so it cannot reach a log or an error message.
+impl std::fmt::Debug for HeldKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HeldKey({} => <held>)", self.placeholder)
+    }
+}
+
+/// The value to send upstream for one request header: the held key where
+/// the agent sent its placeholder in the header its provider reads the key
+/// from, otherwise the header as the agent wrote it.
+fn held_value<'a>(held: &'a [HeldKey], route: &str, name: &str, value: &'a str) -> Cow<'a, str> {
+    let find = |token: &str| held.iter().find(|h| h.placeholder == token);
+    let replaced = match (route, name) {
+        ("anthropic", "x-api-key") => find(value).map(|h| Cow::Borrowed(h.key.as_str())),
+        ("openai", "authorization") => value
+            .strip_prefix("Bearer ")
+            .and_then(find)
+            .map(|h| Cow::Owned(format!("Bearer {}", h.key))),
+        _ => None,
+    };
+    replaced.unwrap_or(Cow::Borrowed(value))
+}
+
 /// What the operator asked of the proxy for one run.
 #[derive(Debug, Clone, Default)]
 pub struct Config {
@@ -143,6 +203,8 @@ pub struct Config {
     pub budget: Option<Budget>,
     pub prices: Vec<Price>,
     pub loop_limit: Option<u32>,
+    /// Keys the proxy holds, put in for the agent's placeholder.
+    pub held_keys: Vec<HeldKey>,
 }
 
 impl Config {
@@ -722,7 +784,8 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
                 "host" | "content-length" | "accept-encoding" | "expect"
             );
         if !skip {
-            builder = builder.header(name, value);
+            let value = held_value(&state.config.held_keys, route, name, value);
+            builder = builder.header(name, value.as_ref());
         }
     }
     // Ask for an uncompressed answer so that usage can be read from it.
@@ -814,6 +877,60 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_key_replaces_only_its_placeholder_in_the_providers_header() {
+        let held = [HeldKey::new("killhook-held".into(), "sk-real".into())];
+        let value = |route, name, value| held_value(&held, route, name, value).into_owned();
+        assert_eq!(value("anthropic", "x-api-key", "killhook-held"), "sk-real");
+        assert_eq!(
+            value("openai", "authorization", "Bearer killhook-held"),
+            "Bearer sk-real"
+        );
+        // Any other value, header or route is passed on as written.
+        assert_eq!(value("anthropic", "x-api-key", "sk-own"), "sk-own");
+        assert_eq!(
+            value("anthropic", "authorization", "Bearer killhook-held"),
+            "Bearer killhook-held"
+        );
+        assert_eq!(
+            value("openai", "x-api-key", "killhook-held"),
+            "killhook-held"
+        );
+        assert_eq!(
+            value("custom", "x-api-key", "killhook-held"),
+            "killhook-held"
+        );
+        assert_eq!(
+            value("openai", "authorization", "killhook-held"),
+            "killhook-held"
+        );
+    }
+
+    #[test]
+    fn several_held_keys_each_have_their_own_placeholder() {
+        assert_eq!(placeholder("A_KEY", 1), "killhook-held");
+        assert_eq!(placeholder("A_KEY", 2), "killhook-held-A_KEY");
+        let held = [
+            HeldKey::new(placeholder("A_KEY", 2), "sk-a".into()),
+            HeldKey::new(placeholder("B_KEY", 2), "sk-b".into()),
+        ];
+        assert_eq!(
+            held_value(&held, "anthropic", "x-api-key", "killhook-held-B_KEY"),
+            "sk-b"
+        );
+    }
+
+    #[test]
+    fn a_held_key_is_never_printed() {
+        let config = Config {
+            held_keys: vec![HeldKey::new("killhook-held".into(), "sk-secret-9".into())],
+            ..Config::default()
+        };
+        let printed = format!("{config:?}");
+        assert!(!printed.contains("sk-secret-9"), "{printed}");
+        assert!(printed.contains("<held>"), "{printed}");
+    }
 
     fn config(budget: Option<Budget>, loop_limit: Option<u32>) -> Config {
         Config {

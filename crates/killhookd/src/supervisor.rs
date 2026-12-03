@@ -1089,6 +1089,15 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     command.args(&argv[1..]).current_dir(&spec.workspace);
     let (marker, run_id) = tracker.marker();
     command.env(marker, run_id);
+    // Held keys stay with the proxy: the agent has only their placeholders.
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with(&proxy::held_variable("")))
+        {
+            command.env_remove(name);
+        }
+    }
     if let Some(proxy) = &proxy {
         command.envs(proxy.env());
     }
@@ -1257,6 +1266,7 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut allow_unix_sockets = false;
     let mut allow_all_ports = false;
     let mut tcp_ports: Vec<u16> = Vec::new();
+    let mut key_env: Vec<String> = Vec::new();
     let mut register_dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1305,6 +1315,7 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
                 .push(PathBuf::from(value)),
             "--register-dir" => register_dir = Some(PathBuf::from(value)),
             "--allow-port" => tcp_ports.push(parse_port(&value)?),
+            "--key-env" => key_env.push(value),
             "--budget" => {
                 proxy.get_or_insert_with(proxy::Config::default).budget =
                     Some(proxy::Budget::parse(&value)?)
@@ -1329,6 +1340,19 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
             other => return Err(format!("unknown option {other}")),
         }
         i += 2;
+    }
+    // A held key comes in this process's environment, not on its command
+    // line, which any process of the user can read.
+    for name in &key_env {
+        let key = std::env::var(proxy::held_variable(name))
+            .map_err(|_| format!("--key-env {name}: the key was not passed to the supervisor"))?;
+        proxy
+            .get_or_insert_with(proxy::Config::default)
+            .held_keys
+            .push(proxy::HeldKey::new(
+                proxy::placeholder(name, key_env.len()),
+                key,
+            ));
     }
     if let Some(config) = &proxy {
         if matches!(config.budget, Some(proxy::Budget::Usd(_))) && config.prices.is_empty() {

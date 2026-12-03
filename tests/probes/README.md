@@ -50,3 +50,4 @@ non-zero if anything fails. `RESULTS.md` holds the latest full run.
 | P19 | `sendto` with `MSG_FASTOPEN` to a port that is not allowed is refused | D-52 |
 | P20 | UDP to the local resolver still works (UDP is not restricted) | D-52 |
 | P21 | `/dev/shm` and `/dev/mqueue` are out of reach; the devices programs use still work; `python3`, `node`, `git`, `curl` and `cargo build` work in a contained run | D-53 |
+| P22 | With `--key-env`, the agent has only the placeholder and cannot read the key from its supervisor's environment, memory or memory map; the key is nowhere under the state directory or in `status` | D-54 |
