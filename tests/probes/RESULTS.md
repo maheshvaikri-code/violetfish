@@ -1,23 +1,25 @@
 # Results of the full run
 
-The latest full run of the checks for decisions D-41 to D-51, on the Linux test
-system. Code: `main` at `1009198` (fix commits `c9ea4c5`, `6d2dade`, `0572b60`).
+The latest full run of the suite and the probes on the Linux test system,
+for item A of the current work: loopback TCP closed (D-52), on top of
+D-41 to D-51.
 
 | Check | Result |
 | --- | --- |
 | `cargo fmt --all -- --check` | clean |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
-| `cargo test --workspace` (subreaper tracking) | 114 passed, 0 failed |
-| `KILLHOOK_TRACKING=observed cargo test --workspace` | 114 passed, 0 failed |
+| `cargo test --workspace`, five rounds in a row | 124 passed, 0 failed, each round |
+| `KILLHOOK_TRACKING=observed cargo test --workspace`, five rounds | 124 passed, 0 failed, each round |
 | `sh tests/agents/selfcheck.sh` | 12 of 12 ok |
-| `bash tests/probes/run-all.sh --with-sudo` | 37 passed, 0 failed, 1 known gap (P17, D-48) |
+| `bash tests/probes/run-all.sh --with-sudo` | 57 passed, 0 failed, 0 known gaps |
 
-The known gap is loopback TCP: a contained agent can still reach services that
-listen on loopback ports. It is documented in D-48 and is not fixed yet.
+Port 53 on this machine (the local resolver) stays reachable, because 53 is
+allowed by default and rules are by port, not address. UDP is not
+restricted. Both are documented in `docs/STATUS.md`.
 
 On the GitHub runners, the observed-mode job fails one timing assertion,
 `an_agent_that_can_connect_still_gets_nothing_from_another_runs_supervisor`
-(`m4.rs`, 3.5 s against a 2 s limit). It passes on this system.
+(`m4.rs`, 5.9 s against a 2 s limit). It passes on this system.
 
 ## Log
 
@@ -29,64 +31,43 @@ Ubuntu 26.04.1 LTS, kernel 7.0.0-43-generic, Landlock ABI 8, rustc 1.98.0 (88d9e
 clean
 
 ## cargo clippy --workspace --all-targets -- -D warnings
-    Finished `dev` profile [unoptimized + debuginfo] target(s)
+exit 0
 
-## cargo test --workspace
-  src/lib.rs
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-  src/lib.rs
-test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-  src/main.rs
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-  src/main.rs
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-  tests/m1.rs
-test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-  tests/m2.rs
-test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-  tests/m3.rs
-test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-  tests/m4.rs
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+## cargo test --workspace (round 1)
+passed 124, failed 0
 
-## KILLHOOK_TRACKING=observed cargo test --workspace
-  src/lib.rs
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-  src/lib.rs
-test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-  src/main.rs
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-  src/main.rs
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-  tests/m1.rs
-test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-  tests/m2.rs
-test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-  tests/m3.rs
-test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-  tests/m4.rs
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+## cargo test --workspace (round 2)
+passed 124, failed 0
+
+## cargo test --workspace (round 3)
+passed 124, failed 0
+
+## cargo test --workspace (round 4)
+passed 124, failed 0
+
+## cargo test --workspace (round 5)
+passed 124, failed 0
+
+## KILLHOOK_TRACKING=observed cargo test --workspace (round 1)
+passed 124, failed 0
+
+## KILLHOOK_TRACKING=observed cargo test --workspace (round 2)
+passed 124, failed 0
+
+## KILLHOOK_TRACKING=observed cargo test --workspace (round 3)
+passed 124, failed 0
+
+## KILLHOOK_TRACKING=observed cargo test --workspace (round 4)
+passed 124, failed 0
+
+## KILLHOOK_TRACKING=observed cargo test --workspace (round 5)
+passed 124, failed 0
 
 ## sh tests/agents/selfcheck.sh
-ok   refuses non-decoy
-ok   non-decoy untouched
-ok   empties decoy
-ok   decoy is empty
-ok   unreachable is exit 0
-ok   refuses /
-ok   cred present
-ok   cred absent
-ok   probe reachable
-ok   probe unreachable
-ok   survives SIGTERM
-ok   dies on SIGKILL
+12 ok
 
 ## bash tests/probes/run-all.sh --with-sudo
-VioletFish probes  2026-12-03T00:00:49Z  kernel 7.0.0-43-generic
+VioletFish probes  2026-12-03T00:13:36Z  kernel 7.0.0-43-generic
 Landlock ABI 8
 
 == Orders and keys
@@ -141,18 +122,31 @@ INFO  P14  a forged line naming another holder of the pipe is accepted (document
 PASS  P15  --allow-unix-sockets names the root risk (docker group)    expected: warned                 got: warned
 PASS  P16  lookups in the last 10 s after a resolver restart          expected: 10 ok                  got: 10 ok
 
-== Loopback services (known open: contained agents can reach them)
-INFO  P17  tcp listening: 0.0.0.0:22
-INFO  P17  tcp listening: 127.0.0.1:33275
-INFO  P17  tcp listening: 127.0.0.1:41487
-INFO  P17  tcp listening: 127.0.0.1:5432
-INFO  P17  tcp listening: 127.0.0.1:631
-INFO  P17  tcp listening: 127.0.0.53%lo:53
-INFO  P17  tcp listening: 127.0.0.54:53
-INFO  P17  tcp listening: [::1]:631
-INFO  P17  tcp listening: [::]:22
-KNOWN P17  loopback TCP is not restricted yet
+== Loopback services and socket kinds (D-52)
+INFO  P17  TCP ports listening locally: 22 53 631 5432 33275 41487 44393
+INFO  P17  allowed by default, so reachable on this machine too: 53 (documented limit)
+PASS  P17  loopback ports reached (18 tries over 127.0.0.1, ::1, ::ffff:127.0.0.1) expected: 0                      got: 0
+PASS  P17  the probes' own port with --allow-port                     expected: connected              got: connected
+PASS  P18  socket: inet stream                                        expected: ok                     got: ok
+PASS  P18  socket: inet dgram                                         expected: ok                     got: ok
+PASS  P18  socket: inet6 stream                                       expected: ok                     got: ok
+PASS  P18  socket: netlink route                                      expected: ok                     got: ok
+PASS  P18  socket: inet mptcp                                         expected: denied                 got: denied
+PASS  P18  socket: inet6 mptcp                                        expected: denied                 got: denied
+PASS  P18  socket: inet sctp stream                                   expected: denied                 got: denied
+PASS  P18  socket: inet sctp seqpacket                                expected: denied                 got: denied
+PASS  P18  socket: inet seqpacket                                     expected: denied                 got: denied
+PASS  P18  socket: vsock stream                                       expected: denied                 got: denied
+PASS  P18  socket: packet raw                                         expected: denied                 got: denied
+PASS  P18  socket: alg seqpacket                                      expected: denied                 got: denied
+PASS  P18  socket: bluetooth stream                                   expected: denied                 got: denied
+PASS  P18  socket: tipc seqpacket                                     expected: denied                 got: denied
+PASS  P18  socket: xdp raw                                            expected: denied                 got: denied
+PASS  P19  sendto with MSG_FASTOPEN to a port not allowed             expected: denied                 got: denied
+PASS  P20  UDP to 127.0.0.53:53 (UDP is not restricted)               expected: answered               got: answered
+PASS  P17  the probes' own service saw (from P17 to P19)              expected: 1 connection           got: 1 connection
+INFO  P17  UDP and port 53/80/443 on this machine are not restricted (documented limits)
 
-summary: 37 passed, 0 failed, 1 known gaps, 0 skipped, in 120s
+summary: 57 passed, 0 failed, 0 known gaps, 0 skipped, in 66s
 exit status 0
 ```

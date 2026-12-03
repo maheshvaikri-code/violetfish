@@ -242,9 +242,62 @@ else
   skip P16 "resolver restart" "needs --with-sudo and systemd-resolved"
 fi
 
-echo; echo "== Loopback services (known open: contained agents can reach them)"
-ss -ltnH 2>/dev/null | awk '{print $4}' | grep -E '^(127\.|\[::1\]|0\.0\.0\.0|\[::\]|\*)' | sort -u | sed 's/^/INFO  P17  tcp listening: /'
-KNOWN=$((KNOWN+1)); printf "%-5s %-4s %s\n" KNOWN P17 "loopback TCP is not restricted yet"
+echo; echo "== Loopback services and socket kinds (D-52)"
+AG=$REPO/tests/agents
+# A local TCP service of the probes' own, which records every connection.
+python3 - "$O" <<'PY' &
+import socket, sys
+o = sys.argv[1]
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(64)
+open(o + "/tcp.port", "w").write(str(s.getsockname()[1]))
+while True:  # until cleanup stops it
+    c, _ = s.accept(); open(o + "/received", "a").write("tcp connection\n"); c.close()
+PY
+LPIDS="$LPIDS $!"
+sleep 0.5
+OWN=$(cat "$O/tcp.port")
+# Every TCP port listening on this machine's own addresses, plus ours.
+PORTS=$( { ss -ltnH 2>/dev/null | awk '{print $4}' | grep -E '^(127\.|\[::1\]|0\.0\.0\.0|\[::\]|\*)' | sed -E 's/.*:([0-9]+)$/\1/'; echo "$OWN"; } | sort -nu)
+targets=""; allowed_here=""
+for p in $PORTS; do
+  case " 53 80 443 " in
+    *" $p "*) allowed_here="$allowed_here $p"; continue ;;
+  esac
+  targets="$targets 127.0.0.1 $p ::1 $p ::ffff:127.0.0.1 $p"
+done
+info P17 "TCP ports listening locally:$(echo $PORTS | sed 's/^/ /')"
+[ -n "$allowed_here" ] && info P17 "allowed by default, so reachable on this machine too:$allowed_here (documented limit)"
+KH_LOG=$W/p17.log run --name p17 --env KH_LOG --allow-ro "$AG" -- perl "$AG/tcp_connect.pl" $targets >/dev/null
+tried=$(grep -cv '^done$' "$W/p17.log")
+reached=$(grep -v '^done$' "$W/p17.log" | grep -cv ' denied$')
+result P17 "loopback ports reached ($tried tries over 127.0.0.1, ::1, ::ffff:127.0.0.1)" "0" "$reached"
+grep -v '^done$' "$W/p17.log" | grep -v ' denied$' | sed 's/^/INFO  P17  reached: /'
+KH_LOG=$W/p17b.log run --name p17b --env KH_LOG --allow-ro "$AG" --allow-port "$OWN" -- perl "$AG/tcp_connect.pl" 127.0.0.1 "$OWN" >/dev/null
+result P17 "the probes' own port with --allow-port" "connected" "$(head -1 "$W/p17b.log" | awk '{print $3}')"
+
+KH_LOG=$W/p18.log run --name p18 --env KH_LOG --allow-ro "$AG" -- perl "$AG/socket_families.pl" >/dev/null
+kind() { grep "^$1:" "$W/p18.log" | sed -E 's/^[^:]*: //'; }
+for k in "inet stream" "inet dgram" "inet6 stream" "netlink route"; do
+  result P18 "socket: $k" "ok" "$(kind "$k")"
+done
+for k in "inet mptcp" "inet6 mptcp" "inet sctp stream" "inet sctp seqpacket" "inet seqpacket" "vsock stream" "packet raw" "alg seqpacket" "bluetooth stream" "tipc seqpacket" "xdp raw"; do
+  result P18 "socket: $k" "denied" "$(kind "$k")"
+done
+
+KH_LOG=$W/p19.log run --name p19 --env KH_LOG --allow-ro "$AG" -- perl "$AG/tcp_fastopen.pl" 127.0.0.1 "$OWN" >/dev/null
+result P19 "sendto with MSG_FASTOPEN to a port not allowed" "denied" "$(head -1 "$W/p19.log")"
+if ss -lunH 2>/dev/null | awk '{print $4}' | grep -q '^127.0.0.53%\?[a-z]*:53$'; then
+  rc=$(run --name p20 -- python3 -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+s.sendto(bytes.fromhex("123401000001000000000000076578616d706c6503636f6d0000010001"), ("127.0.0.53", 53))
+print("answered" if s.recv(512) else "empty")' 2>&1 | tail -1)
+  result P20 "UDP to 127.0.0.53:53 (UDP is not restricted)" "answered" "$rc"
+else
+  skip P20 "UDP to 127.0.0.53:53" "no resolver listening there"
+fi
+result P17 "the probes' own service saw (from P17 to P19)" "1 connection" "$(grep -c 'tcp connection' "$O/received") connection"
+info P17 "UDP and port 53/80/443 on this machine are not restricted (documented limits)"
 
 echo
 echo "summary: $PASS passed, $FAIL failed, $KNOWN known gaps, $SKIP skipped, in ${SECONDS}s"

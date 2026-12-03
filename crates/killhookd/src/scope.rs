@@ -7,9 +7,11 @@
 //! - files: only the listed paths can be read, and only some written;
 //! - signals: processes outside the run cannot be signalled from inside it,
 //!   so the agent cannot kill or resume against its supervisor;
-//! - abstract Unix sockets created outside the run cannot be reached.
+//! - abstract Unix sockets created outside the run cannot be reached;
+//! - TCP connections only to the allowed ports.
 //!
-//! Network access is not restricted.
+//! A system-call filter adds what Landlock cannot express: which kinds of
+//! socket may be made at all. UDP is not restricted.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,7 +32,15 @@ pub struct FileScope {
     /// a container daemon, an SSH agent) would act for the agent outside the
     /// sandbox.
     pub allow_unix_sockets: bool,
+    /// The TCP ports the agent may connect to, on any address. `None` means
+    /// any port. Binding is not restricted: agents start local servers.
+    pub tcp_ports: Option<Vec<u16>>,
 }
+
+/// TCP ports a contained agent may connect to unless the operator allows
+/// more: name lookups over TCP, HTTP and HTTPS. The model proxy's port is
+/// added by the supervisor when the proxy is on.
+pub const DEFAULT_TCP_PORTS: [u16; 3] = [53, 80, 443];
 
 /// System locations every program needs to read in order to run at all.
 pub const SYSTEM_READ_ONLY: [&str; 12] = [
@@ -58,6 +68,7 @@ impl FileScope {
             read_write: DEVICES_READ_WRITE.iter().map(PathBuf::from).collect(),
             protected: Vec::new(),
             allow_unix_sockets: false,
+            tcp_ports: Some(DEFAULT_TCP_PORTS.to_vec()),
         }
     }
 
@@ -76,8 +87,8 @@ impl FileScope {
 mod imp {
     use super::FileScope;
     use landlock::{
-        path_beneath_rules, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr,
-        RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope, ABI,
+        path_beneath_rules, Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, Ruleset,
+        RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope, ABI,
     };
     use std::io;
     use std::path::PathBuf;
@@ -117,24 +128,31 @@ mod imp {
         0x0005_0000 | (code as u32 & 0xffff)
     }
 
-    /// The filter that keeps the agent's sockets inside its own processes.
+    /// The filter that decides which sockets the agent may make.
     ///
-    /// Landlock decides which files can be opened, but connecting to a UNIX
-    /// socket is not opening a file, and a filter cannot read the address a
-    /// program connects to. So the filter removes the means instead:
+    /// Landlock decides which files can be opened and which TCP ports can be
+    /// reached, but connecting to a UNIX socket is not opening a file, and
+    /// its port rule covers TCP only. A filter cannot read the address a
+    /// program connects to, so it removes the means instead. Everything it
+    /// permits is listed; anything not listed is refused:
     ///
-    /// * no new UNIX socket (`socket` with the UNIX family);
-    /// * no UNIX socket pair except stream and sequenced-packet, because
-    ///   any other kind (datagram, or raw, which the kernel treats as
-    ///   datagram) can be aimed at any address after it is made;
+    /// * `socket`: IPv4 and IPv6 of type stream or datagram with protocol
+    ///   0, TCP or UDP; netlink, which name lookups use; UNIX only when
+    ///   `allow_unix` is set. So no MPTCP or SCTP, which would connect
+    ///   without the port rule (an IPv4 sequenced-packet socket with
+    ///   protocol 0 is SCTP), and no VSOCK, packet, Bluetooth or the like;
+    /// * `socketpair`: UNIX only, and unless `allow_unix` is set only stream
+    ///   and sequenced-packet, because any other kind (datagram, or raw,
+    ///   which the kernel treats as datagram) can be aimed at any address
+    ///   after it is made;
     /// * no io_uring, which can make sockets without these system calls;
     /// * no system calls through another architecture's table, where the
     ///   numbers checked here mean something else.
     ///
-    /// Stream socket pairs, pipes and Internet sockets are untouched.
-    pub fn socket_filter() -> Result<Vec<libc::sock_filter>, String> {
-        let arch = NATIVE_ARCH
-            .ok_or("the UNIX-socket filter is not implemented for this processor type")?;
+    /// Pipes and every other system call are untouched.
+    pub fn socket_filter(allow_unix: bool) -> Result<Vec<libc::sock_filter>, String> {
+        let arch =
+            NATIVE_ARCH.ok_or("the socket filter is not implemented for this processor type")?;
         use Step::*;
         let mut steps = vec![
             Load(4), // architecture
@@ -152,18 +170,43 @@ mod imp {
             Return(ALLOW),
             Label("socket"),
             Load(16), // first argument: the family
-            IfEq(libc::AF_UNIX as u32, "deny"),
-            Return(ALLOW),
-            Label("pair"),
-            Load(16),
-            IfNe(libc::AF_UNIX as u32, "allow"),
+            IfEq(libc::AF_INET as u32, "inet"),
+            IfEq(libc::AF_INET6 as u32, "inet"),
+            IfEq(libc::AF_NETLINK as u32, "allow"),
+        ]);
+        if allow_unix {
+            steps.push(IfEq(libc::AF_UNIX as u32, "allow"));
+        }
+        steps.extend([
+            Return(errno(libc::EACCES)),
+            Label("inet"),
             Load(24), // second argument: the type, with flags above it
             And(0xf),
-            // Only the two types that stay connected to their partner.
-            // Anything else is refused, not just datagram by name: the
-            // kernel turns a raw UNIX socket into a datagram one.
-            IfEq(libc::SOCK_STREAM as u32, "allow"),
-            IfEq(libc::SOCK_SEQPACKET as u32, "allow"),
+            IfEq(libc::SOCK_STREAM as u32, "protocol"),
+            IfEq(libc::SOCK_DGRAM as u32, "protocol"),
+            Return(errno(libc::EACCES)),
+            Label("protocol"),
+            Load(32), // third argument: the protocol
+            IfEq(0, "allow"),
+            IfEq(libc::IPPROTO_TCP as u32, "allow"),
+            IfEq(libc::IPPROTO_UDP as u32, "allow"),
+            Return(errno(libc::EACCES)),
+            Label("pair"),
+            Load(16),
+            IfNe(libc::AF_UNIX as u32, "deny"),
+        ]);
+        if allow_unix {
+            steps.push(Return(ALLOW));
+        } else {
+            steps.extend([
+                Load(24),
+                And(0xf),
+                // Only the two types that stay connected to their partner.
+                IfEq(libc::SOCK_STREAM as u32, "allow"),
+                IfEq(libc::SOCK_SEQPACKET as u32, "allow"),
+            ]);
+        }
+        steps.extend([
             Label("deny"),
             Return(errno(libc::EACCES)),
             Label("allow"),
@@ -208,10 +251,18 @@ mod imp {
 
     pub fn prepare(scope: &FileScope) -> Result<Prepared, String> {
         let build = || -> Result<RulesetCreated, landlock::RulesetError> {
-            Ruleset::default()
+            let mut ruleset = Ruleset::default()
                 // Fail instead of silently enforcing less on an older kernel.
                 .set_compatibility(CompatLevel::HardRequirement)
-                .handle_access(AccessFs::from_all(REQUIRED))?
+                .handle_access(AccessFs::from_all(REQUIRED))?;
+            if scope.tcp_ports.is_some() {
+                // Connecting only. Binding stays free: agents start servers.
+                ruleset = ruleset.handle_access(AccessNet::ConnectTcp)?;
+            }
+            let ports = scope.tcp_ports.iter().flatten().map(|port| {
+                Ok::<_, landlock::RulesetError>(NetPort::new(*port, AccessNet::ConnectTcp))
+            });
+            ruleset
                 .scope(Scope::Signal | Scope::AbstractUnixSocket)?
                 .create()?
                 .add_rules(path_beneath_rules(
@@ -221,13 +272,12 @@ mod imp {
                 .add_rules(path_beneath_rules(
                     existing(&scope.read_write),
                     AccessFs::from_all(REQUIRED),
-                ))
+                ))?
+                .add_rules(ports)
         };
-        let filter = if scope.allow_unix_sockets {
-            None
-        } else {
-            Some(socket_filter()?)
-        };
+        // Always on: with UNIX sockets allowed it still keeps out the kinds
+        // of socket that the port rule does not cover.
+        let filter = Some(socket_filter(scope.allow_unix_sockets)?);
         build()
             .map(|ruleset| Prepared(Some(ruleset), filter))
             .map_err(|e| format!("this kernel cannot enforce file scope: {e}"))
@@ -414,7 +464,7 @@ mod tests {
     ))]
     #[test]
     fn socket_filter_is_well_formed() {
-        let program = imp::socket_filter().unwrap();
+        let program = imp::socket_filter(false).unwrap();
         assert!(program.len() < 64);
         // Every jump lands inside the program, and it cannot run off the end.
         for (at, step) in program.iter().enumerate() {
@@ -425,6 +475,36 @@ mod tests {
         }
         assert_eq!(program.last().unwrap().code, 0x06);
         assert_eq!(program[0].k, 4, "the architecture is checked first");
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn socket_filter_with_unix_sockets_allowed_is_well_formed() {
+        let program = imp::socket_filter(true).unwrap();
+        assert!(program.len() < 64);
+        for (at, step) in program.iter().enumerate() {
+            if step.code == 0x15 || step.code == 0x35 {
+                assert!(at + 1 + (step.jt as usize) < program.len());
+                assert!(at + 1 + (step.jf as usize) < program.len());
+            }
+        }
+        assert_eq!(program.last().unwrap().code, 0x06);
+        // It differs from the default only by what it allows for UNIX.
+        assert_ne!(program.len(), imp::socket_filter(false).unwrap().len());
+    }
+
+    #[test]
+    fn the_base_scope_allows_only_the_default_ports() {
+        assert_eq!(
+            FileScope::system().tcp_ports,
+            Some(DEFAULT_TCP_PORTS.to_vec())
+        );
+        assert_eq!(DEFAULT_TCP_PORTS, [53, 80, 443]);
+        // A scope built field by field restricts nothing it was not told to.
+        assert_eq!(FileScope::default().tcp_ports, None);
     }
 
     #[test]
@@ -461,6 +541,7 @@ mod tests {
             read_write: vec![PathBuf::from("/nonexistent/my \"work\"")],
             protected: vec![PathBuf::from("/nonexistent/state")],
             allow_unix_sockets: false,
+            tcp_ports: None,
         };
         let profile = macos_profile(&scope);
         assert!(profile.starts_with("(version 1)\n(allow default)\n"));
@@ -504,6 +585,7 @@ mod tests {
             read_write: vec![PathBuf::from("/home/alex/.local/state/killhook/latches")],
             protected: vec![],
             allow_unix_sockets: false,
+            tcp_ports: None,
         };
         assert!(inside.exposes(state).is_some());
 
@@ -513,6 +595,7 @@ mod tests {
             read_write: vec![],
             protected: vec![],
             allow_unix_sockets: false,
+            tcp_ports: None,
         };
         assert_eq!(sibling.exposes(state), None);
     }

@@ -22,6 +22,8 @@ Starts `<command>` under `killhookd` and prints the run's name.
 | `--allow-rw <path>` | Let the agent read and write this path. Repeatable | None |
 | `--observed` | Run without file scope or signal scope. Printed as a warning and recorded in reports | Off |
 | `--allow-unix-sockets` | Let the agent create UNIX sockets. By default a contained agent on Linux cannot, because any local service listening on one could act for it outside the sandbox. Use only for an agent that needs a specific local service, and know that it reopens that route | Off |
+| `--allow-port <n>` | Let the agent connect to TCP port `n` on any address. By default a contained agent on Linux can connect only to ports 53, 80 and 443, and to the model proxy when it is on, because a local service listening on another port could act for it outside the sandbox. Repeatable | None |
+| `--allow-all-ports` | Let the agent connect to any TCP port. Printed as a warning. Cannot be combined with `--allow-port` | Off |
 | `--proxy` | Send the agent's model calls through the supervisor's proxy and count them | Off |
 | `--budget <amount>` | Limit for the run: `<n>calls`, `<n>tok` (input plus output tokens) or `<amount>usd`. Turns the proxy on | No limit |
 | `--prices <file>` | Price table for a budget in `usd`: `{"<model prefix>": {"input": 3.0, "output": 15.0}}`, in dollars per million tokens. The longest matching prefix wins | None |
