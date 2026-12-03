@@ -121,6 +121,7 @@ Expect the same pattern for anything installed under your home directory, and fo
 | macOS | Written, never compiled or run on a Mac. See "macOS" below | Owner: run CI or `cargo test` on a Mac |
 | Windows | Nothing | Not planned for 0.1 |
 | Network is open | A contained agent can call any API it has a credential for | Parked |
+| Name lookups are a way out | A contained agent can still resolve names: on Linux through port 53, on macOS through the resolver socket (`/private/var/run/mDNSResponder`), which the profile allows because every lookup needs it. A lookup can carry data out in the name it asks for, to any name server that the queried domain points at | Not planned for 0.1; would need a resolver the supervisor controls |
 | No lease | If the supervisor is killed from outside the run, the run continues unsupervised | S2 |
 | The operator key is a file | Anything running as the user outside a contained run can read it and sign orders. Signing separates operators and stops forgery and replay by a party without the key; it does not defend against the user's own account | Hardware or OS key storage, not planned for 0.1 |
 | Latches are files written by the CLI | The reset role is enforced by supervisors and by the CLI's own check, not by the file system | Goes away with a per-user daemon, if D-21 is revisited |

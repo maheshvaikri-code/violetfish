@@ -76,8 +76,13 @@ fn wait_for(path: &Path, within: Duration) -> bool {
     path.exists()
 }
 
+/// NOT EVIDENCE for the Mach rule (D-58). `launchctl submit` is refused
+/// under any sandbox-exec sandbox, even one that allows everything (seen
+/// on the macos-latest CI job), so this passed before the rule existed and
+/// would pass without it. It is kept only as a check that contained runs
+/// cannot create launchd jobs. Cite the LaunchServices test instead.
 #[test]
-fn launchd_does_not_run_a_command_for_a_contained_agent() {
+fn launchd_jobs_are_refused_under_any_sandbox_not_evidence_for_the_mach_rule() {
     // A file the agent may not read, and a place it may not write. A job
     // that launchd starts runs outside the sandbox and could do both.
     let env = Env::new("launchd");
