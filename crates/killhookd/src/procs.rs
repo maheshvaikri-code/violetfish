@@ -4,6 +4,31 @@
 //! `ps`, which is slower. The `ps` path also runs on Linux, where it is
 //! tested; it has not been run on macOS.
 
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static READS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static READS_HERE: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts one reading of the whole process table, in total and on the
+/// calling thread. A reading is costly where it starts `ps`.
+fn count_read() {
+    READS.fetch_add(1, Ordering::Relaxed);
+    READS_HERE.with(|reads| reads.set(reads.get() + 1));
+}
+
+/// Readings of the whole process table by this process so far.
+pub fn table_reads() -> u64 {
+    READS.load(Ordering::Relaxed)
+}
+
+/// Readings of the whole process table made on the calling thread so far.
+pub fn table_reads_here() -> u64 {
+    READS_HERE.with(Cell::get)
+}
+
 /// One entry of the process table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Proc {
@@ -37,6 +62,7 @@ pub fn parse_stat(pid: i32, stat: &str) -> Option<Proc> {
 
 #[cfg(target_os = "linux")]
 pub fn snapshot() -> Vec<Proc> {
+    count_read();
     let mut procs = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return procs;
@@ -60,6 +86,7 @@ pub fn snapshot() -> Vec<Proc> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn snapshot() -> Vec<Proc> {
+    count_read();
     let Ok(output) = std::process::Command::new("ps")
         .args(["-axo", "pid=,ppid=,stat="])
         .output()
@@ -93,6 +120,7 @@ pub fn parse_ps_line(line: &str) -> Option<(Proc, String)> {
 /// where descendants cannot be kept beneath the supervisor. The same command
 /// works on Linux and macOS.
 pub fn snapshot_with_start() -> Vec<(Proc, String)> {
+    count_read();
     let Ok(output) = std::process::Command::new("ps")
         .args(["-axo", "pid=,ppid=,stat=,lstart="])
         .env("LC_ALL", "C")
@@ -124,6 +152,7 @@ pub fn parse_marked(output: &str, key: &str, value: &str) -> Vec<i32> {
 /// Processes of this user whose environment carries `KEY=value`. `ps` shows
 /// the environment only for the caller's own processes.
 pub fn marked(key: &str, value: &str) -> Vec<i32> {
+    count_read();
     let Ok(output) = std::process::Command::new("ps")
         .args(["axeww", "-o", "pid=", "-o", "command="])
         .output()
@@ -151,6 +180,28 @@ pub fn env_value(pid: i32, key: &str) -> Option<String> {
     String::from_utf8_lossy(&output.stdout)
         .split_whitespace()
         .find_map(|word| word.strip_prefix(&prefix).map(str::to_string))
+}
+
+/// The chain of parents above `pid`, nearest first, read without taking the
+/// whole process table where the system allows it: on Linux from the stat
+/// file of each process in the chain.
+pub fn ancestors(pid: i32) -> Vec<i32> {
+    if !cfg!(target_os = "linux") {
+        return ancestors_in(&snapshot(), pid);
+    }
+    let mut chain = Vec::new();
+    let mut current = pid;
+    while let Some(proc) = std::fs::read_to_string(format!("/proc/{current}/stat"))
+        .ok()
+        .and_then(|stat| parse_stat(current, &stat))
+    {
+        if proc.ppid <= 0 || chain.contains(&proc.ppid) {
+            break;
+        }
+        chain.push(proc.ppid);
+        current = proc.ppid;
+    }
+    chain
 }
 
 /// The chain of parents above `pid` in the given table, nearest first.
