@@ -286,6 +286,8 @@ Limits of these fixes:
 
 After the algorithm identifier changed, the suite failed because `violetfish` picked up a `killhookd` binary left beside it by an earlier build, and that older supervisor refused the new orders. The refusal was correct. The tests now always use the built-in supervisor (`KILLHOOKD_BIN=self`). The lesson for a release: `violetfish` and `killhookd` must be installed as a matched pair, and there is no version check between them yet.
 
+IN-30d (an unreachable provider) failed twice in about twenty full-suite rounds on Ubuntu 26.04, once in each tracking mode; the assertion values were not kept. **Fixed 3 December 2026, cause unconfirmed.** The test freed the port it pointed the proxy at, so a test running beside it could start listening there. It now holds the port bound, not listening, for the whole test. It could not be made to fail in 75 runs before the fix, so the fix closes the one race found, not a proven cause. If it fails again, the check now keeps the assertion values.
+
 ## Dependencies
 
 The proxy added `ureq` with `rustls` for the outbound TLS connection, which brings in `ring` and needs a C compiler to build. Everything else is still `libc`, `serde_json`, `landlock` and `ed25519-dalek`.
