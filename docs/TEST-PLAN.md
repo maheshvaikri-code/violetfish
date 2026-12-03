@@ -109,6 +109,8 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | Devices 2 | A contained agent writes `/dev/null`, reads `/dev/urandom` and `/dev/zero`, reads `/dev/stdin`, writes `/dev/fd/1`, `/dev/stdout` and `/dev/stderr`, lists `/dev/fd` | All work |
 | B-03 | Run `socket_probe.sh` under each backend | Socket and state directory are not reachable |
 | L-01 | Kill the daemon while a run is active | The run is held or killed as configured |
+| L-02 | Kill the supervisor with SIGKILL while an agent with three processes, one in a new session, is running (`m7.rs`), in both tracking modes | Nothing the agent started survives; the name is latched as killed; the log holds an order and a `severed` report, both issued by rule `supervisor-lost` |
+| L-03 | The anchor changes nothing else: Ctrl-C to the foreground group, SIGTERM to `vf`, an agent killed by SIGTERM, an agent that reads a line from its terminal under `script` (`m7.rs`) | 130, the agent's own status, 143, and the line is read; no latch and no `severed` report |
 
 ## Incident-replay suite (T1)
 

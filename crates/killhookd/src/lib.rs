@@ -7,6 +7,7 @@
 /// a separate `killhookd` (D-55). Set by `build.rs`.
 pub const BUILD_ID: &str = env!("KILLHOOK_BUILD_ID");
 
+pub mod anchor;
 pub mod audit;
 pub mod client;
 pub mod latch;

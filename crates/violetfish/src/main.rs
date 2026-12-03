@@ -581,9 +581,11 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         }
     }
 
-    // Replace this process with the supervisor, which keeps the terminal.
-    // The supervisor's own environment is the agent's environment.
-    let error = supervisor_command()?
+    // This process stays above the supervisor as its anchor (D-59), so that
+    // the run fails closed if the supervisor dies. The supervisor's own
+    // environment is the agent's environment; all three share the terminal.
+    let mut command = supervisor_command()?;
+    command
         .args(["--name", &name, "--run-id", &run_id])
         .arg("--workspace")
         .arg(&workspace)
@@ -601,9 +603,15 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         .arg("--")
         .args(&parsed.command)
         .env_clear()
-        .envs(&env)
-        .exec();
-    Err(failed(format!("cannot start killhookd: {error}")))
+        .envs(&env);
+    let anchored = killhookd::anchor::Run {
+        paths: &paths,
+        name: &name,
+        run_id: &run_id,
+    };
+    let exit = killhookd::anchor::run(command, &anchored)
+        .map_err(|e| failed(format!("cannot start killhookd: {e}")))?;
+    Ok(exit.clamp(0, 255) as u8)
 }
 
 /// The target and reason of hold, kill and reset.
