@@ -31,5 +31,11 @@ jobs:
       # A runner with an older kernel fails the contained tests; that is the
       # sandbox refusing to run weaker than asked, not a code fault.
       - run: uname -sr
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast
       - run: sh tests/agents/selfcheck.sh
+      # What the macOS sandbox refused, to tell a missing allow rule from a
+      # real failure.
+      - name: Sandbox denials
+        if: failure() && runner.os == 'macOS'
+        run: |
+          log show --last 30m --style compact --predicate 'eventMessage CONTAINS "deny("' | tail -400

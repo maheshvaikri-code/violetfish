@@ -36,7 +36,10 @@ print "dgram: ", ($sent ? "sent" : "blocked"), "\n";
 # Sockets that never leave the agent's own processes must keep working.
 if (socketpair(my $left, my $right, AF_UNIX, SOCK_STREAM, 0)) {
     syswrite($left, "x"); sysread($right, my $byte, 1);
-    my $packets = socketpair(my $p1, my $p2, AF_UNIX, SOCK_SEQPACKET, 0);
+    # macOS has no sequenced-packet UNIX sockets at all; that is the
+    # system, not the sandbox.
+    my $packets = socketpair(my $p1, my $p2, AF_UNIX, SOCK_SEQPACKET, 0)
+        || ($^O eq 'darwin' && $!{EPROTONOSUPPORT});
     print "pair: ", ($byte eq "x" && $packets ? "ok" : "broken"), "\n";
 } else { print "pair: refused\n"; }
 print "done\n";

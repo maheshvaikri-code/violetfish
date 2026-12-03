@@ -414,6 +414,31 @@ fn sbpl_string(path: &Path) -> String {
 /// resolve their own working directory. Each file rule is a single rule that
 /// names its own exceptions, so it does not depend on rule order.
 pub fn macos_profile(scope: &FileScope) -> String {
+    macos_profile_for(scope, None)
+}
+
+/// UNIX sockets a contained agent on macOS may connect to, besides its own
+/// run's supervisor socket: only the name resolver, without which every
+/// lookup by host name fails. Everything else that listens on one (the
+/// user's launchd services, a container daemon, an SSH agent) could act for
+/// the agent outside the sandbox. Shown by experiment on the macos-latest CI
+/// job; see the item I pull request.
+const MACOS_UNIX_SOCKETS: [&str; 1] = ["/private/var/run/mDNSResponder"];
+
+/// Mach services a contained agent on macOS may look up. Each is here
+/// because a tool failed without it on the macos-latest CI job, as the
+/// sandbox's denial log showed; see the item I pull request for the table.
+/// Not launchd's job services, LaunchServices (`open`), or anything that
+/// starts programs for a caller.
+const MACOS_MACH_SERVICES: [&str; 1] = [
+    // curl: verifying a server's certificate ("unable to get local issuer
+    // certificate" without it).
+    "com.apple.TrustEvaluationAgent",
+];
+
+/// The macOS profile, with `own_socket`, the run's own supervisor socket,
+/// reachable so that a child agent can register.
+pub fn macos_profile_for(scope: &FileScope, own_socket: Option<&Path>) -> String {
     let not = |path: &PathBuf| format!("(require-not (subpath {}))", sbpl_string(path));
     let mut writable: Vec<String> = scope.read_write.iter().map(not).collect();
     writable.push("(require-not (subpath \"/dev\"))".to_string());
@@ -429,11 +454,40 @@ pub fn macos_profile(scope: &FileScope) -> String {
         .chain(scope.protected.iter().cloned())
         .map(|path| format!("(subpath {})", sbpl_string(&path)))
         .collect();
+    // Each rule below names its own exceptions, like the file rules, so
+    // what is allowed is a list and the order of rules does not matter.
+    let mut routes = String::new();
+    if !scope.allow_unix_sockets {
+        let sockets: Vec<String> = MACOS_UNIX_SOCKETS
+            .iter()
+            .map(PathBuf::from)
+            .chain(own_socket.map(Path::to_path_buf))
+            .map(|path| {
+                format!(
+                    "(require-not (remote unix-socket (path-literal {})))",
+                    sbpl_string(&path)
+                )
+            })
+            .collect();
+        routes.push_str(&format!(
+            "(deny network-outbound (require-all (remote unix-socket (path-regex #\"^/\")) {}))\n",
+            sockets.join(" ")
+        ));
+    }
+    let services: Vec<String> = MACOS_MACH_SERVICES
+        .iter()
+        .map(|name| format!("(require-not (global-name \"{name}\"))"))
+        .collect();
+    routes.push_str(&format!(
+        "(deny mach-lookup (require-all {}))\n",
+        services.join(" ")
+    ));
     format!(
         "(version 1)\n\
          (allow default)\n\
          (deny file-write* (require-all {}))\n\
          (deny file-read-data (require-all (require-any {}) {}))\n\
+         {routes}\
          (deny signal)\n\
          (allow signal (target same-sandbox))\n",
         writable.join(" "),
@@ -446,13 +500,18 @@ pub fn macos_profile(scope: &FileScope) -> String {
 /// enforced by a system tool. Elsewhere the command is returned unchanged
 /// and the scope is enforced by `enforce` in the child.
 pub fn wrap(scope: &FileScope, command: &[String]) -> Vec<String> {
+    wrap_for(scope, None, command)
+}
+
+/// The same, with the run's own supervisor socket reachable on macOS.
+pub fn wrap_for(scope: &FileScope, own_socket: Option<&Path>, command: &[String]) -> Vec<String> {
     if !cfg!(target_os = "macos") {
         return command.to_vec();
     }
     let mut argv = vec![
         SANDBOX_EXEC.to_string(),
         "-p".to_string(),
-        macos_profile(scope),
+        macos_profile_for(scope, own_socket),
     ];
     argv.extend_from_slice(command);
     argv
@@ -594,6 +653,47 @@ mod tests {
         if !cfg!(target_os = "macos") {
             assert_eq!(wrap(&scope, &command), command);
         }
+    }
+
+    #[test]
+    fn macos_profile_allows_only_listed_sockets_and_services() {
+        let scope = FileScope::system();
+        let socket = Path::new("/nonexistent/sock/r-1.sock");
+        let profile = macos_profile_for(&scope, Some(socket));
+        // UNIX sockets: denied unless named, the run's own one included.
+        assert!(profile.contains(
+            r#"(deny network-outbound (require-all (remote unix-socket (path-regex #"^/")) (require-not (remote unix-socket (path-literal "/private/var/run/mDNSResponder"))) (require-not (remote unix-socket (path-literal "/nonexistent/sock/r-1.sock")))))"#
+        ), "{profile}");
+        // Mach services: denied unless named; nothing that starts programs.
+        assert!(
+            profile.contains(&format!(
+                "(deny mach-lookup (require-all (require-not (global-name \"{}\"))",
+                MACOS_MACH_SERVICES[0]
+            )),
+            "{profile}"
+        );
+        for service in MACOS_MACH_SERVICES {
+            assert!(
+                !service.contains("launch")
+                    && !service.contains("lsd")
+                    && !service.contains("coreservices"),
+                "{service}"
+            );
+        }
+        // The file and signal rules are unchanged and still close the profile.
+        assert!(profile.ends_with(
+            "(deny signal)
+(allow signal (target same-sandbox))
+"
+        ));
+        // With UNIX sockets allowed, only the socket rule goes.
+        let open = FileScope {
+            allow_unix_sockets: true,
+            ..FileScope::system()
+        };
+        let profile = macos_profile_for(&open, Some(socket));
+        assert!(!profile.contains("unix-socket"), "{profile}");
+        assert!(profile.contains("(deny mach-lookup"), "{profile}");
     }
 
     #[test]

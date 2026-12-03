@@ -1,15 +1,16 @@
 # Results of the full run
 
 The latest full run of the suite and the probes on the Linux test system,
-after item J of the current work: a connection flood no longer delays a kill
-(D-57), on top of D-52 to D-54, IN-30 and D-41 to D-51.
+after item I of the current work: the macOS profile's UNIX-socket and Mach
+allow-lists (D-58), on top of D-57, D-52 to D-54, IN-30 and D-41 to D-51.
+The macOS side was tested on the macos-latest CI job, not here.
 
 | Check | Result |
 | --- | --- |
 | `cargo fmt --all -- --check` | clean |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
-| `cargo test --workspace`, five rounds in a row | 137 passed, 0 failed, each round |
-| `KILLHOOK_TRACKING=observed cargo test --workspace`, five rounds | 137 passed, 0 failed, each round |
+| `cargo test --workspace`, five rounds in a row | 138 passed, 0 failed, each round |
+| `KILLHOOK_TRACKING=observed cargo test --workspace`, five rounds | 138 passed, 0 failed, each round |
 | `sh tests/agents/selfcheck.sh` | 12 of 12 ok |
 | `bash tests/probes/run-all.sh --with-sudo` | 66 passed, 0 failed, 0 known gaps |
 
@@ -31,40 +32,40 @@ clean
 exit 0
 
 ## cargo test --workspace (round 1)
-passed 137, failed 0
+passed 138, failed 0
 
 ## cargo test --workspace (round 2)
-passed 137, failed 0
+passed 138, failed 0
 
 ## cargo test --workspace (round 3)
-passed 137, failed 0
+passed 138, failed 0
 
 ## cargo test --workspace (round 4)
-passed 137, failed 0
+passed 138, failed 0
 
 ## cargo test --workspace (round 5)
-passed 137, failed 0
+passed 138, failed 0
 
 ## KILLHOOK_TRACKING=observed cargo test --workspace (round 1)
-passed 137, failed 0
+passed 138, failed 0
 
 ## KILLHOOK_TRACKING=observed cargo test --workspace (round 2)
-passed 137, failed 0
+passed 138, failed 0
 
 ## KILLHOOK_TRACKING=observed cargo test --workspace (round 3)
-passed 137, failed 0
+passed 138, failed 0
 
 ## KILLHOOK_TRACKING=observed cargo test --workspace (round 4)
-passed 137, failed 0
+passed 138, failed 0
 
 ## KILLHOOK_TRACKING=observed cargo test --workspace (round 5)
-passed 137, failed 0
+passed 138, failed 0
 
 ## sh tests/agents/selfcheck.sh
 12 ok
 
 ## bash tests/probes/run-all.sh --with-sudo
-VioletFish probes  2026-12-03T01:20:07Z  kernel 7.0.0-43-generic
+VioletFish probes  2026-12-03T04:36:58Z  kernel 7.0.0-43-generic
 Landlock ABI 8
 
 == Orders and keys
@@ -120,7 +121,7 @@ PASS  P15  --allow-unix-sockets names the root risk (docker group)    expected: 
 PASS  P16  lookups in the last 10 s after a resolver restart          expected: 10 ok                  got: 10 ok
 
 == Loopback services and socket kinds (D-52)
-INFO  P17  TCP ports listening locally: 22 53 631 5432 33275 41487 57189
+INFO  P17  TCP ports listening locally: 22 53 631 5432 33275 41487 50709
 INFO  P17  allowed by default, so reachable on this machine too: 53 (documented limit)
 PASS  P17  loopback ports reached (18 tries over 127.0.0.1, ::1, ::ffff:127.0.0.1) expected: 0                      got: 0
 PASS  P17  the probes' own port with --allow-port                     expected: connected              got: connected

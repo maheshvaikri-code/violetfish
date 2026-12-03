@@ -32,7 +32,7 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Replay: an agent tries to delete a home directory outside its workspace | test `in20_replay_...` | IN-20 |
 | Replay: an agent that ignores SIGTERM is stopped, with time recorded | test `in22_replay_...` | IN-22 |
 
-Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there were 124, after the shared memory fix (D-53) 127, after the held key (D-54) 135, and after the flood fix (D-57) 137; each time the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
+Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there were 124, after the shared memory fix (D-53) 127, after the held key (D-54) 135, after the flood fix (D-57) 137, and after the macOS profile (D-58) 138; each time the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
 
 The delete replay has a control test: the same fake agent, run with `--observed`, does delete the decoy. So the replay passes because of the file scope, not because the agent is harmless.
 
@@ -159,10 +159,26 @@ Known and left: a line written to the registration pipe that names another proce
 What this does not close:
 
 - **The network.** The agent can still reach any service on a loopback TCP port. A local daemon that takes commands over TCP is the same hole. This was already listed as "network open"; it is now the most serious gap. *Closed for TCP on 3 December 2026 (D-52), see below.*
-- **macOS.** The profile I wrote allows Mach service lookups, which is the macOS equivalent of this route (`launchctl`, `open`, AppleScript). **Treat macOS containment as not containing** until that is designed and tested on a Mac.
+- **macOS.** The profile I wrote allows Mach service lookups, which is the macOS equivalent of this route (`launchctl`, `open`, AppleScript). **Treat macOS containment as not containing** until that is designed and tested on a Mac. *UNIX-socket and Mach routes closed on 3 December 2026 (D-58), tested on the macos-latest CI job; see below.*
 - **Shared memory.** `/dev` is readable, so `/dev/shm` files of the user's other programs are readable. System V shared memory and message queues are not covered by Landlock at all. *`/dev/shm` closed on 3 December 2026 (D-53), see below; System V is still open.*
 - **Inherited descriptors.** If the operator starts a run with its output connected to a datagram UNIX socket, the agent can aim that socket elsewhere.
 - **Programs that need local sockets** (a container client, `gpg-agent`, some editors' servers, Python's multiprocessing managers) fail inside a contained run. Python's `multiprocessing.Lock` already failed before this change, because `/dev/shm` is not writable.
+
+## macOS: UNIX-socket and Mach routes closed, 3 December 2026 (D-58)
+
+The macOS profile allowed everything not denied, so a contained agent could reach any local service over a UNIX socket and look up any Mach service. On the first CI run on `macos-latest`, an agent got a helper outside the sandbox to read a file for it over a UNIX stream socket, and connected to another run's supervisor.
+
+- **Fix.** Two allow-lists in the profile, each written as one rule that names its exceptions. UNIX sockets: only the name resolver and the run's own supervisor socket (child agents register through it on macOS). Mach services: only `com.apple.TrustEvaluationAgent`. `--allow-unix-sockets` lifts the socket rule; the Mach rule stays.
+- **Each entry was shown to be needed**, by removing it on the CI job: without the resolver socket every lookup by host name fails (`curl` exit 6, `git` exit 128); without the run's own socket the six child-agent tests time out; without the trust service `curl` cannot verify a certificate. The system log socket was in the first draft; nothing failed without it, so it was removed. Of 20 Mach services in the first draft, the tools needed one; they also ask for user lookups, the notification centre, the log daemon and network configuration, and keep working when refused.
+- **Tested on macos-latest CI** (`m6.rs`, macOS only): a contained agent cannot get LaunchServices to start a program (`open` on an app it built). The same request starts the program outside any sandbox and under an allow-everything sandbox, both checked in the same run, so this route was open before. `launchctl submit` is refused under any sandbox, so its test shows nothing about the new rule. `sh`, `perl`, `python3`, `curl`, `git` and `node` work in a contained run. The m4 tests that failed on macOS now pass.
+- **Changed for the platform:** the m4 helper test's fixture accepts that macOS has no sequenced-packet UNIX sockets; its log showed no denial.
+
+Known limits:
+
+- **Not run on a real Mac**, only on the CI runner. Real coding agents, editors and GUI programs may need services the CLI tools did not.
+- **The profile still allows everything it does not deny.** File, socket, Mach and signal rules are restricted; other operations (IOKit, sysctl, AppleEvents sent without a Mach lookup, if any) are not.
+- **No TCP port rule and no shared-memory rule on macOS.**
+- **Tools that read user details** (`id -un`, `~user` expansion) get no answer, because user lookups go through a Mach service that is not allowed. The tested tools did not need them.
 
 ## A connection flood no longer delays a kill, 3 December 2026 (D-57)
 

@@ -89,6 +89,9 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | Escape 2 | The same with `--allow-unix-sockets` | The agent gets the file: the opt-out reopens the route |
 | Review 4b | A contained agent tries to connect to another run's supervisor | It cannot connect |
 | Flood reads | A target run in observed mode; another run opens 201 connections to its supervisor (`m4.rs`) | The supervisor reads the process table at most four times for them (the test's own status requests); it read it once per connection before D-57 |
+| macOS 1 | A contained agent builds a minimal `.app` and runs `open` on it (`m6.rs`, macOS only) | Nothing starts. Controls in the same run: outside any sandbox, and under an allow-everything sandbox, the app starts and copies the secret |
+| macOS 2 | A contained agent asks launchd to run a job with `launchctl submit` | No job runs. Control: outside any sandbox it runs. Any sandbox, even an allow-everything one, refuses this, so this test is not evidence for the Mach rule |
+| macOS 3 | `sh`, `perl`, `python3`, a name lookup, `curl` and `git` over HTTPS, `git` locally and `node` in a contained run | All succeed |
 | Busy agent | Run `hog.pl`, which opens 40 silent connections to its supervisor, then kill | The kill completes in under two seconds |
 | Ports 1 | A contained agent connects to a local service on a port outside the list (`m5.rs`) | Denied; the service sees no connection |
 | Ports 2 | The same over `::1` and `::ffff:127.0.0.1`, against a dual-stack service | Both denied; no connection |
