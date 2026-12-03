@@ -54,6 +54,7 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | IN-14b | Kill, restart the daemon, `run` again | Still refused |
 | IN-14c | Reset, then `run` | Allowed |
 | IN-15a | Any order | Exactly one report line appended to the audit log |
+| IN-15b | Hold and reset a run twenty times, by an operator (`m2.rs`) and by the budget breaker (`m3.rs`), while four threads read its state from the run's record | Every thread that sees the run held finds the hold's report already in the audit log (D-61) |
 | IN-33a | Run `children.sh` (two named children), kill the run name | Every process of both children is gone; one report, for the run |
 | IN-33b | Kill one child's name | That child's processes are gone; the other child and the run are untouched; the report names the child |
 | IN-33c | Hold one child, then reset it | Only that child's processes stop, then resume |

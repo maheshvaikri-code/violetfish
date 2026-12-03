@@ -60,6 +60,7 @@ One `killhookd` supervisor process per run (decision D-21).
 - Replay: a supervisor refuses a record it has already acted on. Accepted records are kept on disk until they expire, and an order is refused if a later reset of the same name from the same key has been accepted, and the reverse. Orders issued at the same moment are all accepted, in any order. A captured hold cannot be sent again after a later reset.
 - The JWS algorithm identifier is `Ed25519`, the name RFC 9864 registers. The older `EdDSA` and unsigned tokens are refused (D-29).
 - Every issued record is written to the audit log followed by a line holding its signature, so the log can be checked later against the enrolled keys.
+- After an order, the supervisor writes the report before `status` and the run's record show the new state, so whoever sees a run or child held or killed finds the report (D-61). The latch is written first of all.
 - The signature code is the `ed25519-dalek` crate. Base64url and the JWS framing are written here and tested against the RFC 4648 and RFC 8032 vectors.
 
 ## macOS
@@ -173,6 +174,14 @@ What this does not close:
 - **Shared memory.** `/dev` is readable, so `/dev/shm` files of the user's other programs are readable. System V shared memory and message queues are not covered by Landlock at all. *`/dev/shm` closed on 3 December 2026 (D-53), see below; System V is still open.*
 - **Inherited descriptors.** If the operator starts a run with its output connected to a datagram UNIX socket, the agent can aim that socket elsewhere.
 - **Programs that need local sockets** (a container client, `gpg-agent`, some editors' servers, Python's multiprocessing managers) fail inside a contained run. Python's `multiprocessing.Lock` already failed before this change, because `/dev/shm` is not writable.
+
+## A stopped run's report is on record before it shows, 3 December 2026 (D-61)
+
+IN-31a and IN-32a each failed once in CI. Both found the run held, read the audit log, and found no report for the hold. The order was there.
+
+- **Cause.** After a hold or kill, the supervisor set the run's state, wrote the run's record, and only then wrote the report. A `status` read in that gap showed the run held with no report on record. This held for breaker holds and for operator orders alike.
+- **Change.** The report is written first; the state and the record follow. The latch is still written before the processes are stopped.
+- **Tested** by two new tests, in `m3.rs` (a breaker's hold) and `m2.rs` (an operator's hold). Each holds and resets a run twenty times while four threads read its state as `client::list_runs` does, from the run's record. A thread that has seen the run running checks the audit log the moment it sees it held. Before the change both failed on Ubuntu 26.04 in each of three runs, in 72 to 77 of every 76 to 80 sightings. They now pass. The two original tests read the log only once, so they rarely landed in the gap: 160 rounds on Aroora, under load and on one CPU, never failed.
 
 ## The supervisor as a systemd user service, opt-in, 3 December 2026 (D-60, item H2)
 
@@ -298,6 +307,8 @@ Limits of these fixes:
 After the algorithm identifier changed, the suite failed because `violetfish` picked up a `killhookd` binary left beside it by an earlier build, and that older supervisor refused the new orders. The refusal was correct. The tests now always use the built-in supervisor (`KILLHOOKD_BIN=self`). The lesson for a release: `violetfish` and `killhookd` must be installed as a matched pair, and there is no version check between them yet.
 
 IN-30d (an unreachable provider) failed twice in about twenty full-suite rounds on Ubuntu 26.04, once in each tracking mode; the assertion values were not kept. **Fixed 3 December 2026, cause unconfirmed.** The test freed the port it pointed the proxy at, so a test running beside it could start listening there. It now holds the port bound, not listening, for the whole test. It could not be made to fail in 75 runs before the fix, so the fix closes the one race found, not a proven cause. If it fails again, the check now keeps the assertion values.
+
+IN-31a and IN-32a failed once each, in one CI run on 3 December 2026: the run was held, and the hold's report was missing from the audit log. **Fixed 3 December 2026, cause confirmed** (D-61): the supervisor showed the new state before it wrote the report. A first reading of the failures took them for a missing order; the failing lines were the report lookups.
 
 ## Dependencies
 
