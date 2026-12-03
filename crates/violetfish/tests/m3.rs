@@ -674,10 +674,15 @@ fn in32c_default_limit_applies_and_can_be_turned_off() {
 }
 
 // ---- D-54: the proxy holds the provider key ----
+//
+// Linux only: elsewhere `--key-env` is refused, because nothing stops the
+// agent from reading its supervisor's environment.
 
+#[cfg(target_os = "linux")]
 const REAL_KEY: &str = "sk-test-123";
 
 /// Every file under `dir` whose bytes contain `needle`.
+#[cfg(target_os = "linux")]
 fn files_containing(dir: &Path, needle: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
@@ -705,6 +710,7 @@ fn files_containing(dir: &Path, needle: &str) -> Vec<PathBuf> {
     found
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn in54a_the_proxy_holds_the_key_and_the_agent_never_sees_it() {
     let env = Env::new("held");
@@ -779,6 +785,7 @@ fn in54a_the_proxy_holds_the_key_and_the_agent_never_sees_it() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn in54b_the_openai_route_gets_the_key_as_a_bearer_token() {
     let env = Env::new("heldoai");
@@ -801,6 +808,7 @@ fn in54b_the_openai_route_gets_the_key_as_a_bearer_token() {
     assert_eq!(seen[0].header("authorization"), Some("Bearer sk-test-123"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn in54c_a_request_with_any_other_key_is_forwarded_as_written() {
     let env = Env::new("heldown");
@@ -816,6 +824,7 @@ fn in54c_a_request_with_any_other_key_is_forwarded_as_written() {
     assert_eq!(stub.seen()[0].header("x-api-key"), Some("agents-own-key"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn in54d_a_held_key_is_refused_where_it_could_not_be_kept() {
     let env = Env::new("heldbad");
@@ -843,6 +852,23 @@ fn in54d_a_held_key_is_refused_where_it_could_not_be_kept() {
     assert!(
         String::from_utf8_lossy(&observed.stderr).contains("--key-env needs a contained run"),
         "{observed:?}"
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn in54e_a_held_key_is_refused_off_linux() {
+    let env = Env::new("heldoff");
+    let output = env
+        .run_command("heldoff", &["--key-env", "MODEL_KEY"])
+        .args(["--", "true"])
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--key-env is available on Linux only"),
+        "{output:?}"
     );
 }
 
