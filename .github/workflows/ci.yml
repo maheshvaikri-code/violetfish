@@ -37,4 +37,5 @@ jobs:
       # real failure.
       - name: Sandbox denials
         if: failure() && runner.os == 'macOS'
-        run: log show --last 30m --style compact --predicate 'eventMessage CONTAINS "deny("' | grep -v 'kernel\[0\]: (AppleMobileFileIntegrity)' | tail -400
+        run: |
+          log show --last 30m --style compact --predicate 'eventMessage CONTAINS "deny("' | tail -400
