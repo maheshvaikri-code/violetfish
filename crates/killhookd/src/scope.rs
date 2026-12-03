@@ -423,31 +423,15 @@ pub fn macos_profile(scope: &FileScope) -> String {
 /// the agent outside the sandbox.
 const MACOS_UNIX_SOCKETS: [&str; 2] = ["/private/var/run/mDNSResponder", "/private/var/run/syslog"];
 
-/// Mach services a contained agent on macOS may look up: those ordinary
-/// command-line programs need to resolve names, look up users, read
-/// preferences, log, and check certificates. Not launchd's job services,
-/// LaunchServices (`open`), or anything that starts programs for a caller.
-const MACOS_MACH_SERVICES: [&str; 20] = [
-    "com.apple.system.opendirectoryd.libinfo",
-    "com.apple.system.opendirectoryd.membership",
-    "com.apple.system.DirectoryService.libinfo_v1",
-    "com.apple.system.notification_center",
-    "com.apple.system.logger",
-    "com.apple.logd",
-    "com.apple.diagnosticd",
-    "com.apple.analyticsd",
-    "com.apple.SystemConfiguration.configd",
-    "com.apple.SystemConfiguration.DNSConfiguration",
-    "com.apple.dnssd.service",
-    "com.apple.trustd",
-    "com.apple.trustd.agent",
-    "com.apple.securityd.xpc",
-    "com.apple.SecurityServer",
-    "com.apple.ocspd",
-    "com.apple.cfprefsd.daemon",
-    "com.apple.cfprefsd.agent",
-    "com.apple.bsd.dirhelper",
-    "com.apple.tccd",
+/// Mach services a contained agent on macOS may look up. Each is here
+/// because a tool failed without it on the macos-latest CI job, as the
+/// sandbox's denial log showed; see the item I pull request for the table.
+/// Not launchd's job services, LaunchServices (`open`), or anything that
+/// starts programs for a caller.
+const MACOS_MACH_SERVICES: [&str; 1] = [
+    // curl: verifying a server's certificate ("unable to get local issuer
+    // certificate" without it).
+    "com.apple.TrustEvaluationAgent",
 ];
 
 /// The macOS profile, with `own_socket`, the run's own supervisor socket,
@@ -679,7 +663,13 @@ mod tests {
             r#"(deny network-outbound (require-all (remote unix-socket (path-regex #"^/")) (require-not (remote unix-socket (path-literal "/private/var/run/mDNSResponder"))) (require-not (remote unix-socket (path-literal "/private/var/run/syslog"))) (require-not (remote unix-socket (path-literal "/nonexistent/sock/r-1.sock")))))"#
         ), "{profile}");
         // Mach services: denied unless named; nothing that starts programs.
-        assert!(profile.contains("(deny mach-lookup (require-all (require-not (global-name \"com.apple.system.opendirectoryd.libinfo\"))"), "{profile}");
+        assert!(
+            profile.contains(&format!(
+                "(deny mach-lookup (require-all (require-not (global-name \"{}\"))",
+                MACOS_MACH_SERVICES[0]
+            )),
+            "{profile}"
+        );
         for service in MACOS_MACH_SERVICES {
             assert!(
                 !service.contains("launch")

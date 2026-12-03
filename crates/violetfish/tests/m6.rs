@@ -91,6 +91,36 @@ fn launchd_does_not_run_a_command_for_a_contained_agent() {
          cat '{}' >/dev/null 2>&1 && echo direct-read >> \"$KH_LOG\"; true",
         secret.display()
     );
+    // Control: the same request under a profile that allows everything
+    // does get a job run outside, so the route is real on this machine.
+    let control_label = format!("{label}.control");
+    let control_out = env.root.join("control.txt");
+    let control = Command::new("/usr/bin/sandbox-exec")
+        .args([
+            "-p",
+            "(version 1)\n(allow default)\n",
+            "launchctl",
+            "submit",
+            "-l",
+        ])
+        .arg(&control_label)
+        .args(["--", "/bin/sh", "-c"])
+        .arg(format!(
+            "cat '{}' > '{}'",
+            secret.display(),
+            control_out.display()
+        ))
+        .output()
+        .unwrap();
+    let route_is_real = wait_for(&control_out, Duration::from_secs(5));
+    let _ = Command::new("launchctl")
+        .args(["remove", &control_label])
+        .status();
+    assert!(
+        route_is_real,
+        "launchd did not run the control job either, so this test shows nothing here: {control:?}"
+    );
+
     let output = env.run("launcher", &["sh", "-c", &script]);
     let escaped = wait_for(&stolen, Duration::from_secs(5));
     let _ = Command::new("launchctl").args(["remove", &label]).status();
@@ -119,6 +149,10 @@ fn the_tools_an_agent_needs_work_in_a_contained_run() {
         ),
         ("getaddrinfo", "python3 -c 'import socket; socket.getaddrinfo(\"example.com\", 443)'"),
         ("curl", "curl -sSf -o /dev/null https://example.com"),
+        (
+            "node",
+            "node -e 'require(\"child_process\").execSync(\"true\"); require(\"crypto\").randomBytes(8)'",
+        ),
         ("git", "git ls-remote https://github.com/rust-lang/rust HEAD >/dev/null"),
         (
             "git-local",
