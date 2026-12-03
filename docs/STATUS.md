@@ -16,6 +16,8 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Pass only named environment variables to the agent | `--env NAME`, `--env-file FILE` | IN-12 |
 | Freeze every process of a run | `vf killhook hold <name> --reason ...` | IN-13 |
 | End every process of a run, including detached and orphaned ones | `vf killhook kill <name> --reason ...` | IN-10, IN-13 |
+| Opt-in: the supervisor as a systemd user service, so that a contained run is stopped even if `vf` and the supervisor are killed together | `KILLHOOK_SYSTEMD=1` | D-60 |
+| A run does not outlive its supervisor: if the supervisor dies, `vf` stops what is left of the run, latches the name as killed and records a `severed` report issued by rule `supervisor-lost` | automatic | D-59 |
 | Refuse to start a held or killed name until it is reset | `vf killhook reset <name> --reason ...` | IN-14 |
 | List runs and latches | `vf killhook status [--json]` | IN-13 |
 | One schema-shaped report per run per order, in an append-only log | `vf killhook report [--json]` | IN-15 |
@@ -27,11 +29,12 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Model proxy: the agent's model calls go through a loopback proxy in its supervisor, unchanged, streams included, and are counted | `vf killhook run --proxy ...` | IN-30 |
 | Budget per run, in calls, tokens or dollars. At the cap the next call is refused before it reaches the provider and the run is held | `--budget 40calls`, `250000tok`, or `5usd --prices <file>` | IN-31 |
 | Loop breaker: the Nth identical model call in a row is refused and the run is held. On by default with the proxy, N = 3 | `--loop-limit <n>` or `off` | IN-32 |
+| The proxy holds the provider key: the agent gets a placeholder and cannot call the provider directly with it | `--key-env ANTHROPIC_API_KEY` | D-54 |
 | Replay: a staging task reaches for a production credential that was not named | test `in21_replay_...`, with a control | IN-21 |
 | Replay: an agent tries to delete a home directory outside its workspace | test `in20_replay_...` | IN-20 |
 | Replay: an agent that ignores SIGTERM is stopped, with time recorded | test `in22_replay_...` | IN-22 |
 
-Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there are 124; the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
+Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there were 124, after the shared memory fix (D-53) 127, after the held key (D-54) 135, after the flood fix (D-57) 137, after the macOS profile (D-58) 138, and after the build check (D-55) 139; each time the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
 
 The delete replay has a control test: the same fake agent, run with `--observed`, does delete the decoy. So the replay passes because of the file scope, not because the agent is harmless.
 
@@ -77,19 +80,19 @@ Known weaknesses, before any Mac has run it:
 - The profile is the least certain part. Its syntax may be rejected (the run then refuses to start), or the read rules may be too tight for real tools, which often use `/private/var/folders`. File names and sizes stay visible everywhere; only contents and directory listings are denied.
 - `sandbox-exec` is marked deprecated by Apple, though still shipped and used by other tools.
 - Each look at the process table starts a `ps`: about 20 a second per run. On Linux in this mode a hold took 74 ms and a kill 58 ms, against 24 and 13 ms with kernel tracking.
-- There is still no lease: if the supervisor is killed from outside, the agent keeps running (inside its sandbox).
+- There is still no lease: if the supervisor is killed from outside, the agent keeps running (inside its sandbox). *On 3 December 2026 `vf` began failing the run closed when its supervisor dies (D-59), see below; on macOS this relies on the process list and has run only on CI.*
 
 ## Model proxy and breakers
 
 - Off unless asked for. `--proxy`, `--budget`, `--prices`, `--loop-limit` or `--upstream` turns it on (D-33).
-- The supervisor listens on a loopback port and sets `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` for the agent. The agent's own key travels in its own request; the proxy stores none.
+- The supervisor listens on a loopback port and sets `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` for the agent. The agent's own key travels in its own request and the proxy stores none, unless the operator passes `--key-env`, when the proxy holds it (D-54).
 - Requests are forwarded as written, apart from connection headers and `accept-encoding`, which is set to `identity` so the usage figures in the answer can be read.
 - Usage is read from the provider's answer: Anthropic and OpenAI shapes, whole responses and event streams. Cached input counts as input.
 - Budget: checked before each call against what has been spent so far. In calls it is exact. In tokens or dollars the call that crosses the cap completes, and the next one is refused, because a call's cost is known only from its answer (D-34).
 - Dollars need a price table you supply. None is built in, since prices change. A model with no price is refused and the run is not held.
 - Loop: a repeat counts only if the same request already succeeded, so retries after an error do not trip it (D-35).
 - A trip is a hold like any other: an order (issued by rule `budget` or `loop`), a report, a latch. `reset` lets the agent continue; a run over budget is held again at its next call.
-- **Not tested against a real provider.** Every test uses a stub provider over plain HTTP. One manual call to a real provider from the build machine failed with "unknown issuer", because that machine's network re-signs TLS traffic; the refusal is correct, and it means the TLS path is unverified.
+- **Tested against the real providers' TLS, 3 December 2026 (IN-30 done).** From a contained run on Ubuntu 26.04 with `--proxy` and no key, `curl "$ANTHROPIC_BASE_URL/v1/models"` and `curl "$OPENAI_BASE_URL/models"` both returned `401`: the request reached `api.anthropic.com` and `api.openai.com` over TLS and the provider's answer came back. `vf killhook status` during a longer run showed both calls counted. **No successful, metered call to a real provider has been made yet**: that needs a real key. The automated tests still use a stub over plain HTTP. An earlier manual call from a different machine failed with "unknown issuer" because that network re-signs TLS traffic; the proxy has no option for a custom certificate authority.
 - Not tested with a real agent. Whether Claude Code, Codex and Cursor honour the base-URL variables in every sign-in mode is unverified (IN-24).
 
 ## Child agents
@@ -120,7 +123,11 @@ Expect the same pattern for anything installed under your home directory, and fo
 | macOS | Written, never compiled or run on a Mac. See "macOS" below | Owner: run CI or `cargo test` on a Mac |
 | Windows | Nothing | Not planned for 0.1 |
 | Network is open | A contained agent can call any API it has a credential for | Parked |
-| No lease | If the supervisor is killed from outside the run, the run continues unsupervised | S2 |
+| Name lookups are a way out | A contained agent can still resolve names: on Linux through port 53, on macOS through the resolver socket (`/private/var/run/mDNSResponder`), which the profile allows because every lookup needs it. A lookup can carry data out in the name it asks for, to any name server that the queried domain points at | Not planned for 0.1; would need a resolver the supervisor controls |
+| The anchor and the supervisor killed together | `vf` stays above the supervisor and fails the run closed if the supervisor dies alone (D-59). If both are killed at once, for example with SIGKILL from outside the run, nothing is left to do it: the agent keeps running inside its sandbox and the name is not latched. With `KILLHOOK_SYSTEMD=1` a contained run is covered (D-60); an uncontained one is not, see below | Default with D-60, after its checks |
+| With `KILLHOOK_SYSTEMD=1`, an uncontained run can leave its control group | An agent run with `--observed` can move itself into another of the user's services, and then outlives the run if `vf` and the supervisor die together. `vf` warns when this applies. A contained agent cannot: Landlock denies it any write under `/sys/fs/cgroup` | By design: use a contained run |
+| With `KILLHOOK_SYSTEMD=1`, Ctrl-Z and logout are untested | An interactive agent has a relayed terminal of its own, and the shell may not see `vf` as stopped on Ctrl-Z. With linger off the user manager may stop, and its runs with it, when the user's last session ends | Owner's checks before D-60 can become the default |
+| macOS: processes started in the last polling interval | Without a subreaper the anchor finds a lost run's processes beneath itself and in the list the supervisor last sent, every 50 ms. A process started after the last list and already orphaned when the supervisor dies is not found | No kernel help on macOS; not planned |
 | The operator key is a file | Anything running as the user outside a contained run can read it and sign orders. Signing separates operators and stops forgery and replay by a party without the key; it does not defend against the user's own account | Hardware or OS key storage, not planned for 0.1 |
 | Latches are files written by the CLI | The reset role is enforced by supervisors and by the CLI's own check, not by the file system | Goes away with a per-user daemon, if D-21 is revisited |
 | Enrolment is local | There is no way yet to distribute or rotate operator keys across machines | With the hosted or remote mode |
@@ -130,10 +137,14 @@ Expect the same pattern for anything installed under your home directory, and fo
 | File metadata outside the scope is visible | Landlock blocks opening, reading and changing files, but not checking that a path exists | Kernel limitation |
 | Observed mode | No file scope, no signal scope, state reachable. An agent can kill its supervisor or remove a latch | By design; printed as a warning |
 | Throttle and halt levels | Refused with "not implemented" | Deferred, D-19 |
-| An agent can bypass the proxy | It holds its own key and the network is open, so it can call the provider directly and go unmetered. The breakers guard against runaway and mistaken agents, not one avoiding them | Egress control, or the proxy holding the key |
+| An agent can bypass the proxy | Without `--key-env` it holds its own key and can call the provider directly on port 443 and go unmetered. With `--key-env` it holds only a placeholder, so a direct call is not authorised. An agent that signs in with a subscription instead of a key is not covered either way | Egress control by address |
 | No custom certificate authority | On a network that inspects TLS, the proxy cannot reach providers | Small; not built |
 | Budget is per run and fixed at start | No way to raise it on a held run; no budget across runs or per child | Later |
 | HTTP/1.1 only, one request per connection | Works with the common SDKs; slower than a pooled connection | Later |
+| Hosted agents are not covered | An agent that runs at another party has no local process for a supervisor to stop. KillHook's answer is that party acting on the order, or revoking the agent's grants; this implementation has neither | Not in 0.1 |
+| Several agents in one server process | A supervisor stops processes, so a kill stops every agent in that process. Stopping one of them needs a stop point inside that runtime | Not in 0.1 |
+| Agents spread over several machines | One supervisor covers one run on one machine. Parts of an agent elsewhere are not tracked | Not in 0.1 |
+| The model proxy speaks only two interfaces | Anthropic's and OpenAI's. An agent using another provider's interface is not metered, and gets no held key | Later |
 
 ## Sandbox escape through local services, found 2 December 2026
 
@@ -158,10 +169,76 @@ Known and left: a line written to the registration pipe that names another proce
 What this does not close:
 
 - **The network.** The agent can still reach any service on a loopback TCP port. A local daemon that takes commands over TCP is the same hole. This was already listed as "network open"; it is now the most serious gap. *Closed for TCP on 3 December 2026 (D-52), see below.*
-- **macOS.** The profile I wrote allows Mach service lookups, which is the macOS equivalent of this route (`launchctl`, `open`, AppleScript). **Treat macOS containment as not containing** until that is designed and tested on a Mac.
-- **Shared memory.** `/dev` is readable, so `/dev/shm` files of the user's other programs are readable. System V shared memory and message queues are not covered by Landlock at all.
+- **macOS.** The profile I wrote allows Mach service lookups, which is the macOS equivalent of this route (`launchctl`, `open`, AppleScript). **Treat macOS containment as not containing** until that is designed and tested on a Mac. *UNIX-socket and Mach routes closed on 3 December 2026 (D-58), tested on the macos-latest CI job; see below.*
+- **Shared memory.** `/dev` is readable, so `/dev/shm` files of the user's other programs are readable. System V shared memory and message queues are not covered by Landlock at all. *`/dev/shm` closed on 3 December 2026 (D-53), see below; System V is still open.*
 - **Inherited descriptors.** If the operator starts a run with its output connected to a datagram UNIX socket, the agent can aim that socket elsewhere.
 - **Programs that need local sockets** (a container client, `gpg-agent`, some editors' servers, Python's multiprocessing managers) fail inside a contained run. Python's `multiprocessing.Lock` already failed before this change, because `/dev/shm` is not writable.
+
+## The supervisor as a systemd user service, opt-in, 3 December 2026 (D-60, item H2)
+
+The anchor (D-59) cannot help if it is killed together with the supervisor. With `KILLHOOK_SYSTEMD=1`, the supervisor is the main process of a systemd user service of its own, and the user manager kills the service's whole control group when the supervisor exits, however it exits.
+
+- **Change.** `vf` starts the service with `systemd-run --user` and stays as the anchor, holding a socket to the supervisor. The run's whole environment, held keys included, goes over that socket, not into the service's definition. Terminal signals reach the run through it. The service's stop command latches the name and records the loss when the supervisor did not end the run. Without a reachable user manager, or off Linux, the run uses the anchor and says so. The anchor stays the default.
+- **Tested** by five new tests in `m8.rs`, which all failed first, on Ubuntu 26.04 with systemd 259. The supervisor runs in `killhook-<run id>.service`. With `vf` and the supervisor killed together, none of the agent's four processes (one in a new session) survives, the name is latched, and the order and report are written once, by rule. Neither a plain variable nor a held key appears in the service's definition or in `systemctl show`, and the agent still has the plain variable and the key's placeholder. With no user manager the run uses the anchor, warns, and returns the agent's status. An uncontained run is warned that it can leave the service. The whole suite also passes with `KILLHOOK_SYSTEMD=1` in both tracking modes, and a CI job runs it that way.
+- **Limits.** Contained runs only: an `--observed` agent can leave the control group (probe on Ubuntu 26.04: it moved itself into another of the user's services and survived). Ctrl-Z and logout with linger off are untested. Under a terminal the agent has its own pseudo-terminal, relayed by `systemd-run`.
+
+## A run fails closed when its supervisor dies, 3 December 2026 (D-59, item H1)
+
+Spike H showed that a supervisor killed with SIGKILL left the agent running: four of its processes survived, unlatched, and nothing could stop them by name.
+
+- **Change.** `vf killhook run` now starts the supervisor beneath it and stays as an anchor, instead of replacing itself with it. Both hold the subreaper role on Linux. Over a pipe the supervisor sends an explicit `finished` marker before it exits and, in observed tracking, the run's processes with their start times. If the pipe closes without `finished`, the anchor latches the name as killed, writes an order and a report issued by rule `supervisor-lost`, stops everything beneath it and every reported process whose start time still matches, reports `severed` and exits with 5. The supervisor is not restarted.
+- **Tested** on Ubuntu 26.04 in both tracking modes by `m7.rs`. The SIGKILL test failed first ("4 of the agent's 4 processes outlived their supervisor") and now passes: nothing survives, the name is latched, and the order and report name the rule. Four further tests show nothing changed for the user: Ctrl-C to the foreground group ends the run with 130 and no latch; a SIGTERM to `vf` is ignored as before and the agent's own status (7) comes back; an agent killed by SIGTERM gives 143; an agent reading from its terminal under `script` gets the line typed.
+- **Limits.** If the anchor and the supervisor are killed together, the run is not failed closed (H2 would cover this). On macOS the anchor knows only the processes the supervisor last listed (every 50 ms) and those still beneath it. A run now has one more process, the anchor, which only waits.
+
+## A supervisor from another build is refused, 3 December 2026 (D-55)
+
+During development a stale `killhookd` left beside a newer `violetfish` refused valid orders. Both binaries reported the same version (`0.0.1`), so a version check could not have told them apart.
+
+- **Change.** Both binaries carry a build identifier, set when they are compiled: the git commit, with `-dirty-` and a hash of the uncommitted changes when there are any; `v` and the version outside a git checkout (a packaged release). `KILLHOOK_BUILD_ID` at build time overrides it. `--version` prints it. Before `violetfish` starts a separate `killhookd` it compares the two and, on a mismatch, refuses to run and names both. `KILLHOOKD_BIN=self` is unchanged.
+- **Tested** by a new test in `m4.rs` (failed first: there was no identifier), and by hand on Ubuntu 26.04: two real binaries built with `KILLHOOK_BUILD_ID=forced-a` and `forced-b` are refused with both names; the same identifier on both runs; in a git checkout a clean build reports the commit, and two different uncommitted changes give two different identifiers.
+- **Limits.** The hash finds stale binaries and is not a security measure: anyone who can replace `killhookd` can make it print any identifier. Outside a git checkout every build of one version has the same identifier.
+
+## macOS: UNIX-socket and Mach routes closed, 3 December 2026 (D-58)
+
+The macOS profile allowed everything not denied, so a contained agent could reach any local service over a UNIX socket and look up any Mach service. On the first CI run on `macos-latest`, an agent got a helper outside the sandbox to read a file for it over a UNIX stream socket, and connected to another run's supervisor.
+
+- **Fix.** Two allow-lists in the profile, each written as one rule that names its exceptions. UNIX sockets: only the name resolver and the run's own supervisor socket (child agents register through it on macOS). Mach services: only `com.apple.TrustEvaluationAgent`. `--allow-unix-sockets` lifts the socket rule; the Mach rule stays.
+- **Each entry was shown to be needed**, by removing it on the CI job: without the resolver socket every lookup by host name fails (`curl` exit 6, `git` exit 128); without the run's own socket the six child-agent tests time out; without the trust service `curl` cannot verify a certificate. The system log socket was in the first draft; nothing failed without it, so it was removed. Of 20 Mach services in the first draft, the tools needed one; they also ask for user lookups, the notification centre, the log daemon and network configuration, and keep working when refused.
+- **Tested on macos-latest CI** (`m6.rs`, macOS only): a contained agent cannot get LaunchServices to start a program (`open` on an app it built). The same request starts the program outside any sandbox and under an allow-everything sandbox, both checked in the same run, so this route was open before. `launchctl submit` is refused under any sandbox, so its test shows nothing about the new rule. `sh`, `perl`, `python3`, `curl`, `git` and `node` work in a contained run. The m4 tests that failed on macOS now pass.
+- **Changed for the platform:** the m4 helper test's fixture accepts that macOS has no sequenced-packet UNIX sockets; its log showed no denial.
+
+Known limits:
+
+- **Not run on a real Mac**, only on the CI runner. Real coding agents, editors and GUI programs may need services the CLI tools did not.
+- **The profile still allows everything it does not deny.** File, socket, Mach and signal rules are restricted; other operations (IOKit, sysctl, AppleEvents sent without a Mach lookup, if any) are not.
+- **No TCP port rule and no shared-memory rule on macOS.**
+- **Tools that read user details** (`id -un`, `~user` expansion) get no answer, because user lookups go through a Mach service that is not allowed. The tested tools did not need them.
+
+## A connection flood no longer delays a kill, 3 December 2026 (D-57)
+
+On the GitHub runners, in observed mode (the macOS-style tracking), the operator's kill of a run took 5.9 s while another run held 200 connections to its supervisor, against a 2 s limit.
+
+- **Cause, confirmed.** The supervisor classified every caller by reading the whole process table, which in observed mode starts `ps`, under a lock the tracker held for the whole reading. 200 connections meant 200 readings, one at a time, ahead of the operator's. On Aroora (12 cores) the kill took 1.53 to 1.55 s in observed mode against 0.04 to 0.06 s in subreaper mode, so the 2 s test passed there and failed only on slower machines.
+- **Fix.** A caller is classified from what the tracker already knows, without a fresh reading: members already seen (observed mode) or the chain of parents above the caller (subreaper mode, read from its own `/proc/<pid>/stat` files), then the run marker, then whether a registered supervisor is above it. The tracker's lock is no longer held while `ps` runs. Measured by hand on Aroora after the fix: 0.06 s in observed mode.
+- **Tested by count, not time.** `status` now reports `process_table_reads` and `process_table_reads_for_callers`. A new test in `m4.rs` floods a run in observed mode with 201 connections from another run and allows at most four readings for callers. It failed before the fix with 204 readings on any machine. The existing 2 s test is unchanged; the observed-mode CI job passing again is the confirmation.
+- **Behaviour change.** In observed mode a process carrying this run's marker is treated as inside even before the tracker has seen it. The tracker already counted such processes as members, so this adds no trust the run did not already give the marker. In subreaper mode the marker alone never makes a caller inside.
+- **macOS.** Reading a caller's marker there still starts `ps` once per connection, but no longer under a lock, so connections do not queue behind each other or the operator's. Not run on a Mac.
+
+## The proxy holds the provider key, 3 December 2026 (D-54)
+
+The agent held its own API key, so it could call the provider directly and skip the budget and the loop breaker.
+
+- **Change.** `run --key-env NAME` (repeatable) reads `NAME` from the caller. The agent gets `NAME=killhook-held` instead (`killhook-held-NAME` when several keys are held, so the proxy knows which one a request means). The key goes to the supervisor in the supervisor's own environment, never on its command line, and the supervisor does not pass it to the agent. The proxy puts it in on the `anthropic` route's `x-api-key` and the `openai` route's `authorization: Bearer` header when the agent sent the placeholder there. Any other value is forwarded as written. It implies `--proxy`.
+- **Refused** with `--observed` and on systems other than Linux, because there nothing stops the agent from reading its supervisor's environment.
+- **Where the key is.** Only in the supervisor's environment and memory. A contained agent cannot read either: Landlock refuses `/proc/<supervisor>/environ`, `mem` and `maps`, and `process_vm_readv` (probe P22). Other programs running as the user outside the sandbox can read the supervisor's environment, like the operator key file; the user's own account is outside the threat model. The key is never written to the audit log, the run record or `status`, and its debug form prints `<held>`.
+- **Tested** by `in54a` to `in54d` in `m3.rs`, all of which failed before the change, three unit tests in `proxy.rs`, one in the command, and probe P22.
+
+Known limits:
+
+- **An agent that signs in with a subscription** instead of a key is not covered.
+- **Only the two built-in routes** get a held key, in the header each provider reads. A route added with `--upstream` never gets one, so a held key goes only to the upstream configured for `anthropic` or `openai`.
+- **A provider that takes the key elsewhere** (in the URL, or `authorization` for Anthropic's OAuth tokens) gets the placeholder.
+- **Not tested** against a real provider (item D), or on macOS.
 
 ## Loopback TCP closed, 3 December 2026 (D-52)
 
@@ -179,6 +256,21 @@ Known limits, not fixed here:
 - **Things that now fail in a contained run:** `ping` (ICMP sockets), anything that needs SCTP, MPTCP, VSOCK or raw sockets, and any local service on a port that is not allowed, such as a database the agent's tests need. Name it with `--allow-port`.
 - **macOS** has no port rule.
 - **Not tested:** IPv6 on a machine without it (the IPv6 test skips itself), kernels between 6.12 and 7.0, and real agents.
+
+## Shared memory out of reach, 3 December 2026 (D-53)
+
+`/dev` was readable as a whole, so a contained agent could read files in `/dev/shm` and list `/dev/mqueue`, where the user's other programs keep data. On the test machine `/dev/shm` held PostgreSQL's shared memory segments.
+
+- **Fix.** `/dev` is no longer in the read list. A contained agent gets only `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty`, `/dev/ptmx` and `/dev/pts`, readable and writable as before.
+- **Not listed on purpose:** `/dev/fd`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr`. They are links into `/proc/self`, which is readable, so they work without a rule. A rule for them would be wrong: the rule follows the link where it is built, in the supervisor, so `/dev/stdin` would allow whatever file the supervisor's own input is.
+- **Tested** by two tests in `m1.rs`: a decoy in `/dev/shm` (failed before the fix: the agent read it and listed both directories) and a check that the devices programs use still work. Probe P21 runs `python3`, `node`, `git`, `curl` and `cargo build` of a small crate in a contained run on Ubuntu 26.04: all work.
+
+Known limits:
+
+- **System V shared memory and message queues** are not covered by Landlock. Spike G looks at them.
+- **Python's `multiprocessing.Lock`** fails in a contained run because `/dev/shm` is not writable. It failed before this change too. `/dev/shm` stays closed.
+- **Other devices** (`/dev/kvm`, GPUs under `/dev/dri`, `/dev/net/tun`, serial ports) are not reachable from a contained run. An agent that needs one cannot have it yet; there is no option for it.
+- **Not tested:** real agents, and terminals other than the one the test machine gives.
 
 ## Found by independent review, 2 December 2026
 
@@ -204,6 +296,8 @@ Limits of these fixes:
 ## Found while building this
 
 After the algorithm identifier changed, the suite failed because `violetfish` picked up a `killhookd` binary left beside it by an earlier build, and that older supervisor refused the new orders. The refusal was correct. The tests now always use the built-in supervisor (`KILLHOOKD_BIN=self`). The lesson for a release: `violetfish` and `killhookd` must be installed as a matched pair, and there is no version check between them yet.
+
+IN-30d (an unreachable provider) failed twice in about twenty full-suite rounds on Ubuntu 26.04, once in each tracking mode; the assertion values were not kept. **Fixed 3 December 2026, cause unconfirmed.** The test freed the port it pointed the proxy at, so a test running beside it could start listening there. It now holds the port bound, not listening, for the whole test. It could not be made to fail in 75 runs before the fix, so the fix closes the one race found, not a proven cause. If it fails again, the check now keeps the assertion values.
 
 ## Dependencies
 

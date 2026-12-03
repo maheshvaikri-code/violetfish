@@ -354,6 +354,69 @@ fn an_agent_that_can_connect_still_gets_nothing_from_another_runs_supervisor() {
     );
 }
 
+#[test]
+fn a_flood_from_another_run_costs_its_supervisor_no_process_table_reads() {
+    // In observed mode every reading of the process table starts `ps`. If
+    // each connection reads it, 200 connections queue ahead of the
+    // operator's order (seen on CI: a kill took 5.9 s). Counted rather than
+    // timed, so the result does not depend on the machine's speed.
+    let env = Env::new("floodreads");
+    let child = env
+        .vf()
+        .env("KILLHOOK_TRACKING", "observed")
+        .args(["killhook", "run", "--name", "target", "--workspace"])
+        .arg(env.work())
+        .arg("--allow-ro")
+        .arg(agents_dir())
+        .args(["--", "sh"])
+        .arg(agents_dir().join("ignore_stop.sh"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    env.started.lock().unwrap().push(child);
+    let target = env.wait_for_run("target");
+    let reads = || {
+        let run = env.run_named("target").unwrap();
+        assert_eq!(run["tracking"], "observed", "{run}");
+        run["process_table_reads_for_callers"].as_u64().unwrap()
+    };
+    let before = reads();
+    let socket = client::list_runs(&env.paths())
+        .unwrap()
+        .into_iter()
+        .find(|run| run.name == target)
+        .unwrap()
+        .socket;
+    env.start_with(
+        "prowler",
+        &["--allow-unix-sockets"],
+        "perl",
+        "other_run.pl",
+        &[socket.to_str().unwrap()],
+    );
+    let log = wait_for_probe(&env);
+    // The prowler opens up to 200; macOS's default limit of 256 open files
+    // stops it sooner. A hundred is a flood either way.
+    let held: usize = log[1]
+        .strip_prefix("holding ")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{log:?}"));
+    assert!(held >= 100, "{log:?}");
+    let during = reads() - before;
+    // Only the test's own two status requests may read the table.
+    assert!(
+        during <= 4,
+        "{during} process-table reads for {} connections from another run",
+        held + 1
+    );
+    assert!(env
+        .killhook(&["kill", &target, "--reason", "done"])
+        .status
+        .success());
+}
+
 // ---- A kill landing while a run is starting ----
 
 #[test]
@@ -395,6 +458,85 @@ fn a_supervisor_does_not_start_an_agent_whose_name_is_latched() {
     );
     assert!(text(&output.stderr).contains("latched"), "{output:?}");
     assert!(env.runs().is_empty(), "no run is left registered");
+}
+
+// ---- A supervisor binary from another build (D-55) ----
+
+/// The build identifier this `violetfish` reports.
+fn own_build() -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_violetfish"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    let version = text(&output.stdout);
+    version
+        .split_once(" build ")
+        .map(|(_, id)| id.trim().to_string())
+        .unwrap_or_else(|| panic!("no build identifier in `{version}`"))
+}
+
+/// A `killhookd` that reports `build` and otherwise supervises like the real
+/// one, by handing over to this binary's built-in supervisor.
+fn killhookd_reporting(env: &Env, build: &str) -> PathBuf {
+    let path = env
+        .root
+        .join(format!("killhookd-{}", build.replace('/', "_")));
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = --version ]; then echo 'killhookd 0.0.1 (KillHook protocol 1) build {build}'; exit 0; fi\n\
+             if [ \"$1\" = supervise ]; then shift; exec '{}' __supervise \"$@\"; fi\n\
+             exit 2\n",
+            env!("CARGO_BIN_EXE_violetfish")
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+fn a_killhookd_from_another_build_is_refused_and_named() {
+    let env = Env::new("buildid");
+    let ours = own_build();
+    let marker = env.work().join("agent-ran");
+    let run = |killhookd: &Path| {
+        let _ = fs::remove_file(&marker);
+        env.vf()
+            .env("KILLHOOKD_BIN", killhookd)
+            .args(["killhook", "run", "--name", "builds", "--"])
+            .args(["sh", "-c", &format!("touch '{}'", marker.display())])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    // Another build, for example a stale one left beside this binary.
+    let stale = "0123456789ab-dirty-00000000deadbeef";
+    let output = run(&killhookd_reporting(&env, stale));
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains(stale) && stderr.contains(&ours),
+        "the refusal must name both builds: {stderr}"
+    );
+    assert!(!marker.exists(), "the agent ran under another build");
+
+    // A binary that reports no build at all is refused the same way.
+    let silent = env.root.join("killhookd-silent");
+    fs::write(&silent, "#!/bin/sh\necho 'killhookd 0.0.1'\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&silent, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = run(&silent);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!marker.exists());
+
+    // The same build is used.
+    let output = run(&killhookd_reporting(&env, &ours));
+    assert!(output.status.success(), "{output:?}");
+    assert!(marker.exists(), "the same build was refused");
 }
 
 // ---- A contained agent asking a service outside the sandbox to act for it ----

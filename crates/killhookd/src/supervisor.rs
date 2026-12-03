@@ -105,6 +105,8 @@ struct Shared {
     insiders: AtomicUsize,
     /// Connections from outside any run being served right now.
     outsiders: AtomicUsize,
+    /// Process-table readings made to classify callers (see `classify`).
+    reads_for_callers: AtomicU64,
     /// Orders and resets this supervisor has already acted on.
     applied: Mutex<BTreeSet<String>>,
     /// The epoch of the latest hold or kill applied to this run, by anyone.
@@ -770,6 +772,10 @@ fn status(shared: &Shared) -> Value {
             "started_at": shared.started_at,
             "containment": shared.spec.containment(),
             "tracking": shared.tracker.mode().as_str(),
+            // Readings of the process table: in all, and those made to tell
+            // who a caller is. The second must not grow with connections.
+            "process_table_reads": procs::table_reads(),
+            "process_table_reads_for_callers": shared.reads_for_callers.load(Ordering::Relaxed),
         }
     })
 }
@@ -836,10 +842,8 @@ enum Peer {
 /// carries another run's marker, or if any process above it is the
 /// supervisor of a registered run. Either sign is enough, because an agent
 /// can drop the marker but cannot change who started it.
-fn in_another_run(shared: &Shared, pid: i32) -> bool {
-    if procs::env_value(pid, track::MARKER).is_some() {
-        return true;
-    }
+/// Whether a registered supervisor other than this one is above `pid`.
+fn below_another_supervisor(shared: &Shared, pid: i32) -> bool {
     let me = std::process::id() as i32;
     let supervisors: Vec<i32> = crate::client::list_runs(&shared.paths)
         .unwrap_or_default()
@@ -848,23 +852,46 @@ fn in_another_run(shared: &Shared, pid: i32) -> bool {
         .map(|pid| pid as i32)
         .filter(|pid| *pid != me)
         .collect();
-    procs::ancestors_in(&procs::snapshot(), pid)
+    procs::ancestors(pid)
         .iter()
         .any(|ancestor| supervisors.contains(ancestor))
 }
 
+/// Classifies a caller and counts the process-table readings that took.
 fn classify(shared: &Shared, stream: &UnixStream) -> Peer {
-    match peer_pid(stream) {
-        Some(pid) => {
-            if shared.tracker.live().iter().any(|p| p.pid == pid) {
-                Peer::Inside(pid)
-            } else if in_another_run(shared, pid) {
-                Peer::OtherRun
-            } else {
-                Peer::Operator
-            }
+    let before = procs::table_reads_here();
+    let peer = classify_caller(shared, stream);
+    shared
+        .reads_for_callers
+        .fetch_add(procs::table_reads_here() - before, Ordering::Relaxed);
+    peer
+}
+
+/// Who a caller is, without a fresh reading of the process table for the
+/// run's own members: a connection must not cost a reading, or many of them
+/// delay the operator's (D-57).
+///
+/// * A process of the run, as the tracker already knows it, is inside.
+/// * Otherwise the run marker decides: this run's marker is inside in
+///   observed mode, where the tracker counts marked processes as members
+///   anyway; any other marker, or this run's marker on a process that is not
+///   beneath this supervisor in subreaper mode, is another run.
+/// * Without a marker, a registered supervisor above the caller makes it
+///   another run. Anything else is the operator.
+fn classify_caller(shared: &Shared, stream: &UnixStream) -> Peer {
+    let Some(pid) = peer_pid(stream) else {
+        return Peer::Unknown;
+    };
+    if shared.tracker.is_member(pid) {
+        return Peer::Inside(pid);
+    }
+    match procs::env_value(pid, track::MARKER) {
+        Some(id) if id == shared.tracker.run_id() && shared.tracker.mode() == Mode::Observed => {
+            Peer::Inside(pid)
         }
-        None => Peer::Unknown,
+        Some(_) => Peer::OtherRun,
+        None if below_another_supervisor(shared, pid) => Peer::OtherRun,
+        None => Peer::Operator,
     }
 }
 
@@ -988,8 +1015,33 @@ fn reap_children(window: Duration) {
     }
 }
 
-/// Runs the supervisor. Returns the exit status to use.
+/// Supervises one run and returns the agent's exit status. When started by
+/// an anchor (D-59), tells it on every way out that the run ended as meant;
+/// only a supervisor that dies leaves it untold. In a systemd service
+/// (D-60) a live marker stands for the run until then, which is how the
+/// service's stop command tells a lost supervisor from a finished run.
 pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
+    crate::anchor::attach();
+    let live = crate::anchor::live_marker(&paths, &spec.run_id);
+    let marked = !crate::anchor::in_service()
+        || paths
+            .ensure()
+            .and_then(|()| fs::write(&live, b""))
+            .map_err(|e| eprintln!("killhookd: cannot mark the run as live: {e}"))
+            .is_ok();
+    let record = paths.run_record(&spec.run_id);
+    let exit = if marked {
+        supervise_run(paths, spec)
+    } else {
+        1
+    };
+    let _ = fs::remove_file(record);
+    let _ = fs::remove_file(&live);
+    crate::anchor::finished(exit);
+    exit
+}
+
+fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
     if let Err(e) = paths.ensure() {
         eprintln!("killhookd: cannot prepare state directory: {e}");
         return 1;
@@ -1082,13 +1134,24 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     // Where the scope is enforced by a system tool rather than in this
     // process, the agent is started through that tool.
     let argv = match &spec.scope {
-        Some(file_scope) => scope::wrap(file_scope, &spec.command),
+        Some(file_scope) => scope::wrap_for(file_scope, Some(&socket), &spec.command),
         None => spec.command.clone(),
     };
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).current_dir(&spec.workspace);
     let (marker, run_id) = tracker.marker();
     command.env(marker, run_id);
+    // The anchor's pipe is the supervisor's alone.
+    command.env_remove(crate::anchor::FD_VARIABLE);
+    // Held keys stay with the proxy: the agent has only their placeholders.
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with(&proxy::held_variable("")))
+        {
+            command.env_remove(name);
+        }
+    }
     if let Some(proxy) = &proxy {
         command.envs(proxy.env());
     }
@@ -1142,6 +1205,7 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
         op: Mutex::new(()),
         insiders: AtomicUsize::new(0),
         outsiders: AtomicUsize::new(0),
+        reads_for_callers: AtomicU64::new(0),
         applied: Mutex::new(BTreeSet::new()),
         last_stop: AtomicU64::new(0),
         proxy,
@@ -1194,6 +1258,7 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
         }
     });
     let for_monitor = Arc::clone(&shared);
+    let mut reported: Vec<(i32, String)> = Vec::new();
     thread::spawn(move || loop {
         let observed = for_monitor.tracker.mode() == Mode::Observed;
         thread::sleep(if observed {
@@ -1206,6 +1271,15 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
         // it would miss processes that detach.
         if observed || !children.is_empty() {
             refresh_children(&for_monitor.tracker, &mut children);
+        }
+        drop(children);
+        // Without kernel help the anchor needs the list to fail closed.
+        if observed {
+            let members = for_monitor.tracker.members_with_start();
+            if members != reported {
+                crate::anchor::report_members(&members);
+                reported = members;
+            }
         }
     });
 
@@ -1257,6 +1331,7 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut allow_unix_sockets = false;
     let mut allow_all_ports = false;
     let mut tcp_ports: Vec<u16> = Vec::new();
+    let mut key_env: Vec<String> = Vec::new();
     let mut register_dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1305,6 +1380,7 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
                 .push(PathBuf::from(value)),
             "--register-dir" => register_dir = Some(PathBuf::from(value)),
             "--allow-port" => tcp_ports.push(parse_port(&value)?),
+            "--key-env" => key_env.push(value),
             "--budget" => {
                 proxy.get_or_insert_with(proxy::Config::default).budget =
                     Some(proxy::Budget::parse(&value)?)
@@ -1329,6 +1405,19 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
             other => return Err(format!("unknown option {other}")),
         }
         i += 2;
+    }
+    // A held key comes in this process's environment, not on its command
+    // line, which any process of the user can read.
+    for name in &key_env {
+        let key = std::env::var(proxy::held_variable(name))
+            .map_err(|_| format!("--key-env {name}: the key was not passed to the supervisor"))?;
+        proxy
+            .get_or_insert_with(proxy::Config::default)
+            .held_keys
+            .push(proxy::HeldKey::new(
+                proxy::placeholder(name, key_env.len()),
+                key,
+            ));
     }
     if let Some(config) = &proxy {
         if matches!(config.budget, Some(proxy::Budget::Usd(_))) && config.prices.is_empty() {

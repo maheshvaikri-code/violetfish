@@ -34,9 +34,10 @@ The agent is assumed able to run arbitrary code as the sandboxed user.
 | Unlatching itself | Socket, state and keys unreachable from the sandbox; reset needs a key enrolled for `reset` | Backend and supervisor |
 | Keeping the supervisor too busy to take an order | One thread per connection; connections from inside the run are capped and time-limited | Supervisor |
 | A sub-agent claiming another agent's name | The supervisor names a child from the kernel's view of the caller | Supervisor |
-| Asking a local service to act outside the sandbox (systemd user manager, container daemon, SSH agent) over a UNIX socket | System-call filter: the agent cannot create a UNIX socket | Backend (Linux). **Open on macOS** |
+| Asking a local service to act outside the sandbox (systemd user manager, container daemon, SSH agent) over a UNIX socket | Linux: system-call filter, the agent cannot create a UNIX socket. macOS: the profile allows connecting only to the name resolver and the run's own supervisor socket | Backend |
+| Asking a macOS system service to start a program outside the sandbox (LaunchServices `open`, launchd jobs) | The profile allows looking up one Mach service, `com.apple.TrustEvaluationAgent`; LaunchServices and the rest are unreachable. Tested on macos-latest CI | Backend (macOS) |
 | The same over a loopback TCP port | Landlock port rule: TCP connections only to ports 53, 80, 443, the model proxy and ports the operator names. The system-call filter refuses the kinds of socket the rule does not cover (MPTCP, SCTP, VSOCK and others). Local services on an allowed port, and all UDP services, stay reachable | Backend (Linux). **Open on macOS** |
-| Reading other programs' shared memory | **Nothing yet** | Needs a narrower device list |
+| Reading other programs' shared memory | `/dev/shm` and `/dev/mqueue` are outside the file scope; only named devices are allowed | Backend (Linux). System V shared memory and message queues are not covered. **Open on macOS** |
 | False account of events | Reports written only by the daemon from its own observation | Reporter |
 | Runaway spend (M2) | Pre-call budget check and loop breaker | Model proxy |
 
@@ -47,7 +48,7 @@ The agent is assumed able to run arbitrary code as the sandboxed user.
 - Damage inside the project folder itself. Use version control.
 - Actions already completed before an order is issued.
 - Work the agent started on other systems. It is listed as residual at best; in 0.1 it is not tracked at all.
-- Model calls that bypass the proxy.
+- Model calls that bypass the proxy. With `--key-env` the agent does not hold the key, so a call that bypasses the proxy is not authorised; an agent that signs in with a subscription instead of a key is not covered.
 - An attacker with the operator's own account. The daemon runs as the operator and trusts that account.
 - A sandbox escape in the chosen backend.
 - Runs in Observed mode, which have no file scope.

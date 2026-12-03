@@ -21,9 +21,10 @@ Starts `<command>` under `killhookd` and prints the run's name.
 | `--allow-ro <path>` | Let the agent read and execute this path. Repeatable | None |
 | `--allow-rw <path>` | Let the agent read and write this path. Repeatable | None |
 | `--observed` | Run without file scope or signal scope. Printed as a warning and recorded in reports | Off |
-| `--allow-unix-sockets` | Let the agent create UNIX sockets. By default a contained agent on Linux cannot, because any local service listening on one could act for it outside the sandbox. Use only for an agent that needs a specific local service, and know that it reopens that route | Off |
+| `--allow-unix-sockets` | Let the agent create and connect to UNIX sockets. By default a contained agent cannot (on macOS it may reach only the name resolver and its own supervisor), because any local service listening on one could act for it outside the sandbox. Use only for an agent that needs a specific local service, and know that it reopens that route | Off |
 | `--allow-port <n>` | Let the agent connect to TCP port `n` on any address. By default a contained agent on Linux can connect only to ports 53, 80 and 443, and to the model proxy when it is on, because a local service listening on another port could act for it outside the sandbox. Repeatable | None |
 | `--allow-all-ports` | Let the agent connect to any TCP port. Printed as a warning. Cannot be combined with `--allow-port` | Off |
+| `--key-env <NAME>` | Let the proxy hold the provider key in variable `NAME`. The agent gets `NAME=killhook-held` (`killhook-held-NAME` when several are held) and the proxy puts the real key in on the way to the provider: in `x-api-key` on the `anthropic` route, in `authorization: Bearer` on the `openai` route. Turns the proxy on. Repeatable. Linux only, and not with `--observed` | None |
 | `--proxy` | Send the agent's model calls through the supervisor's proxy and count them | Off |
 | `--budget <amount>` | Limit for the run: `<n>calls`, `<n>tok` (input plus output tokens) or `<amount>usd`. Turns the proxy on | No limit |
 | `--prices <file>` | Price table for a budget in `usd`: `{"<model prefix>": {"input": 3.0, "output": 15.0}}`, in dollars per million tokens. The longest matching prefix wins | None |
@@ -116,7 +117,8 @@ Keys live under the state directory, which a contained agent cannot reach.
 | `KILLHOOK_STATE_DIR` | Where state, sockets, keys and the audit log are kept |
 | `KILLHOOK_HOMES_DIR` | Where the private homes of contained agents are kept |
 | `KILLHOOK_TRACKING` | `observed` makes the supervisor track processes by watching the process table, as it must on macOS. For testing that path on Linux |
-| `KILLHOOKD_BIN` | The supervisor binary to use. `self` selects the one built into `violetfish`. Unset, a `killhookd` beside `violetfish` is used if present, else the built-in one |
+| `KILLHOOK_SYSTEMD` | `1` runs the supervisor as a systemd user service of its own, on Linux, so that a contained run is stopped even if `vf` and the supervisor are killed together (D-60). Without a reachable user manager the run uses the default anchor and says so |
+| `KILLHOOKD_BIN` | The supervisor binary to use. `self` selects the one built into `violetfish`. Unset, a `killhookd` beside `violetfish` is used if present, else the built-in one. A separate `killhookd` must report the same build as `violetfish --version`, or the run is refused naming both builds (D-55) |
 
 ## report
 
@@ -145,7 +147,7 @@ Human-readable by default. `--json` prints records in the shapes defined in `spe
 | 2 | Usage error |
 | 3 | Refused: the name or an ancestor is latched |
 | 4 | The daemon could not be reached or started |
-| 5 | Order applied but something is residual (`severed`) |
+| 5 | Order applied but something is residual (`severed`). For `run`: also when the supervisor died before the run ended and `vf` failed the run closed (D-59) |
 | other | For `run` without `--detach`: the command's own exit status |
 
 `--reason` is required for `hold`, `kill` and `reset`, because the protocol requires every order and reset to carry one.
