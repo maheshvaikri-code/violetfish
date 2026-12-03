@@ -3,6 +3,10 @@
 //! Milestone M1, Observed mode: one supervisor process per run. See
 //! docs/STATUS.md for what is and is not implemented.
 
+/// The build this code comes from, compared by `violetfish` before it starts
+/// a separate `killhookd` (D-55). Set by `build.rs`.
+pub const BUILD_ID: &str = env!("KILLHOOK_BUILD_ID");
+
 pub mod audit;
 pub mod client;
 pub mod latch;

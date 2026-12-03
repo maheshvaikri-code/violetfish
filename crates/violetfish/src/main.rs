@@ -309,29 +309,48 @@ fn find_killhookd() -> PathBuf {
     PathBuf::from("killhookd")
 }
 
+/// The build identifier a `killhookd` binary reports in `--version`, if any.
+fn build_of(killhookd: &Path) -> Option<String> {
+    let output = Command::new(killhookd).arg("--version").output().ok()?;
+    let version = String::from_utf8_lossy(&output.stdout);
+    let (_, id) = version.split_once(" build ")?;
+    Some(id.split_whitespace().next()?.to_string())
+}
+
 /// The command that starts a supervisor: the `killhookd` binary when it is
 /// installed beside this one or named by `KILLHOOKD_BIN`, otherwise this
 /// binary's own built-in supervisor. `KILLHOOKD_BIN=self` always selects the
-/// built-in one, which cannot be a different version from this tool.
-fn supervisor_command() -> Command {
+/// built-in one. A separate binary must come from the same build as this
+/// one, or the run is refused (D-55): a stale supervisor once refused valid
+/// orders.
+fn supervisor_command() -> Result<Command, Failure> {
     let killhookd = find_killhookd();
     let named = std::env::var_os("KILLHOOKD_BIN");
     let builtin = named.as_deref() == Some(std::ffi::OsStr::new("self"));
     if !builtin && (named.is_some() || killhookd.is_absolute()) {
+        let theirs = build_of(&killhookd);
+        if theirs.as_deref() != Some(killhookd::BUILD_ID) {
+            return Err(failed(format!(
+                "refused: {} is build {}, but this violetfish is build {}. Use the killhookd from the same build, or set KILLHOOKD_BIN=self to use the supervisor built into this binary.",
+                killhookd.display(),
+                theirs.as_deref().unwrap_or("unknown (it reports none)"),
+                killhookd::BUILD_ID
+            )));
+        }
         let mut command = Command::new(killhookd);
         command.arg("supervise");
-        return command;
+        return Ok(command);
     }
     match std::env::current_exe() {
         Ok(me) => {
             let mut command = Command::new(me);
             command.arg("__supervise");
-            command
+            Ok(command)
         }
         Err(_) => {
             let mut command = Command::new(killhookd);
             command.arg("supervise");
-            command
+            Ok(command)
         }
     }
 }
@@ -564,7 +583,7 @@ fn run(args: &[String]) -> Result<u8, Failure> {
 
     // Replace this process with the supervisor, which keeps the terminal.
     // The supervisor's own environment is the agent's environment.
-    let error = supervisor_command()
+    let error = supervisor_command()?
         .args(["--name", &name, "--run-id", &run_id])
         .arg("--workspace")
         .arg(&workspace)
@@ -1142,9 +1161,10 @@ fn main() -> ExitCode {
     let outcome = match args.first().map(String::as_str) {
         Some("--version") | Some("-V") => {
             println!(
-                "violetfish {} (KillHook protocol {})",
+                "violetfish {} (KillHook protocol {}) build {}",
                 env!("CARGO_PKG_VERSION"),
-                PROTOCOL_VERSION
+                PROTOCOL_VERSION,
+                killhookd::BUILD_ID
             );
             Ok(0)
         }

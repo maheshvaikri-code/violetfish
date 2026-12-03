@@ -460,6 +460,85 @@ fn a_supervisor_does_not_start_an_agent_whose_name_is_latched() {
     assert!(env.runs().is_empty(), "no run is left registered");
 }
 
+// ---- A supervisor binary from another build (D-55) ----
+
+/// The build identifier this `violetfish` reports.
+fn own_build() -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_violetfish"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    let version = text(&output.stdout);
+    version
+        .split_once(" build ")
+        .map(|(_, id)| id.trim().to_string())
+        .unwrap_or_else(|| panic!("no build identifier in `{version}`"))
+}
+
+/// A `killhookd` that reports `build` and otherwise supervises like the real
+/// one, by handing over to this binary's built-in supervisor.
+fn killhookd_reporting(env: &Env, build: &str) -> PathBuf {
+    let path = env
+        .root
+        .join(format!("killhookd-{}", build.replace('/', "_")));
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = --version ]; then echo 'killhookd 0.0.1 (KillHook protocol 1) build {build}'; exit 0; fi\n\
+             if [ \"$1\" = supervise ]; then shift; exec '{}' __supervise \"$@\"; fi\n\
+             exit 2\n",
+            env!("CARGO_BIN_EXE_violetfish")
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+fn a_killhookd_from_another_build_is_refused_and_named() {
+    let env = Env::new("buildid");
+    let ours = own_build();
+    let marker = env.work().join("agent-ran");
+    let run = |killhookd: &Path| {
+        let _ = fs::remove_file(&marker);
+        env.vf()
+            .env("KILLHOOKD_BIN", killhookd)
+            .args(["killhook", "run", "--name", "builds", "--"])
+            .args(["sh", "-c", &format!("touch '{}'", marker.display())])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    // Another build, for example a stale one left beside this binary.
+    let stale = "0123456789ab-dirty-00000000deadbeef";
+    let output = run(&killhookd_reporting(&env, stale));
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains(stale) && stderr.contains(&ours),
+        "the refusal must name both builds: {stderr}"
+    );
+    assert!(!marker.exists(), "the agent ran under another build");
+
+    // A binary that reports no build at all is refused the same way.
+    let silent = env.root.join("killhookd-silent");
+    fs::write(&silent, "#!/bin/sh\necho 'killhookd 0.0.1'\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&silent, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = run(&silent);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!marker.exists());
+
+    // The same build is used.
+    let output = run(&killhookd_reporting(&env, &ours));
+    assert!(output.status.success(), "{output:?}");
+    assert!(marker.exists(), "the same build was refused");
+}
+
 // ---- A contained agent asking a service outside the sandbox to act for it ----
 
 /// A helper outside the sandbox that reads any file it is asked for, as the

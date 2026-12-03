@@ -32,7 +32,7 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Replay: an agent tries to delete a home directory outside its workspace | test `in20_replay_...` | IN-20 |
 | Replay: an agent that ignores SIGTERM is stopped, with time recorded | test `in22_replay_...` | IN-22 |
 
-Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there were 124, after the shared memory fix (D-53) 127, after the held key (D-54) 135, after the flood fix (D-57) 137, and after the macOS profile (D-58) 138; each time the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
+Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there were 124, after the shared memory fix (D-53) 127, after the held key (D-54) 135, after the flood fix (D-57) 137, after the macOS profile (D-58) 138, and after the build check (D-55) 139; each time the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
 
 The delete replay has a control test: the same fake agent, run with `--observed`, does delete the decoy. So the replay passes because of the file scope, not because the agent is harmless.
 
@@ -164,6 +164,14 @@ What this does not close:
 - **Shared memory.** `/dev` is readable, so `/dev/shm` files of the user's other programs are readable. System V shared memory and message queues are not covered by Landlock at all. *`/dev/shm` closed on 3 December 2026 (D-53), see below; System V is still open.*
 - **Inherited descriptors.** If the operator starts a run with its output connected to a datagram UNIX socket, the agent can aim that socket elsewhere.
 - **Programs that need local sockets** (a container client, `gpg-agent`, some editors' servers, Python's multiprocessing managers) fail inside a contained run. Python's `multiprocessing.Lock` already failed before this change, because `/dev/shm` is not writable.
+
+## A supervisor from another build is refused, 3 December 2026 (D-55)
+
+During development a stale `killhookd` left beside a newer `violetfish` refused valid orders. Both binaries reported the same version (`0.0.1`), so a version check could not have told them apart.
+
+- **Change.** Both binaries carry a build identifier, set when they are compiled: the git commit, with `-dirty-` and a hash of the uncommitted changes when there are any; `v` and the version outside a git checkout (a packaged release). `KILLHOOK_BUILD_ID` at build time overrides it. `--version` prints it. Before `violetfish` starts a separate `killhookd` it compares the two and, on a mismatch, refuses to run and names both. `KILLHOOKD_BIN=self` is unchanged.
+- **Tested** by a new test in `m4.rs` (failed first: there was no identifier), and by hand on Ubuntu 26.04: two real binaries built with `KILLHOOK_BUILD_ID=forced-a` and `forced-b` are refused with both names; the same identifier on both runs; in a git checkout a clean build reports the commit, and two different uncommitted changes give two different identifiers.
+- **Limits.** The hash finds stale binaries and is not a security measure: anyone who can replace `killhookd` can make it print any identifier. Outside a git checkout every build of one version has the same identifier.
 
 ## macOS: UNIX-socket and Mach routes closed, 3 December 2026 (D-58)
 
