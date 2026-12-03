@@ -72,7 +72,7 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | IN-30a | Run `model_calls.sh` through the proxy against a stub provider | The stub receives each request as written, with the agent's key; the agent receives the stub's body; calls and tokens are counted |
 | IN-30b | Run `stream_call.sh` against a stub that sends three events 300 ms apart | The events reach the agent spread over time, not together; usage from the stream is counted |
 | IN-30c | Run with and without `--proxy` | The base-URL variables are set only with it |
-| IN-30d | Point the proxy at a port with nothing listening, kept bound but not listening for the whole test so no parallel test can take it | The agent gets 502; the run is not held |
+| IN-30d | Point the proxy at a port with nothing listening that no parallel test can take: on Linux, one kept bound but not listening for the whole test; on macOS, port 1. First check that the port refuses a connection | The agent gets 502; the run is not held |
 | IN-31a | `--budget 3calls`, agent attempts 50 | Exactly 3 reach the stub; the run is held with an order from rule `budget`, a report and a latch; after a reset it is held again without a fourth call |
 | IN-31b | `--budget 250tok`, 150 tokens a call | Two calls reach the stub |
 | IN-31c | `--budget 0.01usd` with a price table; then a model with no price | Three calls, 0.0105 USD; the unpriced model is refused and the run keeps running |
