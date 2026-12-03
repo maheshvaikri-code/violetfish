@@ -15,7 +15,7 @@ IN-21,T1 Incident replay,Replay: staging task uses a production credential,S,Don
 IN-22,T1 Incident replay,Replay: agent ignores the stop,S,Done,IN-13,Stopped and time recorded
 IN-23,T1 Incident replay,Replay: agent launched with auto-approve flags,S,To do,"IN-11, IN-12",Still contained
 IN-24,T1 Incident replay,Usability check: a normal coding session under the sandbox,M,To do,"IN-11, IN-12",A real task completes without relaxing the sandbox
-IN-30,M2 Breakers and names,Model proxy attached by environment variable,L,In progress,IN-10,Model calls pass through with no agent change
+IN-30,M2 Breakers and names,Model proxy attached by environment variable,L,Done,IN-10,Model calls pass through with no agent change
 IN-31,M2 Breakers and names,Hard budget cap per run,M,Done,IN-30,The call that would exceed the cap does not happen
 IN-32,M2 Breakers and names,Loop breaker on repeated identical calls,M,Done,IN-30,A scripted loop is held within N repeats
 IN-33,M2 Breakers and names,ANL names for runs and children,M,Done,IN-13,An order on a run name stops its children

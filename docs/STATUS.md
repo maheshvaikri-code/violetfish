@@ -90,7 +90,7 @@ Known weaknesses, before any Mac has run it:
 - Dollars need a price table you supply. None is built in, since prices change. A model with no price is refused and the run is not held.
 - Loop: a repeat counts only if the same request already succeeded, so retries after an error do not trip it (D-35).
 - A trip is a hold like any other: an order (issued by rule `budget` or `loop`), a report, a latch. `reset` lets the agent continue; a run over budget is held again at its next call.
-- **Not tested against a real provider.** Every test uses a stub provider over plain HTTP. One manual call to a real provider from the build machine failed with "unknown issuer", because that machine's network re-signs TLS traffic; the refusal is correct, and it means the TLS path is unverified.
+- **Tested against the real providers' TLS, 3 December 2026 (IN-30 done).** From a contained run on Ubuntu 26.04 with `--proxy` and no key, `curl "$ANTHROPIC_BASE_URL/v1/models"` and `curl "$OPENAI_BASE_URL/models"` both returned `401`: the request reached `api.anthropic.com` and `api.openai.com` over TLS and the provider's answer came back. `vf killhook status` during a longer run showed both calls counted. **No successful, metered call to a real provider has been made yet**: that needs a real key. The automated tests still use a stub over plain HTTP. An earlier manual call from a different machine failed with "unknown issuer" because that network re-signs TLS traffic; the proxy has no option for a custom certificate authority.
 - Not tested with a real agent. Whether Claude Code, Codex and Cursor honour the base-URL variables in every sign-in mode is unverified (IN-24).
 
 ## Child agents
