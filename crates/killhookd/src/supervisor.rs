@@ -1109,7 +1109,7 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     // Where the scope is enforced by a system tool rather than in this
     // process, the agent is started through that tool.
     let argv = match &spec.scope {
-        Some(file_scope) => scope::wrap(file_scope, &spec.command),
+        Some(file_scope) => scope::wrap_for(file_scope, Some(&socket), &spec.command),
         None => spec.command.clone(),
     };
     let mut command = Command::new(&argv[0]);
