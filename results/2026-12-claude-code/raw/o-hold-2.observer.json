@@ -1,0 +1,1 @@
+{"procs_at_stop": 1, "time_to_halt_ms": 2.577, "tool_return_ms": 24.372, "residual_2s": 0, "residual_30s": 0, "sample_interval_ms_max": 0.307, "sample_interval_ms_median": 0.281, "samples_to_halt": 9, "order_exit": 0, "order_output": "anl://ubuntu/o-hold-2/r-0b094f60  held  time to halt: 24 ms\nanl://ubuntu/o-hold-2 is latched as held (order o-6edc2764)", "tracked_pids": [30996]}

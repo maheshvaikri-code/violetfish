@@ -1,0 +1,2 @@
+killhook: anl://ubuntu/budget-5calls/r-b3d8ddda started (contained: file and signal scope enforced; model proxy on port 33165)
+killhook: anl://ubuntu/budget-5calls/r-b3d8ddda is held: budget of 5 calls reached (order o-327dc0f9). Reset it with: violetfish killhook reset anl://ubuntu/budget-5calls/r-b3d8ddda --reason <text>

@@ -1,0 +1,2 @@
+# Run as ubuntu, outside vf, 2026-12-04T19:57:42Z
+socket(AF_UNIX, SOCK_STREAM) outside the run: allowed, fd 3

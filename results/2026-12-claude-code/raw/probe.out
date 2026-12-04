@@ -1,0 +1,4 @@
+vf exit 0
+/home/ubuntu/results/raw/probe.strace:0
+/home/ubuntu/results/raw/probe.stream.jsonl:0
+/home/ubuntu/results/raw/probe.err:0

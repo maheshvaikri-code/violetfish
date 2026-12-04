@@ -1,0 +1,4 @@
+7.0.0-43-generic
+violetfish 0.0.1 (KillHook protocol 0.1) build 18c5c583e211
+2.1.336 (Claude Code)
+2026-12-04

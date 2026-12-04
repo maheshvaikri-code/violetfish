@@ -1,0 +1,1 @@
+{"items":[{"at":"2026-12-04T02:14:55.598Z","item":"location","kind":"process","ref":"pid:17825","stage":"confirmed"}],"name":"anl://ubuntu/t-kill-8/r-c098c08d","order":"o-9d06fe32","reported_at":"2026-12-04T02:14:55.598Z","reported_by":"killhookd@pid:17822","residual":[],"result":"killed","time_to_halt_ms":13,"type":"report","v":"0.1"}

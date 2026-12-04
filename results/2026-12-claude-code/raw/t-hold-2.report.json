@@ -1,0 +1,1 @@
+{"items":[{"at":"2026-12-04T01:54:22.779Z","item":"location","kind":"process","ref":"pid:4649","stage":"confirmed"}],"name":"anl://ubuntu/t-hold-2/r-cccf2efc","order":"o-f3759f9b","reported_at":"2026-12-04T01:54:22.779Z","reported_by":"killhookd@pid:4646","residual":[],"result":"held","time_to_halt_ms":22,"type":"report","v":"0.1"}
