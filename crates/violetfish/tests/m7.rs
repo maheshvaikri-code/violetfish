@@ -151,6 +151,15 @@ fn an_agent_does_not_outlive_a_supervisor_killed_with_sigkill() {
         .and_then(|run| run.record["supervisor_pid"].as_i64())
         .expect("the run records its supervisor") as i32;
 
+    // On macOS the anchor knows only the processes on the list the
+    // supervisor last sent it, every 50 ms (docs/STATUS.md, known gap "macOS:
+    // processes started in the last polling interval"). Status reads the
+    // processes live, so without a wait the supervisor can die before the
+    // anchor has any list. Four intervals let the list arrive, so the test
+    // asserts what is claimed. This does not close the gap.
+    #[cfg(target_os = "macos")]
+    sleep(Duration::from_millis(4 * 50));
+
     // The supervisor dies without any chance to clean up.
     assert!(kill("-KILL", supervisor), "could not kill the supervisor");
 
