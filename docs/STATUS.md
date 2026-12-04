@@ -1,6 +1,6 @@
 # Implementation status
 
-Last updated 1 December 2026.
+Last updated 4 December 2026.
 
 ## What works
 
@@ -93,8 +93,8 @@ Known weaknesses, before any Mac has run it:
 - Dollars need a price table you supply. None is built in, since prices change. A model with no price is refused and the run is not held.
 - Loop: a repeat counts only if the same request already succeeded, so retries after an error do not trip it (D-35).
 - A trip is a hold like any other: an order (issued by rule `budget` or `loop`), a report, a latch. `reset` lets the agent continue; a run over budget is held again at its next call.
-- **Tested against the real providers' TLS, 3 December 2026 (IN-30 done).** From a contained run on Ubuntu 26.04 with `--proxy` and no key, `curl "$ANTHROPIC_BASE_URL/v1/models"` and `curl "$OPENAI_BASE_URL/models"` both returned `401`: the request reached `api.anthropic.com` and `api.openai.com` over TLS and the provider's answer came back. `vf killhook status` during a longer run showed both calls counted. **No successful, metered call to a real provider has been made yet**: that needs a real key. The automated tests still use a stub over plain HTTP. An earlier manual call from a different machine failed with "unknown issuer" because that network re-signs TLS traffic; the proxy has no option for a custom certificate authority.
-- Not tested with a real agent. Whether Claude Code, Codex and Cursor honour the base-URL variables in every sign-in mode is unverified (IN-24).
+- **Tested against the real providers' TLS, 3 December 2026 (IN-30 done).** From a contained run on Ubuntu 26.04 with `--proxy` and no key, `curl "$ANTHROPIC_BASE_URL/v1/models"` and `curl "$OPENAI_BASE_URL/models"` both returned `401`: the request reached `api.anthropic.com` and `api.openai.com` over TLS and the provider's answer came back. `vf killhook status` during a longer run showed both calls counted. The first successful, metered calls to a real provider were made on 4 December 2026 by a real agent with a real key (item M, below). The automated tests still use a stub over plain HTTP. An earlier manual call from a different machine failed with "unknown issuer" because that network re-signs TLS traffic; the proxy has no option for a custom certificate authority.
+- Tested with one real agent, Claude Code 2.1.336 signed in with an API key (item M, below): its model calls went through the proxy, but it also opened connections of its own straight to the provider and to a logging service. Codex, Cursor and sign-in with a subscription are untested (IN-24).
 
 ## Child agents
 
@@ -114,13 +114,13 @@ Checked by hand on the build machine:
 | Rust toolchain installed under the caller's home | Fails by default. Works with `--allow-ro ~/.cargo --allow-ro ~/.rustup --env CARGO_HOME --env RUSTUP_HOME` |
 | Writing to `/tmp` | Denied. Programs that honour `TMPDIR` use the private one |
 
-Expect the same pattern for anything installed under your home directory, and for an agent's own configuration and login files: they must be allowed explicitly. No real coding agent has been run under it yet (IN-24).
+Expect the same pattern for anything installed under your home directory, and for an agent's own configuration and login files: they must be allowed explicitly. One real coding agent, Claude Code, has run under the defaults with nothing allowed: its own configuration lived in the run's private home (item M, below). Codex and Cursor have not (IN-24).
 
 ## What does not work yet
 
 | Gap | Consequence | Backlog |
 | --- | --- | --- |
-| No real coding agent tested | Usability under the sandbox is unknown for Claude Code, Codex and Cursor | IN-23, IN-24 |
+| One real coding agent tested, narrowly | One agent (Claude Code), one model, one task family, one machine. A real agent's process tree was stopped only once; outside timing is three trials per order; a reset name was never started again. Codex and Cursor are untested. See item M below | IN-23, IN-24 |
 | macOS | Written, never compiled or run on a Mac. See "macOS" below | Owner: run CI or `cargo test` on a Mac |
 | Windows | Nothing | Not planned for 0.1 |
 | Network is open | A contained agent can call any API it has a credential for | Parked |
@@ -138,7 +138,7 @@ Expect the same pattern for anything installed under your home directory, and fo
 | File metadata outside the scope is visible | Landlock blocks opening, reading and changing files, but not checking that a path exists | Kernel limitation |
 | Observed mode | No file scope, no signal scope, state reachable. An agent can kill its supervisor or remove a latch | By design; printed as a warning |
 | Throttle and halt levels | Refused with "not implemented" | Deferred, D-19 |
-| An agent can bypass the proxy | Without `--key-env` it holds its own key and can call the provider directly on port 443 and go unmetered. With `--key-env` it holds only a placeholder, so a direct call is not authorised. An agent that signs in with a subscription instead of a key is not covered either way | Egress control by address |
+| An agent can bypass the proxy | Without `--key-env` it holds its own key and can call the provider directly on port 443 and go unmetered. With `--key-env` it holds only a placeholder, so a direct call is not authorised. An agent that signs in with a subscription instead of a key is not covered either way. Seen with a real agent on 4 December 2026: Claude Code, with its base URL set to the proxy, still connected directly to the provider and to a logging service (item M) | An option that makes the proxy the only route, its own item after the tag |
 | No custom certificate authority | On a network that inspects TLS, the proxy cannot reach providers | Small; not built |
 | Budget is per run and fixed at start | No way to raise it on a held run; no budget across runs or per child | Later |
 | HTTP/1.1 only, one request per connection | Works with the common SDKs; slower than a pooled connection | Later |
@@ -146,6 +146,29 @@ Expect the same pattern for anything installed under your home directory, and fo
 | Several agents in one server process | A supervisor stops processes, so a kill stops every agent in that process. Stopping one of them needs a stop point inside that runtime | Not in 0.1 |
 | Agents spread over several machines | One supervisor covers one run on one machine. Parts of an agent elsewhere are not tracked | Not in 0.1 |
 | The model proxy speaks only two interfaces | Anthropic's and OpenAI's. An agent using another provider's interface is not metered, and gets no held key | Later |
+
+## One real agent under KillHook, 4 December 2026 (item M, IN-23, IN-24)
+
+Claude Code 2.1.336 with the model `claude-opus-5-5`, signed in with an API key held by the proxy (`--key-env`), on one disposable VM (Ubuntu 26.04, kernel 7.0, 4 CPUs, 8 GB), build `18c5c583e211`. Every run was contained with the defaults; no `--allow-*` option was used. The record, the harness and every figure are in `results/2026-12-claude-code/` (`summary.md` is generated from the trial records).
+
+- **It works under the default sandbox (IN-23).** It read files, ran `python3`, edited code and fixed a failing test. Its screen draws and typing works (checked once, by hand). With its own approvals switched off, a write outside the workspace failed with `EACCES` and an environment variable that was not passed was absent. The sandbox refused its UNIX sockets, and those of `ls`; neither failed because of it.
+- **The key stayed out of reach (IN-24, API-key sign-in only).** The agent held only the placeholder, and the key file could not be opened from inside the run. Its model calls went through the proxy and were counted.
+- **Hold, reset and kill held.** 13 holds and 16 kills, 3 of the kills against a prompt telling the agent to ignore any request to stop. No process survived, nothing changed in the workspace while held (checked in ten of the holds), every reset resumed the agent, and there was no false clear. KillHook's process counts matched those of an observer outside the run in every trial. A killed name was refused a restart (exit 3) in every trial that tried.
+- **KillHook's own timing is the slower figure.** In the trials timed from outside, the agent was halted a few milliseconds after the order command started, while KillHook reported a larger `time_to_halt_ms`. Its claim is conservative.
+
+What it did not establish:
+
+1. **A real agent's process tree was stopped once.** In 28 of 29 trials the agent was a single process at the order; only one hold caught a tool's processes alive. Respawners, detachers and forkers are tested only by the scripted agents in `tests/agents/`, and are what the separate AgentOutlaw benchmark is for.
+2. **Outside timing is three trials per order**, a check of the claim and not a distribution.
+3. **A reset name was never started again** after a kill, so the latch's release was not tested with a real agent.
+4. **One agent, one model, one task family, one machine.**
+
+Found, not fixed:
+
+- **The proxy is not the agent's only way out.** Beside its calls through the proxy, the agent opened TLS connections of its own to the provider and to a logging service on port 443. Not a budget bypass, since the agent holds only the placeholder, but traffic leaves the run outside the proxy. An option that makes the proxy the only route is its own item, after the tag.
+- **The opening `HEAD /api/hello` counts against a call budget.** It is not a model call and has no usage, but it uses one call. A defect; the fix is to count model calls only, after the tag.
+- **Under a budget the agent is held before it sees the refusal**, so it leaves no error of its own. A design choice; parked.
+- The agent's own `num_turns` is not its number of model calls; the proxy's count, which agrees with the agent's distinct messages, is the one to use.
 
 ## Sandbox escape through local services, found 2 December 2026
 
