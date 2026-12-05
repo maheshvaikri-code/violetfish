@@ -8,8 +8,10 @@ abstract: >-
   what was stopped. Pre-release; tested on Linux.
 authors:
   - given-names: Mahesh
-    family-names: VaiKri
+    family-names: Vaijainthymala Krishnamoorthy
+    orcid: "https://orcid.org/0009-0000-4598-6457"
 version: 0.1.0
+date-released: 2026-12-05
 license: Apache-2.0
 repository-code: "https://github.com/maheshvaikri-code/violetfish"
 keywords:
