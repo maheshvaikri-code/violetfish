@@ -62,6 +62,10 @@ cargo build
 cargo test
 ```
 
+## Citing
+
+Version 0.1.0 is archived on Zenodo as [10.5281/zenodo.24870419](https://doi.org/10.5281/zenodo.24870419). To cite VioletFish without naming a version, use [10.5281/zenodo.24870418](https://doi.org/10.5281/zenodo.24870418), which always resolves to the latest. `CITATION.cff` has the full entry.
+
 ## Licence
 
 Apache-2.0. Add the licence text as `LICENSE` before the first commit.
