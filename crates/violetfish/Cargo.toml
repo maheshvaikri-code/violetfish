@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 killhook-proto = { path = "../killhook-proto" }
-killhookd = { version = "0.0.1", path = "../killhookd" }
+killhookd = { version = "0.1.0", path = "../killhookd" }
 serde_json = "1.0.154"
 
 [dev-dependencies]
