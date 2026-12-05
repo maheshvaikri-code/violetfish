@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use VioletFish or its results, please cite it as below."
+type: software
+title: "VioletFish: agent kill switch, powered by KillHook"
+abstract: >-
+  VioletFish starts an AI agent under a supervisor that owns its whole process
+  tree, and can hold, kill and reset it by name with signed orders, reporting
+  what was stopped. Pre-release; tested on Linux.
+authors:
+  - given-names: Mahesh
+    family-names: VaiKri
+version: 0.1.0
+license: Apache-2.0
+repository-code: "https://github.com/maheshvaikri-code/violetfish"
+keywords:
+  - AI agents
+  - kill switch
+  - sandbox
+  - Landlock
+  - KillHook
