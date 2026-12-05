@@ -1,0 +1,1 @@
+{"items":[{"at":"2026-12-04T02:15:33.863Z","item":"location","kind":"process","ref":"pid:18410","stage":"confirmed"}],"name":"anl://ubuntu/t-hold-9/r-fdf4c081","order":"o-bd4b75b6","reported_at":"2026-12-04T02:15:33.863Z","reported_by":"killhookd@pid:18406","residual":[],"result":"held","time_to_halt_ms":23,"type":"report","v":"0.1"}

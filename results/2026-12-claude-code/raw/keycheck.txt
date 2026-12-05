@@ -1,0 +1,5 @@
+# keycheck2, 2026-12-04T19:58:15Z: from inside a contained run, default options
+keyfile-refused
+env-is-placeholder
+0
+vf-exit=1

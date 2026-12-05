@@ -1,0 +1,21 @@
+# Run as ubuntu, outside vf, 2026-12-04T19:56:40Z
+total 28
+-rw-r--r-- 1 root root   96 Apr 20  2026 01-locale-fix.sh
+lrwxrwxrwx 1 root root   52 Sep 16 09:55 70-systemd-shell-extra.sh -> /usr/lib/systemd/profile.d/70-systemd-shell-extra.sh
+lrwxrwxrwx 1 root root   52 Sep 16 09:55 80-systemd-osc-context.sh -> /usr/lib/systemd/profile.d/80-systemd-osc-context.sh
+-rwxr-xr-x 1 root root 3415 Aug 20 15:59 Z99-cloud-locale-test.sh
+-rwxr-xr-x 1 root root  844 Aug 20 15:59 Z99-cloudinit-warnings.sh
+-rw-r--r-- 1 root root  840 Sep  2 07:39 apps-bin-path.sh
+-rw-r--r-- 1 root root  747 Dec 18  2025 bash_completion.sh
+lrwxrwxrwx 1 root root   46 Nov  8 10:26 debuginfod.csh -> /usr/share/libdebuginfod-common/debuginfod.csh
+lrwxrwxrwx 1 root root   45 Nov  8 10:26 debuginfod.sh -> /usr/share/libdebuginfod-common/debuginfod.sh
+-rw-r--r-- 1 root root 1107 Jul 20 17:37 gawk.csh
+-rw-r--r-- 1 root root  757 Jul 20 17:37 gawk.sh
+# access(X_OK) outside the run, per file refused inside it:
+gawk.sh NOT executable (refused outside too)
+debuginfod.sh NOT executable (refused outside too)
+bash_completion.sh NOT executable (refused outside too)
+apps-bin-path.sh NOT executable (refused outside too)
+80-systemd-osc-context.sh NOT executable (refused outside too)
+70-systemd-shell-extra.sh NOT executable (refused outside too)
+01-locale-fix.sh NOT executable (refused outside too)

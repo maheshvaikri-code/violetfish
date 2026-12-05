@@ -1,0 +1,1 @@
+{"items":[{"at":"2026-12-04T02:53:09.017Z","item":"location","kind":"process","ref":"pid:30996","stage":"confirmed"}],"name":"anl://ubuntu/o-hold-2/r-0b094f60","order":"o-6edc2764","reported_at":"2026-12-04T02:53:09.017Z","reported_by":"killhookd@pid:30992","residual":[],"result":"held","time_to_halt_ms":24,"type":"report","v":"0.1"}

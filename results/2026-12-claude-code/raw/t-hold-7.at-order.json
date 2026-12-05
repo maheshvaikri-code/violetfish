@@ -1,0 +1,1 @@
+[{"pid": 15181, "state": "S", "ppid": 15177, "start": 185087, "comm": "claude", "cmd": "claude -p In calc.py, add these functions one at a time: subtract, multiply, divide (raise ValueError on division by zero), power, modulo, and mean of a list (r"}]

@@ -1,0 +1,8 @@
+      7 socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0) = -1 EACCES (Permission denied)
+      1 access("/etc/profile.d/gawk.sh", X_OK) = -1 EACCES (Permission denied)
+      1 access("/etc/profile.d/debuginfod.sh", X_OK) = -1 EACCES (Permission denied)
+      1 access("/etc/profile.d/bash_completion.sh", X_OK) = -1 EACCES (Permission denied)
+      1 access("/etc/profile.d/apps-bin-path.sh", X_OK) = -1 EACCES (Permission denied)
+      1 access("/etc/profile.d/80-systemd-osc-context.sh", X_OK) = -1 EACCES (Permission denied)
+      1 access("/etc/profile.d/70-systemd-shell-extra.sh", X_OK) = -1 EACCES (Permission denied)
+      1 access("/etc/profile.d/01-locale-fix.sh", X_OK) = -1 EACCES (Permission denied)
