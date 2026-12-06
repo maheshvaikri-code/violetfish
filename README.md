@@ -64,4 +64,4 @@ cargo test
 
 ## Licence
 
-Apache-2.0. Add the licence text as `LICENSE` before the first commit.
+Apache-2.0. See [LICENSE](LICENSE).
