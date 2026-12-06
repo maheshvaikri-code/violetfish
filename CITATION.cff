@@ -12,6 +12,14 @@ authors:
     orcid: "https://orcid.org/0009-0000-4598-6457"
 version: 0.1.0
 date-released: 2026-12-05
+doi: 10.5281/zenodo.24870419
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.24870419
+    description: "This version, 0.1.0"
+  - type: doi
+    value: 10.5281/zenodo.24870418
+    description: "All versions; resolves to the latest"
 license: Apache-2.0
 repository-code: "https://github.com/maheshvaikri-code/violetfish"
 keywords:
