@@ -2,7 +2,7 @@
 <rfc xmlns:xi="http://www.w3.org/2001/XInclude"
      version="3"
      ipr="trust200902"
-     docName="draft-vaikri-killhook-00"
+     docName="draft-krishnamoorthy-killhook-00"
      category="exp"
      submissionType="IETF"
      xml:lang="en"
@@ -13,8 +13,8 @@
 
   <front>
     <title abbrev="KillHook">KillHook: Authenticated Stop Orders and Verified Outcomes for AI Agents</title>
-    <seriesInfo name="Internet-Draft" value="draft-vaikri-killhook-00"/>
-    <author fullname="Mahesh Vaijainthymala Krishnamoorthy" initials="M." surname="Vaijainthymala Krishnamoorthy">
+    <seriesInfo name="Internet-Draft" value="draft-krishnamoorthy-killhook-00"/>
+    <author fullname="Mahesh Vaijainthymala Krishnamoorthy" initials="M. V." surname="Krishnamoorthy">
       <organization>Independent</organization>
     </author>
     <date year="2026" month="November" day="30"/>
