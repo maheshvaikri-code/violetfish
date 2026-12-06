@@ -53,7 +53,7 @@ To be filled in per backend before release 0.1. Until then, assume none.
 | `docs/DECISIONS.md` | Decision log |
 | `AGENTS.md` | Instructions for coding agents working in this repository |
 | `BACKLOG.csv` | The work items in machine-readable form |
-| `spec/` | Record schema and the IETF draft |
+| `spec/` | A copy of the record schema and the IETF draft. The specification lives at [killhook/killhook](https://github.com/killhook/killhook) |
 
 ## Build
 

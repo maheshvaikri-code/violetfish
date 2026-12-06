@@ -2,7 +2,7 @@
 
 
 
-Network Working Group                                          M. Vaikri
+Network Working Group                   M. Vaijainthymala Krishnamoorthy
 Internet-Draft                                               Independent
 Intended status: Experimental                           30 November 2026
 Expires: 3 June 2027
@@ -53,7 +53,7 @@ Copyright Notice
 
 
 
-Vaikri                     Expires 3 June 2027                  [Page 1]
+Vaijainthymala KrishnamoortExpires 3 June 2027                  [Page 1]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -109,7 +109,7 @@ Table of Contents
 
 
 
-Vaikri                     Expires 3 June 2027                  [Page 2]
+Vaijainthymala KrishnamoortExpires 3 June 2027                  [Page 2]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -152,23 +152,27 @@ Internet-Draft                  KillHook                   November 2026
    grants, the registration exchange, discovery of agents, and the means
    by which a location is confined are out of scope for this revision.
 
-   KillHook does not detect misbehaviour.  It specifies how a decision
-   to stop is expressed, authenticated, carried out and verified.  The
-   decision may come from a human operator or from an automatic rule.
+   KillHook applies to any autonomous agent, whatever its task.  Nothing
+   in the name syntax, the order, the stop levels or the report depends
+   on what an agent does.  Agents differ in where they run, and that
+   determines how an implementation carries out an order: an agent that
+   runs as processes on a system the operator controls can be stopped by
+   a supervisor at that location; an agent hosted by another party is
+   stopped by that party acting on the order, or is cut off from the
+   operator's resources by revoking its grants; an agent that shares a
+   process with other agents requires a stop point inside that runtime.
 
 
 
 
-
-
-
-
-
-
-Vaikri                     Expires 3 June 2027                  [Page 3]
+Vaijainthymala KrishnamoortExpires 3 June 2027                  [Page 3]
 
 Internet-Draft                  KillHook                   November 2026
 
+
+   KillHook does not detect misbehaviour.  It specifies how a decision
+   to stop is expressed, authenticated, carried out and verified.  The
+   decision may come from a human operator or from an automatic rule.
 
 1.2.  Requirements Language
 
@@ -217,11 +221,7 @@ Internet-Draft                  KillHook                   November 2026
 
 
 
-
-
-
-
-Vaikri                     Expires 3 June 2027                  [Page 4]
+Vaijainthymala KrishnamoortExpires 3 June 2027                  [Page 4]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -277,7 +277,7 @@ Internet-Draft                  KillHook                   November 2026
 
 
 
-Vaikri                     Expires 3 June 2027                  [Page 5]
+Vaijainthymala KrishnamoortExpires 3 June 2027                  [Page 5]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -333,7 +333,7 @@ Internet-Draft                  KillHook                   November 2026
 
 
 
-Vaikri                     Expires 3 June 2027                  [Page 6]
+Vaijainthymala KrishnamoortExpires 3 June 2027                  [Page 6]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -389,7 +389,7 @@ Internet-Draft                  KillHook                   November 2026
 
 
 
-Vaikri                     Expires 3 June 2027                  [Page 7]
+Vaijainthymala KrishnamoortExpires 3 June 2027                  [Page 7]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -445,7 +445,7 @@ Internet-Draft                  KillHook                   November 2026
 
 
 
-Vaikri                     Expires 3 June 2027                  [Page 8]
+Vaijainthymala KrishnamoortExpires 3 June 2027                  [Page 8]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -501,7 +501,7 @@ Internet-Draft                  KillHook                   November 2026
 
 
 
-Vaikri                     Expires 3 June 2027                  [Page 9]
+Vaijainthymala KrishnamoortExpires 3 June 2027                  [Page 9]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -557,7 +557,7 @@ Internet-Draft                  KillHook                   November 2026
 
 
 
-Vaikri                     Expires 3 June 2027                 [Page 10]
+Vaijainthymala KrishnamoortExpires 3 June 2027                 [Page 10]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -613,7 +613,7 @@ Internet-Draft                  KillHook                   November 2026
 
 
 
-Vaikri                     Expires 3 June 2027                 [Page 11]
+Vaijainthymala KrishnamoortExpires 3 June 2027                 [Page 11]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -669,7 +669,7 @@ Internet-Draft                  KillHook                   November 2026
 
 
 
-Vaikri                     Expires 3 June 2027                 [Page 12]
+Vaijainthymala KrishnamoortExpires 3 June 2027                 [Page 12]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -725,7 +725,7 @@ Internet-Draft                  KillHook                   November 2026
 
 
 
-Vaikri                     Expires 3 June 2027                 [Page 13]
+Vaijainthymala KrishnamoortExpires 3 June 2027                 [Page 13]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -781,7 +781,7 @@ Internet-Draft                  KillHook                   November 2026
 
 
 
-Vaikri                     Expires 3 June 2027                 [Page 14]
+Vaijainthymala KrishnamoortExpires 3 June 2027                 [Page 14]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -837,7 +837,7 @@ Internet-Draft                  KillHook                   November 2026
 
 
 
-Vaikri                     Expires 3 June 2027                 [Page 15]
+Vaijainthymala KrishnamoortExpires 3 June 2027                 [Page 15]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -893,7 +893,7 @@ Internet-Draft                  KillHook                   November 2026
 
 
 
-Vaikri                     Expires 3 June 2027                 [Page 16]
+Vaijainthymala KrishnamoortExpires 3 June 2027                 [Page 16]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -949,7 +949,7 @@ A.2.  The Report for One Run Beneath the Target
 
 
 
-Vaikri                     Expires 3 June 2027                 [Page 17]
+Vaijainthymala KrishnamoortExpires 3 June 2027                 [Page 17]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -1005,7 +1005,7 @@ Appendix B.  Open Issues
 
 
 
-Vaikri                     Expires 3 June 2027                 [Page 18]
+Vaijainthymala KrishnamoortExpires 3 June 2027                 [Page 18]
 
 Internet-Draft                  KillHook                   November 2026
 
@@ -1017,7 +1017,7 @@ Internet-Draft                  KillHook                   November 2026
 
 Author's Address
 
-   Mahesh Vaikri
+   Mahesh Vaijainthymala Krishnamoorthy
    Independent
 
 
@@ -1061,4 +1061,4 @@ Author's Address
 
 
 
-Vaikri                     Expires 3 June 2027                 [Page 19]
+Vaijainthymala KrishnamoortExpires 3 June 2027                 [Page 19]
