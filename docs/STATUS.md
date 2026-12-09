@@ -167,7 +167,7 @@ Found, not fixed:
 
 - **The proxy is not the agent's only way out.** Beside its calls through the proxy, the agent opened TLS connections of its own to the provider and to a logging service on port 443. Not a budget bypass, since the agent holds only the placeholder, but traffic leaves the run outside the proxy. An option that makes the proxy the only route is its own item, after the tag.
 - **The opening `HEAD /api/hello` counts against a call budget.** It is not a model call and has no usage, but it uses one call. A defect; the fix is to count model calls only, after the tag.
-- **Under a budget the agent is held before it sees the refusal**, so it leaves no error of its own. A design choice; parked.
+- **Under a budget the agent is usually held before it acts on the refusal**, so it leaves no error of its own. The proxy answers the refused call and raises the hold at the same time, and on 4 December the hold won the race; it is not guaranteed to. A design choice; parked.
 - The agent's own `num_turns` is not its number of model calls; the proxy's count, which agrees with the agent's distinct messages, is the one to use.
 
 ## Sandbox escape through local services, found 2 December 2026
@@ -342,6 +342,8 @@ IN-30d (an unreachable provider) failed twice in about twenty full-suite rounds 
 IN-31a and IN-32a failed once each, in one CI run on 3 December 2026: the run was held, and the hold's report was missing from the audit log. **Fixed 3 December 2026, cause confirmed** (D-61): the supervisor showed the new state before it wrote the report. A first reading of the failures took them for a missing order; the failing lines were the report lookups.
 
 IN-30b (a streamed response arrives as a stream) failed four times in CI: the events arrived 233, 326, 399 and 388 ms apart against a 400 ms minimum (#18). **Fixed 8 December 2026, cause unconfirmed** (item O). It did not fail in 1,000 runs on Ubuntu 26.04, idle, with every CPU busy, and with the whole suite pinned to two CPUs, in both tracking modes. The likeliest cause is the fake agent: `perl`, which stamps each event, started beside `curl`, so a `perl` slow to start stamps the first event late. Delaying `perl`'s start by 400 ms gives exactly this failure. `perl` now loads first and starts `curl` itself; with the same delay the test passes, and it passed 800 runs after the fix. If it fails again, the next step is to log when the proxy forwards each event, which separates the proxy from the measurement.
+
+IN-31a (a call that would exceed the budget never reaches the provider) failed twice on macOS in CI, on 6 December 2026 (#28). Its last assertion, that the agent never finished its calls after a reset, was a race: the proxy answers a refused call and raises the hold at the same time, so the fake agent got through its remaining 46 calls, all refused, before the hold landed. Nothing reached the provider and the run ended held, which is what the budget promises. **Fixed 8 December 2026, assertion corrected** with the owner's approval (item O): the test now checks that every call after the cap was refused, and the agent is given 10,000 calls so that it is still calling after the reset. Not reproduced on Ubuntu 26.04 before the fix in 800 runs, in both tracking modes, idle and with every CPU busy: on Linux the hold lands sooner.
 
 ## Dependencies
 

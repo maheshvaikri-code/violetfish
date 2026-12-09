@@ -532,11 +532,16 @@ fn in30d_provider_that_cannot_be_reached_is_an_error_not_a_hold() {
 fn in31a_call_that_would_exceed_the_budget_never_reaches_the_provider() {
     let env = Env::new("budget");
     let stub = Stub::start();
+    // The proxy answers a refused call and raises the hold at the same time,
+    // so the agent may make more calls, all refused, before the hold lands.
+    // It is given far more calls than it can make in that time: the second
+    // hold below needs it to still be calling after the reset. A margin, not
+    // a guarantee (issue #28).
     env.start(
         "budget",
         &["--upstream", &upstream(&stub), "--budget", "3calls"],
         "model_calls.sh",
-        &["50", "vary"],
+        &["10000", "vary"],
     );
     let run = env.wait_for_state("held");
     assert_eq!(
@@ -588,12 +593,11 @@ fn in31a_call_that_would_exceed_the_budget_never_reaches_the_provider() {
         3,
         "still nothing more reached the provider"
     );
+    // Every call after the cap was refused. How many the agent made before
+    // the hold landed is a race the product does not promise to win.
     let log = env.log();
     assert!(log.contains(&"403".to_string()), "{log:?}");
-    assert!(
-        !log.contains(&"done".to_string()),
-        "the agent never finished"
-    );
+    assert!(log[3..].iter().all(|code| code == "403"), "{log:?}");
 }
 
 #[test]
