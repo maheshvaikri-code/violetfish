@@ -58,7 +58,7 @@ Say "accept all" or name the ones to change.
 ## 6. IETF draft
 
 1. Give me the author email to put in the draft.
-2. Run idnits on `spec/draft-vaikri-killhook-00.xml` at author-tools.ietf.org, and send me what it reports.
+2. Run idnits on `spec/draft-krishnamoorthy-killhook-00.xml` at author-tools.ietf.org, and send me what it reports.
 3. Create a Datatracker account and submit when you are satisfied. Decide: individual draft sent to the agentproto list for comment, or held until the running code is public.
 
 ## 7. Later, after the above

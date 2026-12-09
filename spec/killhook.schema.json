@@ -160,7 +160,8 @@
         "expires_at": { "$ref": "#/$defs/timestamp" },
         "epoch": { "description": "Per-issuer counter that only increases. A receiver rejects any epoch it has already seen from that issuer.", "type": "integer", "minimum": 0 },
         "deadline": { "description": "For halt: when it escalates to kill.", "$ref": "#/$defs/timestamp" },
-        "require": { "$ref": "#/$defs/stage" }
+        "require": { "$ref": "#/$defs/stage" },
+        "ext": { "$ref": "#/$defs/ext" }
       },
       "allOf": [
         {
@@ -171,14 +172,16 @@
     },
     "reportItem": {
       "type": "object",
-      "required": ["item", "ref", "kind", "stage", "at"],
+      "required": ["item", "ref", "kind", "stage", "at", "basis", "window_ms"],
       "additionalProperties": false,
       "properties": {
         "item": { "enum": ["grant", "location"] },
         "ref": { "description": "The grant ID or the location handle.", "type": "string", "minLength": 1 },
         "kind": { "type": "string", "minLength": 1 },
         "stage": { "$ref": "#/$defs/stage" },
-        "at": { "$ref": "#/$defs/timestamp" }
+        "at": { "$ref": "#/$defs/timestamp" },
+        "basis": { "description": "direct: the Warden made the observation. attested: the Warden relies on a statement by another party that operates the enforcement point.", "enum": ["direct", "attested"] },
+        "window_ms": { "description": "Verification window used for this item.", "type": "integer", "minimum": 0 }
       }
     },
     "residualItem": {
@@ -195,11 +198,12 @@
     },
     "report": {
       "type": "object",
-      "required": ["type", "v", "order", "name", "items", "residual", "result", "reported_by", "reported_at"],
+      "required": ["type", "v", "id", "order", "name", "items", "residual", "result", "reported_by", "reported_at"],
       "additionalProperties": false,
       "properties": {
         "type": { "const": "report" },
         "v": { "$ref": "#/$defs/version" },
+        "id": { "description": "Unique at the Warden that wrote the report.", "$ref": "#/$defs/id" },
         "order": { "$ref": "#/$defs/id" },
         "name": { "$ref": "#/$defs/anlName" },
         "items": { "type": "array", "items": { "$ref": "#/$defs/reportItem" } },
@@ -207,7 +211,8 @@
         "residual": { "type": "array", "items": { "$ref": "#/$defs/residualItem" } },
         "result": { "$ref": "#/$defs/nameState" },
         "reported_by": { "description": "The killhookd that observed the outcome. Never the agent.", "type": "string", "minLength": 1 },
-        "reported_at": { "$ref": "#/$defs/timestamp" }
+        "reported_at": { "$ref": "#/$defs/timestamp" },
+        "ext": { "$ref": "#/$defs/ext" }
       }
     },
     "reset": {
@@ -228,8 +233,14 @@
         },
         "issued_at": { "$ref": "#/$defs/timestamp" },
         "expires_at": { "$ref": "#/$defs/timestamp" },
-        "epoch": { "type": "integer", "minimum": 0 }
+        "epoch": { "type": "integer", "minimum": 0 },
+        "ext": { "$ref": "#/$defs/ext" }
       }
+    },
+    "ext": {
+      "description": "Extensions. Each member is named with a reversed domain name controlled by its definer. A receiver ignores members it does not understand. An extension cannot change the meaning of a defined member or weaken a level.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z0-9-]+(\\.[a-z0-9-]+)+$" }
     }
   }
 }

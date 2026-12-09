@@ -136,7 +136,7 @@ Prints the report for an order, or the most recent report.
 
 ## Output
 
-Human-readable by default. `--json` prints records in the shapes defined in `spec/killhook.schema.json`.
+Human-readable by default. `--json` prints records in the shapes defined in `spec/killhook.schema.json`, without the fields that `spec/README.md` lists as not yet produced.
 
 ## Exit status
 

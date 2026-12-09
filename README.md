@@ -53,7 +53,7 @@ To be filled in per backend before release 0.1. Until then, assume none.
 | `docs/DECISIONS.md` | Decision log |
 | `AGENTS.md` | Instructions for coding agents working in this repository |
 | `BACKLOG.csv` | The work items in machine-readable form |
-| `spec/` | Record schema and the IETF draft |
+| `spec/` | A copy of the record schema and the IETF draft. The specification lives at [killhook/killhook](https://github.com/killhook/killhook) |
 
 ## Build
 
@@ -68,4 +68,4 @@ Version 0.1.0 is archived on Zenodo as [10.5281/zenodo.24870419](https://doi.org
 
 ## Licence
 
-Apache-2.0. Add the licence text as `LICENSE` before the first commit.
+Apache-2.0. See [LICENSE](LICENSE).

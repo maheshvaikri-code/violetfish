@@ -1,6 +1,6 @@
 # VioletFish / KillHook blueprint
 
-This is the architecture for the first three builds: scope and stop, breakers and names, and the benchmark. It implements a subset of the KillHook spec v0.1 and of `spec/draft-vaikri-killhook-00.txt`. Where it departs from either, `docs/DECISIONS.md` says so.
+This is the architecture for the first three builds: scope and stop, breakers and names, and the benchmark. It implements a subset of the KillHook spec v0.1 and of `spec/draft-krishnamoorthy-killhook-00.txt`. Where it departs from either, `docs/DECISIONS.md` says so.
 
 Items marked **verify** are design assumptions that a spike or test must confirm before they are relied on.
 

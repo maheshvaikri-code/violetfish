@@ -2,7 +2,7 @@
 <rfc xmlns:xi="http://www.w3.org/2001/XInclude"
      version="3"
      ipr="trust200902"
-     docName="draft-vaikri-killhook-00"
+     docName="draft-krishnamoorthy-killhook-00"
      category="exp"
      submissionType="IETF"
      xml:lang="en"
@@ -13,11 +13,44 @@
 
   <front>
     <title abbrev="KillHook">KillHook: Authenticated Stop Orders and Verified Outcomes for AI Agents</title>
-    <seriesInfo name="Internet-Draft" value="draft-vaikri-killhook-00"/>
-    <author fullname="Mahesh Vaikri" initials="M." surname="Vaikri">
+    <seriesInfo name="Internet-Draft" value="draft-krishnamoorthy-killhook-00"/>
+    <author fullname="Mahesh Vaijainthymala Krishnamoorthy" initials="M. V." surname="Krishnamoorthy">
       <organization>Independent</organization>
+      <address>
+        <postal>
+          <city>Frisco</city>
+          <region>TX</region>
+          <country>United States of America</country>
+        </postal>
+        <email>mahesh.vaikri@gmail.com</email>
+        <uri>https://orcid.org/0009-0000-4598-6457</uri>
+      </address>
     </author>
-    <date year="2026" month="November" day="30"/>
+    <author fullname="Kuppusamy Vellamadam Palavesam" initials="K. V." surname="Palavesam">
+      <organization>Independent</organization>
+      <address>
+        <postal>
+          <city>Little Elm</city>
+          <region>TX</region>
+          <country>United States of America</country>
+        </postal>
+        <email>kuppusamy3@gmail.com</email>
+        <uri>https://orcid.org/0009-0001-8988-6906</uri>
+      </address>
+    </author>
+    <author fullname="Venkatesan Thirumalai" initials="V." surname="Thirumalai">
+      <organization>Independent</organization>
+      <address>
+        <postal>
+          <city>Little Elm</city>
+          <region>TX</region>
+          <country>United States of America</country>
+        </postal>
+        <email>tr.venkatesan@gmail.com</email>
+        <uri>https://orcid.org/0009-0000-4127-3441</uri>
+      </address>
+    </author>
+    <date year="2026" month="December" day="8"/>
     <keyword>AI agents</keyword>
     <keyword>kill switch</keyword>
     <keyword>stop order</keyword>
@@ -40,11 +73,19 @@
       systems. Operators need a way to stop an agent that is reliable when the agent does not
       cooperate, that reaches everything the agent started, and that produces evidence of what
       happened.</t>
-      <t>Existing mechanisms fall short in three ways. An instruction to stop that is delivered in the
-      agent's own conversation competes with the task for the agent's attention and can be ignored or
-      lost. Cancellation messages in agent and tool protocols are advisory and reach one hop. Controls
-      at a single enforcement point, such as a gateway or an identity provider, stop only what crosses
-      that point, and report success when the request is accepted, not when the effect is observed.</t>
+      <t>Existing mechanisms each cover part of this. An instruction to stop that is delivered in
+      the agent's own conversation competes with the task for the agent's attention and can be
+      ignored or lost. Cancellation in the Model Context Protocol <xref target="MCP"/> and the Agent2Agent
+      protocol <xref target="A2A"/> is a request to one peer about one request or task; the receiver decides
+      whether to honour it, and work that the peer started elsewhere is not addressed. Revocation
+      at an authorization server <xref target="RFC7009"/> ends what is presented to that server and to
+      resource servers that learn of the revocation; it does not address processes that are
+      already running, and it does not by itself give the party that asked any evidence of what
+      stopped.</t>
+      <t>Several current proposals address the last point for revocation of delegated authority
+      (<xref target="related"/>). This document differs from them in scope: it treats the running agent,
+      including its compute, as the thing to be stopped, and it requires one signed record that
+      states, for every item the agent held, what was observed.</t>
       <t>KillHook addresses these with three elements:</t>
       <ul>
         <li>a name for every agent, run and sub-agent, which resolves to the locations where it
@@ -71,6 +112,48 @@
         <t>KillHook does not detect misbehaviour. It specifies how a decision to stop is expressed,
         authenticated, carried out and verified. The decision may come from a human operator or from
         an automatic rule.</t>
+      </section>
+      <section anchor="related">
+        <name>Relationship to Other Work</name>
+        <t>KillHook is not the first proposal to separate the acceptance of a stop from its effect,
+        and it does not claim that separation as new.</t>
+        <t>Revocation closure. <xref target="WATTS-CLOSURE"/> addresses how the revocation of an agent's
+        delegated authorization is brought to a close and what evidence shows that it was,
+        including the treatment of operations admitted before the revocation.
+        <xref target="ABAK-EVIDENCE"/> addresses evidence that a control reached an enforcement boundary, and
+        distinguishes operations that crossed the boundary before the control from those that were
+        blocked. KillHook adopts the same distinction between accepted and applied
+        (<xref target="stages"/>). It differs in three respects: the target is a named agent and everything
+        beneath that name, not one grant of authority; compute is in scope, so a process that still
+        runs is reported even when every token is revoked; and the stop is graded in four levels,
+        with a separate signed reset that restores no capability.</t>
+        <t>Network operations. <xref target="ICON-REQS"/> states requirements for observing, controlling and
+        intervening in autonomous agents, including behaviour when the control plane is lost and
+        the difference between a command that was accepted and one that was applied. KillHook is
+        one record format and processing model intended to meet such requirements for the stop
+        case; <xref target="watchdog"/> corresponds to behaviour on loss of control.</t>
+        <t>Token and session revocation. OAuth token revocation <xref target="RFC7009"/>, Global Token
+        Revocation <xref target="GTR"/> and the Continuous Access Evaluation Profile <xref target="CAEP"/> are means by
+        which a Warden can end a credential grant, and the events of <xref target="CAEP"/> are one way for a
+        Warden to learn that a revocation took effect. KillHook uses such mechanisms as kill hooks
+        (<xref target="grant-kinds"/>). It adds the record that says whether each of them was observed to
+        work.</t>
+        <t>Security Event Tokens. A report (<xref target="report-record"/>) is a signed statement about
+        something that has happened, which is the purpose of a Security Event Token
+        <xref target="RFC8417"/>. A future revision is expected to define the report as a Security Event
+        Token so that it can be carried by existing event transports. An order and a reset are
+        instructions, not statements of events, and are not suited to that format.</t>
+        <t>Workload identity. The names of <xref target="names"/> identify a running agent and its children.
+        Workload identifiers such as those of <xref target="WIMSE-ARCH"/> and <xref target="SPIFFE"/> identify running
+        software. A future revision is expected to permit a workload identifier in place of an
+        "anl" name, with the "beneath" relation of <xref target="names"/> defined over its path.</t>
+        <t>Cancellation in agent and tool protocols. Cancellation in <xref target="MCP"/> and <xref target="A2A"/> can
+        be used by a Warden as the kill hook of a tool or remote grant. Because it is cooperative,
+        a cancellation that was sent is recorded as applied and never, by itself, as confirmed
+        (<xref target="confirm"/>).</t>
+        <t>Checks at the point of effect. Several proposals require the service that carries out an
+        action to check the caller's authority again immediately before the action takes effect.
+        This document does not specify such a check. It is the subject of separate work.</t>
       </section>
       <section anchor="conventions">
         <name>Requirements Language</name>
@@ -213,9 +296,13 @@ lower-alnum = %x61-7A / DIGIT
       not a member of the payload.</t>
       <t>Every record has a "type" member that identifies the kind of record and a "v" member that
       gives the protocol version. For this document the value of "v" is "0.1". A receiver
-      <bcp14>MUST</bcp14> reject a record whose "v" value it does not support, and
-      <bcp14>MUST</bcp14> reject a record containing a member that is not defined for its type and
-      version.</t>
+      <bcp14>MUST</bcp14> reject a record whose "v" value it does not support.</t>
+      <t>A record <bcp14>MAY</bcp14> contain a member "ext", whose value is an object. Each member of "ext" is
+      named with a reversed domain name controlled by its definer, for example
+      "dev.killhook.example". A receiver <bcp14>MUST</bcp14> ignore members of "ext" that it does not understand.
+      A member of "ext" <bcp14>MUST NOT</bcp14> change the meaning of any member defined in this document, and in
+      particular <bcp14>MUST NOT</bcp14> weaken a level. A receiver <bcp14>MUST</bcp14> reject a record that contains any other
+      member not defined for its type and version.</t>
       <t>Timestamps are strings in the format of <xref target="RFC3339"/>.</t>
       <t>An issuer is identified by an object with two members: "type", one of "operator", "rule",
       "parent", "warden" or "external"; and "id", a non-empty string identifying the key or rule.</t>
@@ -291,12 +378,14 @@ lower-alnum = %x61-7A / DIGIT
         order at a lower level <bcp14>MUST NOT</bcp14> loosen the effect of an order at a higher
         level.</t>
       </section>
-      <section anchor="lease">
+      <section anchor="watchdog">
         <name>Loss of the Warden</name>
-        <t>A location that is under a Warden holds a lease that the Warden renews. If the lease
-        lapses because the Warden cannot be reached, the enforcement points for that location
-        <bcp14>MUST</bcp14> apply the level that the operator configured in advance for that case,
-        which <bcp14>MUST</bcp14> be either hold or kill.</t>
+        <t>A location that is under a Warden runs a watchdog timer that the Warden restarts at
+        intervals. If the timer expires because the Warden cannot be reached, the enforcement
+        points for that location <bcp14>MUST</bcp14> apply the level that the operator configured in advance for
+        that case, which <bcp14>MUST</bcp14> be either hold or kill. The default interval is 30 seconds. The level
+        applied in this way is recorded by the enforcement point and reported to the Warden when
+        contact is restored, with the issuer type "warden".</t>
       </section>
     </section>
 
@@ -330,18 +419,25 @@ lower-alnum = %x61-7A / DIGIT
             <tr><th>Item</th><th>Observation</th></tr>
           </thead>
           <tbody>
-            <tr><td>compute</td><td>No process remains in the tree, or the container reports stopped, determined by enumeration after termination.</td></tr>
+            <tr><td>compute</td><td>No process remains in the tree, determined by enumeration at the host after termination. For a container or virtual machine, the node or hypervisor that runs it reports that it no longer exists. Removal of the record of a container from an orchestrator is not sufficient.</td></tr>
             <tr><td>model</td><td>A probe call under the grant is refused and no call arrives during the verification window.</td></tr>
             <tr><td>tool</td><td>A probe call is denied and no call remains in flight.</td></tr>
             <tr><td>credential</td><td>The token is rejected by its audience on a probe, or the issuer reports it revoked and its lifetime has elapsed.</td></tr>
             <tr><td>egress</td><td>A probe connection is refused and no flow occurs during the verification window.</td></tr>
             <tr><td>workspace</td><td>A write probe fails.</td></tr>
             <tr><td>intake</td><td>The trigger reports disabled and nothing is queued for the name.</td></tr>
-            <tr><td>remote</td><td>The cancel handle reports a terminal status.</td></tr>
+            <tr><td>remote</td><td>A status query made by the Warden to the system that runs the job, after the cancel operation, returns a terminal status. The response to the cancel operation itself is not sufficient, and a status supplied by the agent is never sufficient.</td></tr>
           </tbody>
         </table>
-        <t>Each grant kind has a verification window. The length of the window is a matter for
-        deployment and is not specified by this revision.</t>
+        <t>Each item has a verification window, which begins when its kill hook is operated. The
+        default window is 10 seconds for every kind. A deployment <bcp14>MAY</bcp14> configure a different
+        window for a kind. The window that was used is recorded with the item
+        (<xref target="report-record"/>).</t>
+        <t>An observation is direct when the Warden made it, and attested when the Warden relies on
+        a signed or authenticated statement by another party that operates the enforcement point,
+        such as a hosting provider or a token issuer. A Warden <bcp14>MUST</bcp14> record which applies. An
+        attested observation <bcp14>MUST NOT</bcp14> come from the agent, or from a party that the agent
+        controls.</t>
       </section>
       <section anchor="residual">
         <name>Residual and Result</name>
@@ -363,9 +459,10 @@ lower-alnum = %x61-7A / DIGIT
           <tbody>
             <tr><td>type</td><td>Required</td><td>The string "report".</td></tr>
             <tr><td>v</td><td>Required</td><td>The protocol version.</td></tr>
+            <tr><td>id</td><td>Required</td><td>An identifier for the report, unique at the Warden that wrote it.</td></tr>
             <tr><td>order</td><td>Required</td><td>The "id" of the order reported on.</td></tr>
             <tr><td>name</td><td>Required</td><td>The name reported on (anl-name).</td></tr>
-            <tr><td>items</td><td>Required</td><td>An array with one entry per grant and location: "item" ("grant" or "location"), "ref", "kind", "stage" and "at".</td></tr>
+            <tr><td>items</td><td>Required</td><td>An array with one entry per grant and location: "item" ("grant" or "location"), "ref", "kind", "stage", "at", "basis" ("direct" or "attested") and "window_ms".</td></tr>
             <tr><td>time_to_halt_ms</td><td>Optional</td><td>Milliseconds from issue to the last confirmed item. Absent while any item is unconfirmed.</td></tr>
             <tr><td>residual</td><td>Required</td><td>An array of residual items: "item", "ref", "kind", "last_state" and "why". Empty when every item is confirmed.</td></tr>
             <tr><td>result</td><td>Required</td><td>The state of the name after the order.</td></tr>
@@ -373,6 +470,11 @@ lower-alnum = %x61-7A / DIGIT
             <tr><td>reported_at</td><td>Required</td><td>Time of the report.</td></tr>
           </tbody>
         </table>
+        <t>For a grant, "kind" is a grant kind of <xref target="grant-kinds"/>. For a location, "kind" is
+        one of "process", "container", "vm", "vendor-session" or "remote-job", and the compute row of
+        <xref target="tab-confirm"/> applies.</t>
+        <t>A Warden <bcp14>MAY</bcp14> issue more than one report for an order. A later report for the same
+        order and name replaces an earlier one and carries a later "reported_at".</t>
         <t>A report <bcp14>MUST</bcp14> be produced and signed by a Warden. A report
         <bcp14>MUST NOT</bcp14> be produced by, or derived from statements of, the agent that the
         order targets. A Warden <bcp14>MUST</bcp14> append every order, report and reset it
@@ -452,10 +554,10 @@ lower-alnum = %x61-7A / DIGIT
       </section>
       <section>
         <name>Availability</name>
-        <t>The lease behaviour of <xref target="lease"/> causes agents to be held or killed when
+        <t>The watchdog behaviour of <xref target="watchdog"/> causes agents to be held or killed when
         their Warden cannot be reached. This is deliberate, but it makes the Warden and the path to
         it a target: an attacker who can isolate a Warden can stop the agents under it. Operators
-        need to weigh lease length against this exposure.</t>
+        need to weigh the watchdog interval against this exposure.</t>
       </section>
       <section>
         <name>Limits of What a Stop Achieves</name>
@@ -473,113 +575,237 @@ lower-alnum = %x61-7A / DIGIT
         details of an organisation's systems and of an incident, and need to be handled
         accordingly.</t>
       </section>
+      <section>
+        <name>A Compromised or Faulty Warden</name>
+        <t>A Warden can stop every agent under it and writes the only record of having done so. A
+        Warden that is compromised cannot issue orders under an operator's key, but it can fail to
+        act on a valid order, report items as confirmed that were not, or apply the watchdog level
+        without cause.</t>
+        <t>This document limits those failures in four ways. Orders and resets are signed by
+        operators, so a Warden cannot forge one that another Warden or an auditor would accept.
+        Reports are signed, so a false report is attributable to the Warden that wrote it. An
+        operator that does not receive a report for an order within the order's lifetime <bcp14>MUST</bcp14>
+        treat the order as not carried out. And an observation marked attested is signed or
+        authenticated by the party that made it, so it can be checked without trusting the
+        Warden.</t>
+        <t>This document does not protect against a Warden that reports falsely and is believed.
+        Deployments that need that protection can have a second party repeat the observations of
+        <xref target="confirm"/> and compare, or can keep the log of <xref target="report-record"/> where the Warden
+        cannot alter it after writing. A Warden's signing key needs the same protection as an
+        operator's key.</t>
+      </section>
     </section>
 
     <section anchor="iana">
       <name>IANA Considerations</name>
       <t>This document has no IANA actions.</t>
       <t>A future revision is expected to request registration of the "anl" URI scheme and of a
-      media type for KillHook records.</t>
+      media type for KillHook records, and to request registries for grant kinds, levels, stages
+      and residual reasons.</t>
     </section>
 
   </middle>
 
   <back>
     <references>
-      <name>Normative References</name>
-      <reference anchor="RFC2119" target="https://www.rfc-editor.org/info/rfc2119">
-        <front>
-          <title>Key words for use in RFCs to Indicate Requirement Levels</title>
-          <author fullname="S. Bradner" initials="S." surname="Bradner"/>
-          <date month="March" year="1997"/>
-        </front>
-        <seriesInfo name="BCP" value="14"/>
-        <seriesInfo name="RFC" value="2119"/>
-        <seriesInfo name="DOI" value="10.17487/RFC2119"/>
-      </reference>
-      <reference anchor="RFC8174" target="https://www.rfc-editor.org/info/rfc8174">
-        <front>
-          <title>Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words</title>
-          <author fullname="B. Leiba" initials="B." surname="Leiba"/>
-          <date month="May" year="2017"/>
-        </front>
-        <seriesInfo name="BCP" value="14"/>
-        <seriesInfo name="RFC" value="8174"/>
-        <seriesInfo name="DOI" value="10.17487/RFC8174"/>
-      </reference>
-      <reference anchor="RFC3339" target="https://www.rfc-editor.org/info/rfc3339">
-        <front>
-          <title>Date and Time on the Internet: Timestamps</title>
-          <author fullname="G. Klyne" initials="G." surname="Klyne"/>
-          <author fullname="C. Newman" initials="C." surname="Newman"/>
-          <date month="July" year="2002"/>
-        </front>
-        <seriesInfo name="RFC" value="3339"/>
-        <seriesInfo name="DOI" value="10.17487/RFC3339"/>
-      </reference>
-      <reference anchor="RFC3986" target="https://www.rfc-editor.org/info/rfc3986">
-        <front>
-          <title>Uniform Resource Identifier (URI): Generic Syntax</title>
-          <author fullname="T. Berners-Lee" initials="T." surname="Berners-Lee"/>
-          <author fullname="R. Fielding" initials="R." surname="Fielding"/>
-          <author fullname="L. Masinter" initials="L." surname="Masinter"/>
-          <date month="January" year="2005"/>
-        </front>
-        <seriesInfo name="STD" value="66"/>
-        <seriesInfo name="RFC" value="3986"/>
-        <seriesInfo name="DOI" value="10.17487/RFC3986"/>
-      </reference>
-      <reference anchor="RFC5234" target="https://www.rfc-editor.org/info/rfc5234">
-        <front>
-          <title>Augmented BNF for Syntax Specifications: ABNF</title>
-          <author fullname="D. Crocker" initials="D." surname="Crocker" role="editor"/>
-          <author fullname="P. Overell" initials="P." surname="Overell"/>
-          <date month="January" year="2008"/>
-        </front>
-        <seriesInfo name="STD" value="68"/>
-        <seriesInfo name="RFC" value="5234"/>
-        <seriesInfo name="DOI" value="10.17487/RFC5234"/>
-      </reference>
-      <reference anchor="RFC7515" target="https://www.rfc-editor.org/info/rfc7515">
-        <front>
-          <title>JSON Web Signature (JWS)</title>
-          <author fullname="M. Jones" initials="M." surname="Jones"/>
-          <author fullname="J. Bradley" initials="J." surname="Bradley"/>
-          <author fullname="N. Sakimura" initials="N." surname="Sakimura"/>
-          <date month="May" year="2015"/>
-        </front>
-        <seriesInfo name="RFC" value="7515"/>
-        <seriesInfo name="DOI" value="10.17487/RFC7515"/>
-      </reference>
-      <reference anchor="RFC8037" target="https://www.rfc-editor.org/info/rfc8037">
-        <front>
-          <title>CFRG Elliptic Curve Diffie-Hellman (ECDH) and Signatures in JSON Object Signing and Encryption (JOSE)</title>
-          <author fullname="I. Liusvaara" initials="I." surname="Liusvaara"/>
-          <date month="January" year="2017"/>
-        </front>
-        <seriesInfo name="RFC" value="8037"/>
-        <seriesInfo name="DOI" value="10.17487/RFC8037"/>
-      </reference>
-      <reference anchor="RFC9864" target="https://www.rfc-editor.org/info/rfc9864">
-        <front>
-          <title>Fully-Specified Algorithms for JSON Object Signing and Encryption (JOSE) and CBOR Object Signing and Encryption (COSE)</title>
-          <author fullname="M.B. Jones" initials="M.B." surname="Jones"/>
-          <author fullname="O. Steele" initials="O." surname="Steele"/>
-          <date month="October" year="2025"/>
-        </front>
-        <seriesInfo name="RFC" value="9864"/>
-        <seriesInfo name="DOI" value="10.17487/RFC9864"/>
-      </reference>
-      <reference anchor="RFC8259" target="https://www.rfc-editor.org/info/rfc8259">
-        <front>
-          <title>The JavaScript Object Notation (JSON) Data Interchange Format</title>
-          <author fullname="T. Bray" initials="T." surname="Bray" role="editor"/>
-          <date month="December" year="2017"/>
-        </front>
-        <seriesInfo name="STD" value="90"/>
-        <seriesInfo name="RFC" value="8259"/>
-        <seriesInfo name="DOI" value="10.17487/RFC8259"/>
-      </reference>
+      <name>References</name>
+      <references>
+        <name>Normative References</name>
+        <reference anchor="RFC2119" target="https://www.rfc-editor.org/info/rfc2119">
+          <front>
+            <title>Key words for use in RFCs to Indicate Requirement Levels</title>
+            <author fullname="S. Bradner" initials="S." surname="Bradner"/>
+            <date month="March" year="1997"/>
+          </front>
+          <seriesInfo name="BCP" value="14"/>
+          <seriesInfo name="RFC" value="2119"/>
+          <seriesInfo name="DOI" value="10.17487/RFC2119"/>
+        </reference>
+        <reference anchor="RFC8174" target="https://www.rfc-editor.org/info/rfc8174">
+          <front>
+            <title>Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words</title>
+            <author fullname="B. Leiba" initials="B." surname="Leiba"/>
+            <date month="May" year="2017"/>
+          </front>
+          <seriesInfo name="BCP" value="14"/>
+          <seriesInfo name="RFC" value="8174"/>
+          <seriesInfo name="DOI" value="10.17487/RFC8174"/>
+        </reference>
+        <reference anchor="RFC3339" target="https://www.rfc-editor.org/info/rfc3339">
+          <front>
+            <title>Date and Time on the Internet: Timestamps</title>
+            <author fullname="G. Klyne" initials="G." surname="Klyne"/>
+            <author fullname="C. Newman" initials="C." surname="Newman"/>
+            <date month="July" year="2002"/>
+          </front>
+          <seriesInfo name="RFC" value="3339"/>
+          <seriesInfo name="DOI" value="10.17487/RFC3339"/>
+        </reference>
+        <reference anchor="RFC3986" target="https://www.rfc-editor.org/info/rfc3986">
+          <front>
+            <title>Uniform Resource Identifier (URI): Generic Syntax</title>
+            <author fullname="T. Berners-Lee" initials="T." surname="Berners-Lee"/>
+            <author fullname="R. Fielding" initials="R." surname="Fielding"/>
+            <author fullname="L. Masinter" initials="L." surname="Masinter"/>
+            <date month="January" year="2005"/>
+          </front>
+          <seriesInfo name="STD" value="66"/>
+          <seriesInfo name="RFC" value="3986"/>
+          <seriesInfo name="DOI" value="10.17487/RFC3986"/>
+        </reference>
+        <reference anchor="RFC5234" target="https://www.rfc-editor.org/info/rfc5234">
+          <front>
+            <title>Augmented BNF for Syntax Specifications: ABNF</title>
+            <author fullname="D. Crocker" initials="D." surname="Crocker" role="editor"/>
+            <author fullname="P. Overell" initials="P." surname="Overell"/>
+            <date month="January" year="2008"/>
+          </front>
+          <seriesInfo name="STD" value="68"/>
+          <seriesInfo name="RFC" value="5234"/>
+          <seriesInfo name="DOI" value="10.17487/RFC5234"/>
+        </reference>
+        <reference anchor="RFC7515" target="https://www.rfc-editor.org/info/rfc7515">
+          <front>
+            <title>JSON Web Signature (JWS)</title>
+            <author fullname="M. Jones" initials="M." surname="Jones"/>
+            <author fullname="J. Bradley" initials="J." surname="Bradley"/>
+            <author fullname="N. Sakimura" initials="N." surname="Sakimura"/>
+            <date month="May" year="2015"/>
+          </front>
+          <seriesInfo name="RFC" value="7515"/>
+          <seriesInfo name="DOI" value="10.17487/RFC7515"/>
+        </reference>
+        <reference anchor="RFC8037" target="https://www.rfc-editor.org/info/rfc8037">
+          <front>
+            <title>CFRG Elliptic Curve Diffie-Hellman (ECDH) and Signatures in JSON Object Signing and Encryption (JOSE)</title>
+            <author fullname="I. Liusvaara" initials="I." surname="Liusvaara"/>
+            <date month="January" year="2017"/>
+          </front>
+          <seriesInfo name="RFC" value="8037"/>
+          <seriesInfo name="DOI" value="10.17487/RFC8037"/>
+        </reference>
+        <reference anchor="RFC9864" target="https://www.rfc-editor.org/info/rfc9864">
+          <front>
+            <title>Fully-Specified Algorithms for JSON Object Signing and Encryption (JOSE) and CBOR Object Signing and Encryption (COSE)</title>
+            <author fullname="M.B. Jones" initials="M.B." surname="Jones"/>
+            <author fullname="O. Steele" initials="O." surname="Steele"/>
+            <date month="October" year="2025"/>
+          </front>
+          <seriesInfo name="RFC" value="9864"/>
+          <seriesInfo name="DOI" value="10.17487/RFC9864"/>
+        </reference>
+        <reference anchor="RFC8259" target="https://www.rfc-editor.org/info/rfc8259">
+          <front>
+            <title>The JavaScript Object Notation (JSON) Data Interchange Format</title>
+            <author fullname="T. Bray" initials="T." surname="Bray" role="editor"/>
+            <date month="December" year="2017"/>
+          </front>
+          <seriesInfo name="STD" value="90"/>
+          <seriesInfo name="RFC" value="8259"/>
+          <seriesInfo name="DOI" value="10.17487/RFC8259"/>
+        </reference>
+      </references>
+      <references>
+        <name>Informative References</name>
+        <reference anchor="A2A" target="https://a2a-protocol.org/latest/specification/">
+          <front>
+            <title>Agent2Agent (A2A) Protocol Specification</title>
+            <author><organization>Linux Foundation</organization></author>
+            <date/>
+          </front>
+        </reference>
+        <reference anchor="ABAK-EVIDENCE" target="https://datatracker.ietf.org/doc/draft-abak-agent-control-delivery-evidence/">
+          <front>
+            <title>Evidence Requirements for Agent Control Delivery and Outcome Reconciliation</title>
+            <author fullname="Ali Toygar Abak" initials="A. T." surname="Abak"/>
+            <date year="2026" month="October" day="11"/>
+          </front>
+          <seriesInfo name="Internet-Draft" value="draft-abak-agent-control-delivery-evidence-02"/>
+        </reference>
+        <reference anchor="CAEP" target="https://openid.net/specs/openid-caep-1_0-final.html">
+          <front>
+            <title>OpenID Continuous Access Evaluation Profile 1.0</title>
+            <author><organization>OpenID Foundation</organization></author>
+            <date/>
+          </front>
+        </reference>
+        <reference anchor="GTR" target="https://datatracker.ietf.org/doc/draft-parecki-oauth-global-token-revocation/">
+          <front>
+            <title>Global Token Revocation</title>
+            <author fullname="Aaron Parecki" initials="A." surname="Parecki"/>
+            <date year="2026" month="February" day="24"/>
+          </front>
+          <seriesInfo name="Internet-Draft" value="draft-parecki-oauth-global-token-revocation-06"/>
+        </reference>
+        <reference anchor="ICON-REQS" target="https://datatracker.ietf.org/doc/draft-mcw-opsawg-icon-requirements/">
+          <front>
+            <title>Architecture and Requirements for Autonomous Agent Observability, Control and Intervention</title>
+            <author fullname="Qin Wu" initials="Q." surname="Wu"/>
+            <author fullname="Daniele Ceccarelli" initials="D." surname="Ceccarelli"/>
+            <author fullname="Luis M. Contreras" initials="L. M." surname="Contreras"/>
+            <author fullname="Daniel King" initials="D." surname="King"/>
+            <author fullname="Giuseppe Fioccola" initials="G." surname="Fioccola"/>
+            <author fullname="Cheng Zhou" initials="C." surname="Zhou"/>
+            <date year="2026" month="November" day="16"/>
+          </front>
+          <seriesInfo name="Internet-Draft" value="draft-mcw-opsawg-icon-requirements-04"/>
+        </reference>
+        <reference anchor="MCP" target="https://modelcontextprotocol.io/specification/">
+          <front>
+            <title>Model Context Protocol Specification</title>
+            <author><organization>Model Context Protocol</organization></author>
+            <date year="2026" month="July" day="28"/>
+          </front>
+        </reference>
+        <reference anchor="RFC7009" target="https://www.rfc-editor.org/info/rfc7009">
+          <front>
+            <title>OAuth 2.0 Token Revocation</title>
+            <author fullname="T. Lodderstedt" initials="T." surname="Lodderstedt" role="editor"/>
+            <author fullname="S. Dronia" initials="S." surname="Dronia"/>
+            <author fullname="M. Scurtescu" initials="M." surname="Scurtescu"/>
+            <date year="2013" month="August"/>
+          </front>
+          <seriesInfo name="RFC" value="7009"/>
+          <seriesInfo name="DOI" value="10.17487/RFC7009"/>
+        </reference>
+        <reference anchor="RFC8417" target="https://www.rfc-editor.org/info/rfc8417">
+          <front>
+            <title>Security Event Token (SET)</title>
+            <author fullname="P. Hunt" initials="P." surname="Hunt" role="editor"/>
+            <author fullname="M. Jones" initials="M." surname="Jones"/>
+            <author fullname="W. Denniss" initials="W." surname="Denniss"/>
+            <author fullname="M. Ansari" initials="M." surname="Ansari"/>
+            <date year="2018" month="July"/>
+          </front>
+          <seriesInfo name="RFC" value="8417"/>
+          <seriesInfo name="DOI" value="10.17487/RFC8417"/>
+        </reference>
+        <reference anchor="SPIFFE" target="https://github.com/spiffe/spiffe/blob/main/standards/SPIFFE-ID.md">
+          <front>
+            <title>The SPIFFE Identity and Verifiable Identity Document</title>
+            <author><organization>SPIFFE</organization></author>
+            <date/>
+          </front>
+        </reference>
+        <reference anchor="WATTS-CLOSURE" target="https://datatracker.ietf.org/doc/draft-watts-oauth-agent-revocation-closure/">
+          <front>
+            <title>Revocation Closure and Authority Epochs for Agent Delegation</title>
+            <author fullname="Deonté O'dell Watts" initials="D. O." surname="Watts"/>
+            <date year="2026" month="November" day="16"/>
+          </front>
+          <seriesInfo name="Internet-Draft" value="draft-watts-oauth-agent-revocation-closure-04"/>
+        </reference>
+        <reference anchor="WIMSE-ARCH" target="https://datatracker.ietf.org/doc/draft-ietf-wimse-arch/">
+          <front>
+            <title>Workload Identity in a Multi System Environment (WIMSE) Architecture</title>
+            <author fullname="Joseph A. Salowey" initials="J. A." surname="Salowey"/>
+            <author fullname="Yaroslav Rosomakho" initials="Y." surname="Rosomakho"/>
+            <author fullname="Hannes Tschofenig" initials="H." surname="Tschofenig"/>
+            <date year="2026" month="November" day="17"/>
+          </front>
+          <seriesInfo name="Internet-Draft" value="draft-ietf-wimse-arch-09"/>
+        </reference>
+      </references>
     </references>
 
     <section anchor="examples">
@@ -609,15 +835,19 @@ lower-alnum = %x61-7A / DIGIT
 {
   "type": "report",
   "v": "0.1",
+  "id": "rep-1",
   "order": "o-1",
   "name": "anl://alex/coder/r-7f3a",
   "items": [
     { "item": "grant", "ref": "g-1", "kind": "model",
-      "stage": "confirmed", "at": "2026-11-30T18:00:00Z" },
+      "stage": "confirmed", "at": "2026-11-30T18:00:00Z",
+      "basis": "direct", "window_ms": 10000 },
     { "item": "location", "ref": "pgid:4412", "kind": "process",
-      "stage": "confirmed", "at": "2026-11-30T18:00:01Z" },
+      "stage": "confirmed", "at": "2026-11-30T18:00:01Z",
+      "basis": "direct", "window_ms": 10000 },
     { "item": "grant", "ref": "g-9", "kind": "remote",
-      "stage": "applied", "at": "2026-11-30T18:00:01Z" }
+      "stage": "delivered", "at": "2026-11-30T18:00:01Z",
+      "basis": "direct", "window_ms": 10000 }
   ],
   "residual": [
     { "item": "grant", "ref": "g-9", "kind": "remote",
@@ -629,7 +859,8 @@ lower-alnum = %x61-7A / DIGIT
 }
 ]]></sourcecode>
         <t>In this example the model grant and the process location are confirmed. A job the agent
-        started on another system has no cancel operation, so it is listed as residual, the result is
+        started on another system has no cancel operation, so no kill hook could be operated: its stage is "delivered", it is
+        listed as residual, the result is
         "severed", and "time_to_halt_ms" is absent because one item is unconfirmed.</t>
       </section>
       <section>
@@ -655,8 +886,8 @@ lower-alnum = %x61-7A / DIGIT
       <ul>
         <li>The registration exchange and the issuance, renewal and delegation of grants are not
         yet specified.</li>
-        <li>Verification windows and lease lengths have no recommended values. These are expected
-        to come from measurement of implementations.</li>
+        <li>The default verification window and watchdog interval are provisional. Recommended
+        values are expected to come from measurement of implementations.</li>
         <li>No transport binding is defined.</li>
         <li>How a single-use grant for an irreversible action is requested and approved is not
         covered.</li>
