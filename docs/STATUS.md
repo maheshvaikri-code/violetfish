@@ -341,6 +341,8 @@ IN-30d (an unreachable provider) failed twice in about twenty full-suite rounds 
 
 IN-31a and IN-32a failed once each, in one CI run on 3 December 2026: the run was held, and the hold's report was missing from the audit log. **Fixed 3 December 2026, cause confirmed** (D-61): the supervisor showed the new state before it wrote the report. A first reading of the failures took them for a missing order; the failing lines were the report lookups.
 
+IN-30b (a streamed response arrives as a stream) failed four times in CI: the events arrived 233, 326, 399 and 388 ms apart against a 400 ms minimum (#18). **Fixed 8 December 2026, cause unconfirmed** (item O). It did not fail in 1,000 runs on Ubuntu 26.04, idle, with every CPU busy, and with the whole suite pinned to two CPUs, in both tracking modes. The likeliest cause is the fake agent: `perl`, which stamps each event, started beside `curl`, so a `perl` slow to start stamps the first event late. Delaying `perl`'s start by 400 ms gives exactly this failure. `perl` now loads first and starts `curl` itself; with the same delay the test passes, and it passed 800 runs after the fix. If it fails again, the next step is to log when the proxy forwards each event, which separates the proxy from the measurement.
+
 ## Dependencies
 
 The proxy added `ureq` with `rustls` for the outbound TLS connection, which brings in `ring` and needs a C compiler to build. Everything else is still `libc`, `serde_json`, `landlock` and `ed25519-dalek`.
