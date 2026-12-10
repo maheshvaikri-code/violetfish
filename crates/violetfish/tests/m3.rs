@@ -504,8 +504,10 @@ fn in30d_provider_that_cannot_be_reached_is_an_error_not_a_hold() {
         "the port is not reserved"
     );
     // Elsewhere: port 1. On macOS a connection to a bound port that is not
-    // listening was not refused; the test timed out instead ("timed out
-    // waiting for 3 log lines", CI, 3 December 2026; cause unconfirmed).
+    // listening is not refused: XNU drops a segment for a socket in the
+    // CLOSED state without a reset (bsd/netinet/tcp_input.c), so the proxy's
+    // connection waited and the test timed out ("timed out waiting for 3 log
+    // lines", in all 15 macOS CI jobs that used such a port, 3 December 2026).
     // Port 1 is not reserved, as macOS lets any process bind low ports, but
     // parallel tests take their ports from the ephemeral range, which never
     // hands out port 1.
