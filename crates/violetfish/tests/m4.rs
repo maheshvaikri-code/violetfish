@@ -478,9 +478,15 @@ fn exit_status(child: &mut Child, within: Duration) -> Option<i32> {
 
 #[test]
 fn a_kill_inside_the_start_up_window_stops_the_run_before_its_agent_starts() {
-    // A debug build holds the supervisor for 500 ms between registering the
-    // run and checking the latch: the window in which a kill could once land
+    // A debug build holds the supervisor for 2 s between registering the run
+    // and checking the latch: the window in which a kill could once land
     // unseen. The kill is issued 100 ms into it. 50 tries, ten at a time.
+    //
+    // The kill must write its latch before the window closes, or the agent
+    // starts and the kill stops it there, which the product allows (D-44) but
+    // this test does not. On Linux a kill writes its latch about 100 ms into
+    // the window. With a 500 ms window, macOS CI runners missed it (#34), so
+    // the window leaves 1.9 s of room. It is a margin, not a guarantee.
     let env = Env::new("window");
     for batch in 0..5 {
         let tries: Vec<(String, PathBuf, Child)> = (0..10)
@@ -489,7 +495,7 @@ fn a_kill_inside_the_start_up_window_stops_the_run_before_its_agent_starts() {
                 let marker = env.work().join(format!("{label}-ran"));
                 let child = env
                     .vf()
-                    .env("KILLHOOK_TEST_START_DELAY_MS", "500")
+                    .env("KILLHOOK_TEST_START_DELAY_MS", "2000")
                     .args(["killhook", "run", "--name", &label, "--workspace"])
                     .arg(env.work())
                     .args(["--env", "KILLHOOK_TEST_START_DELAY_MS", "--", "sh", "-c"])
@@ -529,7 +535,7 @@ fn a_kill_inside_the_start_up_window_stops_the_run_before_its_agent_starts() {
             );
             assert!(
                 !marker.exists(),
-                "{label}: the agent ran although the kill landed before it started"
+                "{label}: the agent ran although the kill landed before it started: the supervisor exited with {status:?}; the kill gave {kill:?}"
             );
         }
     }
