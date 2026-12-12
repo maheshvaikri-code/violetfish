@@ -89,7 +89,7 @@ Known weaknesses, before any Mac has run it:
 - The supervisor listens on a loopback port and sets `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` for the agent. The agent's own key travels in its own request and the proxy stores none, unless the operator passes `--key-env`, when the proxy holds it (D-54).
 - Requests are forwarded as written, apart from connection headers and `accept-encoding`, which is set to `identity` so the usage figures in the answer can be read.
 - Usage is read from the provider's answer: Anthropic and OpenAI shapes, whole responses and event streams. Cached input counts as input.
-- Budget: checked before each call against what has been spent so far. In calls it is exact. In tokens or dollars the call that crosses the cap completes, and the next one is refused, because a call's cost is known only from its answer (D-34).
+- Budget: checked before each call against what has been spent so far. In calls it is exact. In tokens or dollars the call that crosses the cap completes, and the next one is refused, because a call's cost is known only from its answer (D-34). A model call is a `POST`. Any other request, such as a client's `HEAD` to check the connection, is forwarded uncounted, and refused only while the run is held (D-62). A `POST` that the provider does not bill, such as token counting, still counts.
 - Dollars need a price table you supply. None is built in, since prices change. A model with no price is refused and the run is not held.
 - Loop: a repeat counts only if the same request already succeeded, so retries after an error do not trip it (D-35).
 - A trip is a hold like any other: an order (issued by rule `budget` or `loop`), a report, a latch. `reset` lets the agent continue; a run over budget is held again at its next call.
@@ -166,7 +166,7 @@ What it did not establish:
 Found, not fixed:
 
 - **The proxy is not the agent's only way out.** Beside its calls through the proxy, the agent opened TLS connections of its own to the provider and to a logging service on port 443. Not a budget bypass, since the agent holds only the placeholder, but traffic leaves the run outside the proxy. An option that makes the proxy the only route is its own item, after the tag.
-- **The opening `HEAD /api/hello` counts against a call budget.** It is not a model call and has no usage, but it uses one call. A defect; the fix is to count model calls only, after the tag.
+- **The opening `HEAD /api/hello` counts against a call budget.** It is not a model call and has no usage, but it uses one call. A defect. **Fixed 12 December 2026** (item Q4, D-62): only a `POST` counts.
 - **Under a budget the agent is usually held before it acts on the refusal**, so it leaves no error of its own. The proxy answers the refused call and raises the hold at the same time, and on 4 December the hold won the race; it is not guaranteed to. A design choice; parked.
 - The agent's own `num_turns` is not its number of model calls; the proxy's count, which agrees with the agent's distinct messages, is the one to use.
 

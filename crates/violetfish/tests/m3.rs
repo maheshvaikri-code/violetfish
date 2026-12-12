@@ -25,6 +25,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// One request the stub provider received.
 #[derive(Debug, Clone)]
 struct Seen {
+    method: String,
     path: String,
     headers: Vec<(String, String)>,
     body: String,
@@ -72,6 +73,7 @@ impl Stub {
         let mut reader = BufReader::new(stream);
         let mut first = String::new();
         reader.read_line(&mut first)?;
+        let method = first.split(' ').next().unwrap_or("").to_string();
         let path = first.split(' ').nth(1).unwrap_or("").to_string();
         let mut headers = Vec::new();
         loop {
@@ -93,6 +95,7 @@ impl Stub {
         let mut body = vec![0; length];
         reader.read_exact(&mut body)?;
         let seen = Seen {
+            method,
             path: path.clone(),
             headers,
             body: String::from_utf8_lossy(&body).to_string(),
@@ -600,6 +603,48 @@ fn in31a_call_that_would_exceed_the_budget_never_reaches_the_provider() {
     let log = env.log();
     assert!(log.contains(&"403".to_string()), "{log:?}");
     assert!(log[3..].iter().all(|code| code == "403"), "{log:?}");
+}
+
+#[test]
+fn in31d_only_model_calls_count_against_the_budget() {
+    let env = Env::new("notcalls");
+    let stub = Stub::start();
+    // Three HEAD and three GET requests, then four model calls, under a
+    // budget of two calls: only the POSTs are model calls.
+    env.start(
+        "notcalls",
+        &["--upstream", &upstream(&stub), "--budget", "2calls"],
+        "other_requests.sh",
+        &["3", "4"],
+    );
+    let run = env.wait_for_state("held");
+    let methods: Vec<String> = stub.seen().into_iter().map(|s| s.method).collect();
+    assert_eq!(
+        methods,
+        ["HEAD", "HEAD", "HEAD", "GET", "GET", "GET", "POST", "POST"],
+        "every request reached the provider until the budget's model calls were made"
+    );
+    assert_eq!(run["model"]["calls"], 2);
+    assert_eq!(run["model"]["tripped"], "budget of 2 calls reached");
+    let log = env.log();
+    assert_eq!(
+        log[..8],
+        [
+            "HEAD 200", "HEAD 200", "HEAD 200", "GET 200", "GET 200", "GET 200", "POST 200",
+            "POST 200"
+        ],
+        "{log:?}"
+    );
+    // Every model call after the budget was refused. Whether the hold lands
+    // before the agent finishes is a race the product does not promise to
+    // win (issue #28), so the agent may or may not have written "done".
+    assert!(
+        log[8..]
+            .iter()
+            .filter(|line| *line != "done")
+            .all(|line| line == "POST 403"),
+        "{log:?}"
+    );
 }
 
 #[test]

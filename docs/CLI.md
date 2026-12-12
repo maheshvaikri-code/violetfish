@@ -26,7 +26,7 @@ Starts `<command>` under `killhookd` and prints the run's name.
 | `--allow-all-ports` | Let the agent connect to any TCP port. Printed as a warning. Cannot be combined with `--allow-port` | Off |
 | `--key-env <NAME>` | Let the proxy hold the provider key in variable `NAME`. The agent gets `NAME=killhook-held` (`killhook-held-NAME` when several are held) and the proxy puts the real key in on the way to the provider: in `x-api-key` on the `anthropic` route, in `authorization: Bearer` on the `openai` route. Turns the proxy on. Repeatable. Linux only, and not with `--observed` | None |
 | `--proxy` | Send the agent's model calls through the supervisor's proxy and count them | Off |
-| `--budget <amount>` | Limit for the run: `<n>calls`, `<n>tok` (input plus output tokens) or `<amount>usd`. Turns the proxy on | No limit |
+| `--budget <amount>` | Limit for the run: `<n>calls`, `<n>tok` (input plus output tokens) or `<amount>usd`. Only model calls count, and a model call is a `POST`: a `HEAD` or `GET`, such as a client's connection check, passes uncounted unless the run is held (D-62). Turns the proxy on | No limit |
 | `--prices <file>` | Price table for a budget in `usd`: `{"<model prefix>": {"input": 3.0, "output": 15.0}}`, in dollars per million tokens. The longest matching prefix wins | None |
 | `--loop-limit <n>` | Hold the run at the nth identical model call in a row, or `off`. Turns the proxy on | 3 when the proxy is on |
 | `--upstream <name>=<url>` | Add a provider, or replace `anthropic` or `openai`. The agent gets `KILLHOOK_PROXY_<NAME>` for a new one. Repeatable | The two providers |

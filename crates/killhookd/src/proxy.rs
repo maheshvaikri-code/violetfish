@@ -4,7 +4,8 @@
 //! It is where the two breakers live. Before a call is forwarded the proxy
 //! checks the run's budget and whether the agent is repeating itself. A call
 //! that fails either check is answered locally, never reaches the provider,
-//! and trips a hold on the run.
+//! and trips a hold on the run. Only a `POST` is a model call; any other
+//! request is forwarded uncounted, unless the run is held (D-62).
 //!
 //! By default the proxy stores no keys: the agent's own authorisation header
 //! is passed through. With `--key-env` the proxy holds the key instead: the
@@ -293,6 +294,19 @@ impl Meter {
             }
         }
         outcome
+    }
+
+    /// Decides whether a request that is not a model call may be forwarded.
+    /// It is never counted or metered, and is refused only while the run is
+    /// held (D-62).
+    fn pass_other(&self) -> Result<(), Refusal> {
+        match &self.tripped {
+            Some(reason) => Err(Refusal {
+                message: format!("this run is held: {reason}"),
+                trip: None,
+            }),
+            None => Ok(()),
+        }
     }
 
     fn check(
@@ -756,11 +770,18 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         hasher.finish()
     });
 
-    let admitted = state
-        .meter
-        .lock()
-        .unwrap()
-        .admit(&state.config, hash, model.as_deref());
+    // A model call is a POST: providers bill nothing else. Any other request,
+    // such as a HEAD or a GET a client sends to check the connection, passes
+    // uncounted, unless the run is held (D-62).
+    let model_call = request.method == "POST";
+    let admitted = {
+        let mut meter = state.meter.lock().unwrap();
+        if model_call {
+            meter.admit(&state.config, hash, model.as_deref())
+        } else {
+            meter.pass_other()
+        }
+    };
     if let Err(refusal) = admitted {
         let answered = respond_json(
             &mut writer,
@@ -797,13 +818,15 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     let mut response = match outcome {
         Ok(response) => response,
         Err(message) => {
-            state.meter.lock().unwrap().complete(
-                &state.config,
-                hash,
-                false,
-                None,
-                model.as_deref(),
-            );
+            if model_call {
+                state.meter.lock().unwrap().complete(
+                    &state.config,
+                    hash,
+                    false,
+                    None,
+                    model.as_deref(),
+                );
+            }
             return respond_json(
                 &mut writer,
                 "502 Bad Gateway",
@@ -864,13 +887,15 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         writer.flush()
     })();
     // Whatever was used is counted, even if the agent hung up half way.
-    state.meter.lock().unwrap().complete(
-        &state.config,
-        hash,
-        status.is_success(),
-        scanner.finish(),
-        model.as_deref(),
-    );
+    if model_call {
+        state.meter.lock().unwrap().complete(
+            &state.config,
+            hash,
+            status.is_success(),
+            scanner.finish(),
+            model.as_deref(),
+        );
+    }
     passed
 }
 
@@ -958,6 +983,24 @@ mod tests {
         ] {
             assert!(Budget::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn other_requests_are_not_counted_and_are_refused_only_when_held() {
+        let config = config(Some(Budget::Calls(1)), None);
+        let mut meter = Meter::default();
+        assert!(meter.pass_other().is_ok());
+        assert!(meter.admit(&config, Some(1), None).is_ok());
+        // At the cap, a request that is not a model call still passes.
+        assert!(meter.pass_other().is_ok());
+        assert_eq!((meter.calls, meter.refused), (1, 0));
+        // Once the run is held, it is refused, without tripping again.
+        let refusal = meter.admit(&config, Some(2), None).unwrap_err();
+        assert!(refusal.trip.is_some());
+        let refusal = meter.pass_other().unwrap_err();
+        assert!(refusal.trip.is_none());
+        assert!(refusal.message.starts_with("this run is held"));
+        assert_eq!(meter.calls, 1);
     }
 
     #[test]
