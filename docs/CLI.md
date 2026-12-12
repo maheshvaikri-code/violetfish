@@ -36,6 +36,8 @@ Starts `<command>` under `killhookd` and prints the run's name.
 
 By default a run is contained: the agent can write its workspace and a private home directory, can read those plus system locations and anything given with `--allow-ro` or `--allow-rw`, and cannot signal processes outside the run. `HOME` and `TMPDIR` point into the private home. Tools installed under your own home directory, and an agent's own configuration files, must be allowed explicitly. `run` refuses any allowed path that would expose KillHook's own state. If the system cannot enforce containment, `run` fails and says to pass `--observed`.
 
+On Linux, containment needs Landlock ABI 6, which is in Linux 6.12 or later; Ubuntu 24.04's 6.8 kernel is too old. On an older kernel `run` refuses before the agent starts, with exit status 1, and prints `violetfish: this kernel cannot enforce file scope: ` followed by the reason Landlock gives, then `To run without file scope, pass --observed.` A run with `--observed` works on any kernel, without file scope or signal scope.
+
 `--backend`, `--on-daemon-loss` and `--detach` are not implemented yet.
 
 With the proxy on, the agent's environment has `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` pointing at it. The agent still needs its own key, named with `--env`. When the budget is reached or the agent repeats itself, the call is answered with status 403 and a message starting `KillHook:`, and the run is held; `status` shows why, and `reset` lets it continue. A run held for its budget is held again at its next model call.

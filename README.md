@@ -55,6 +55,17 @@ To be filled in per backend before release 0.1. Until then, assume none.
 | `BACKLOG.csv` | The work items in machine-readable form |
 | `spec/` | A copy of the record schema and the IETF draft. The specification lives at [killhook/killhook](https://github.com/killhook/killhook) |
 
+## Requirements
+
+A contained run on Linux needs Landlock ABI 6, which is in **Linux 6.12 or later**. Ubuntu 24.04's 6.8 kernel is too old. On an older kernel `vf killhook run` refuses before the agent starts, with exit status 1:
+
+```
+violetfish: this kernel cannot enforce file scope: <the reason Landlock gives>
+To run without file scope, pass --observed.
+```
+
+`--observed` runs on any kernel, without file scope or signal scope. Check the kernel with `uname -r`.
+
 ## Build
 
 ```
