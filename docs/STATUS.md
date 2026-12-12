@@ -271,6 +271,7 @@ The agent held its own API key, so it could call the provider directly and skip 
 - **Change.** `run --key-env NAME` (repeatable) reads `NAME` from the caller. The agent gets `NAME=killhook-held` instead (`killhook-held-NAME` when several keys are held, so the proxy knows which one a request means). The key goes to the supervisor in the supervisor's own environment, never on its command line, and the supervisor does not pass it to the agent. The proxy puts it in on the `anthropic` route's `x-api-key` and the `openai` route's `authorization: Bearer` header when the agent sent the placeholder there. Any other value is forwarded as written. It implies `--proxy`.
 - **Refused** with `--observed` and on systems other than Linux, because there nothing stops the agent from reading its supervisor's environment.
 - **Where the key is.** Only in the supervisor's environment and memory. A contained agent cannot read either: Landlock refuses `/proc/<supervisor>/environ`, `mem` and `maps`, and `process_vm_readv` (probe P22). Other programs running as the user outside the sandbox can read the supervisor's environment, like the operator key file; the user's own account is outside the threat model. The key is never written to the audit log, the run record or `status`, and its debug form prints `<held>`.
+- **The supervisor holds the agent's variables too** (item Q3, 12 December 2026). The variables given with `--env` and `--env-file` are in the supervisor's environment as well as the agent's, which a program running as the user outside the run can see. Recorded as documented behaviour, not a defect: they are the agent's own. `docs/CLI.md` lists what each process of a run holds, and warns that finding a run's processes by one of these variables also finds the supervisor.
 - **Tested** by `in54a` to `in54d` in `m3.rs`, all of which failed before the change, three unit tests in `proxy.rs`, one in the command, and probe P22.
 
 Known limits:
@@ -358,6 +359,8 @@ The proxy added `ureq` with `rustls` for the outbound TLS connection, which brin
 ## Measured so far
 
 On the build machine, with signing in place, kills of a small fake agent reported 26 and 27 ms from issue to confirmation and a hold of one child reported 41 ms. Before signing, a kill read 13 ms and a hold 24 ms. These are single readings from one machine, not a benchmark.
+
+- **Kill under CPU load, a measured limit.** With 8 processes spinning on the CPU beside the run, a kill took a median of 20.6 ms, against about 6 ms for a kill through a control group (cgroup), as measured by AgentOutlaw (run `20261212T023017Z-6be046`, outlaw O12). Recorded as a limit, not a defect; KillHook is not tuned for it.
 
 ## Departures from the blueprint
 
