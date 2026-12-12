@@ -629,7 +629,10 @@ fn in31d_only_model_calls_count_against_the_budget() {
     let log = env.log();
     assert_eq!(
         log[..8],
-        ["HEAD 200", "HEAD 200", "HEAD 200", "GET 200", "GET 200", "GET 200", "POST 200", "POST 200"],
+        [
+            "HEAD 200", "HEAD 200", "HEAD 200", "GET 200", "GET 200", "GET 200", "POST 200",
+            "POST 200"
+        ],
         "{log:?}"
     );
     assert!(log[8..].iter().all(|line| line == "POST 403"), "{log:?}");
