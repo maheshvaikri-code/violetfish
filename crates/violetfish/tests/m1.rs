@@ -441,7 +441,10 @@ fn in15c_report_prints_the_order_it_is_given() {
     let reports = reports_printed(&["report", &first_order, "--json"]);
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert_eq!(reports[0]["order"], first_order.as_str());
-    assert!(reports[0]["name"].as_str().unwrap().starts_with(&name("first")));
+    assert!(reports[0]["name"]
+        .as_str()
+        .unwrap()
+        .starts_with(&name("first")));
     // Options may come first.
     let reports = reports_printed(&["report", "--json", &first_order]);
     assert_eq!(reports[0]["order"], first_order.as_str());
