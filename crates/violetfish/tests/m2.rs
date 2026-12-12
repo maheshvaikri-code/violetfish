@@ -97,21 +97,75 @@ impl Env {
 
     /// Waits for every run started in the background to exit. A run that
     /// is still there after ten seconds fails the test instead of hanging it.
-    fn wait_exit(&self) {
+    /// `after` says what was meant to end the runs; the failure repeats it,
+    /// with the run's status and processes at the deadline (#31).
+    fn wait_exit(&self, after: &str) {
         for mut child in self.started.borrow_mut().drain(..) {
             let deadline = Instant::now() + TIMEOUT;
             while child.try_wait().unwrap().is_none() {
                 if Instant::now() >= deadline {
+                    if std::thread::panicking() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    let state = self.state_at_deadline(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
-                    if !std::thread::panicking() {
-                        panic!("a run did not exit");
-                    }
-                    break;
+                    panic!("a run did not exit within {TIMEOUT:?} of {after}. At the deadline: {state}");
                 }
                 sleep(Duration::from_millis(20));
             }
         }
+    }
+
+    /// A run that did not exit, as it stood: what `status` said, and every
+    /// process below the `vf` the test started, or named in that status,
+    /// with its state letter, so that a zombie shows as one.
+    fn state_at_deadline(&self, vf: u32) -> String {
+        let status = self.killhook(&["status", "--json"]);
+        let mut wanted = vec![vf as i32];
+        if let Ok(value) = serde_json::from_slice::<Value>(&status.stdout) {
+            for run in value["runs"].as_array().into_iter().flatten() {
+                wanted.extend(pids_of(run));
+            }
+        }
+        let table = Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid=,stat=,command="])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let rows: Vec<(i32, i32, &str)> = table
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let pid = fields.next()?.parse().ok()?;
+                let ppid = fields.next()?.parse().ok()?;
+                Some((pid, ppid, line.trim()))
+            })
+            .collect();
+        // Every descendant of the `vf`, by following parents.
+        let mut i = 0;
+        while i < wanted.len() {
+            let parent = wanted[i];
+            for (pid, ppid, _) in &rows {
+                if *ppid == parent && !wanted.contains(pid) {
+                    wanted.push(*pid);
+                }
+            }
+            i += 1;
+        }
+        let processes: Vec<&str> = rows
+            .iter()
+            .filter(|(pid, _, _)| wanted.contains(pid))
+            .map(|(_, _, line)| *line)
+            .collect();
+        format!(
+            "status exited with {:?} and said {}; processes (pid, ppid, state, command): {}",
+            status.status.code(),
+            String::from_utf8_lossy(&status.stdout).trim(),
+            processes.join(" | ")
+        )
     }
 
     /// The live status of the only run.
@@ -179,13 +233,20 @@ impl Env {
 impl Drop for Env {
     fn drop(&mut self) {
         // End anything a failed test left running, then remove the files.
-        let _ = self.killhook(&[
+        // The kill's result is not checked here, but a run that outlives it
+        // fails the test, and the failure shows what the kill said.
+        let kill = self.killhook(&[
             "kill",
             &format!("anl://{OWNER}"),
             "--reason",
             "test cleanup",
         ]);
-        self.wait_exit();
+        self.wait_exit(&format!(
+            "the cleanup kill, which exited with {:?} and said {:?} {:?}",
+            kill.status.code(),
+            String::from_utf8_lossy(&kill.stdout).trim(),
+            String::from_utf8_lossy(&kill.stderr).trim()
+        ));
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -531,7 +592,7 @@ fn in34g_every_issued_record_is_logged_with_a_signature_that_verifies() {
         .killhook(&["kill", &name, "--reason", "c"])
         .status
         .success());
-    env.wait_exit();
+    env.wait_exit("the kill");
 
     let audit = env.audit();
     let issued: Vec<&Value> = audit
@@ -609,7 +670,7 @@ fn in33a_order_on_the_run_stops_its_children() {
 
     let output = env.killhook(&["kill", &run_name, "--reason", "all of it"]);
     assert!(output.status.success(), "{output:?}");
-    env.wait_exit();
+    env.wait_exit("the kill");
     wait_dead(&alpha_pids);
     wait_dead(&beta_pids);
     let reports = env.reports();
@@ -818,5 +879,5 @@ fn silent_connections_from_the_agent_do_not_delay_a_kill() {
         "kill took {:?}",
         started.elapsed()
     );
-    env.wait_exit();
+    env.wait_exit("the kill");
 }
