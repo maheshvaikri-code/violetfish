@@ -997,19 +997,47 @@ fn status(args: &[String]) -> Result<u8, Failure> {
     Ok(0)
 }
 
+/// Prints every report of one order: the order named, or else the order of
+/// the most recent report.
 fn report(args: &[String]) -> Result<u8, Failure> {
+    let mut as_json = false;
+    let mut named: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            option if option.starts_with('-') => {
+                return Err(usage(format!("`report` has no option `{option}`")))
+            }
+            id if named.is_none() => named = Some(id),
+            _ => return Err(usage("`report` takes at most one order id")),
+        }
+    }
     let paths = Paths::resolve()?;
     let records = audit::read_all(&paths)?;
-    let Some(last) = records.iter().rev().find(|r| r["type"] == json!("report")) else {
-        println!("no reports yet");
-        return Ok(0);
+    let is_report = |r: &&Value| r["type"] == json!("report");
+    let order = match named {
+        Some(id) => json!(id),
+        None => match records.iter().rev().find(is_report) {
+            Some(last) => last["order"].clone(),
+            None => {
+                println!("no reports yet");
+                return Ok(0);
+            }
+        },
     };
-    // Show every report that belongs to the same order as the latest one.
-    for record in records
+    let reports: Vec<&Value> = records
         .iter()
-        .filter(|r| r["type"] == json!("report") && r["order"] == last["order"])
-    {
-        if args.iter().any(|a| a == "--json") {
+        .filter(is_report)
+        .filter(|r| r["order"] == order)
+        .collect();
+    if reports.is_empty() {
+        return Err(failed(format!(
+            "no report for order {}",
+            named.unwrap_or_default()
+        )));
+    }
+    for record in reports {
+        if as_json {
             println!("{record}");
         } else {
             print_report(record);

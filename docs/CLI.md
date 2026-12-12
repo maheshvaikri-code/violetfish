@@ -126,7 +126,7 @@ Keys live under the state directory, which a contained agent cannot reach.
 vf killhook report [<order id>] [--json]
 ```
 
-Prints the report for an order, or the most recent report.
+Prints the reports of the order named: one for each name the order acted on. Without an id, it prints those of the most recent order, or `no reports yet`. An id with no report on record is an error: `violetfish: no report for order <id>`, exit status 1. `--json` prints each report as one line of JSON, as it is in the audit log.
 
 ## Planned siblings
 
