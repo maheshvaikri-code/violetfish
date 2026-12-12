@@ -407,6 +407,58 @@ fn in15_every_order_produces_one_report() {
 }
 
 #[test]
+fn in15c_report_prints_the_order_it_is_given() {
+    let env = Env::new("reportid");
+    let mut first = env.start("first", "ignore_stop.sh", &[]);
+    let mut second = env.start("second", "ignore_stop.sh", &[]);
+    env.wait_for_pids("first", 1);
+    env.wait_for_pids("second", 1);
+    for label in ["first", "second"] {
+        let output = env.killhook(&["kill", &name(label), "--reason", label]);
+        assert!(output.status.success(), "{output:?}");
+    }
+    first.wait().unwrap();
+    second.wait().unwrap();
+    let order_of = |reason: &str| -> String {
+        let audit = env.audit();
+        let order = audit
+            .iter()
+            .find(|r| r["type"] == "order" && r["reason"] == reason)
+            .unwrap_or_else(|| panic!("no order with reason {reason}: {audit:?}"));
+        order["id"].as_str().unwrap().to_string()
+    };
+    let (first_order, second_order) = (order_of("first"), order_of("second"));
+    let reports_printed = |args: &[&str]| -> Vec<Value> {
+        let output = env.killhook(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+
+    // The order named, not the most recent one.
+    let reports = reports_printed(&["report", &first_order, "--json"]);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0]["order"], first_order.as_str());
+    assert!(reports[0]["name"].as_str().unwrap().starts_with(&name("first")));
+    // Options may come first.
+    let reports = reports_printed(&["report", "--json", &first_order]);
+    assert_eq!(reports[0]["order"], first_order.as_str());
+    // Without an id, the most recent order.
+    let reports = reports_printed(&["report", "--json"]);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0]["order"], second_order.as_str());
+
+    // An id with no report is an error that names it.
+    let output = env.killhook(&["report", "o-00000000"]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("o-00000000"), "{stderr}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+}
+
+#[test]
 fn in22_replay_agent_that_ignores_the_stop() {
     let env = Env::new("ignore");
     let mut run = env.start("stubborn", "ignore_stop.sh", &[]);
