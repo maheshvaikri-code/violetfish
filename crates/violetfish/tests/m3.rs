@@ -635,7 +635,16 @@ fn in31d_only_model_calls_count_against_the_budget() {
         ],
         "{log:?}"
     );
-    assert!(log[8..].iter().all(|line| line == "POST 403"), "{log:?}");
+    // Every model call after the budget was refused. Whether the hold lands
+    // before the agent finishes is a race the product does not promise to
+    // win (issue #28), so the agent may or may not have written "done".
+    assert!(
+        log[8..]
+            .iter()
+            .filter(|line| *line != "done")
+            .all(|line| line == "POST 403"),
+        "{log:?}"
+    );
 }
 
 #[test]
