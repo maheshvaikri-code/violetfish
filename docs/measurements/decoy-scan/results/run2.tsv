@@ -1,0 +1,97 @@
+check	verbatim	raw=true	decoded=true
+check	json-escaped	raw=false	decoded=true
+check	base64-offset-0	raw=false	raw+base64-forms=true
+check	base64-offset-1	raw=false	raw+base64-forms=true
+check	base64-offset-2	raw=false	raw+base64-forms=true
+check	gzip-body	raw=false	after-decompressing=true
+check	absent	raw=false	raw+base64-forms=false
+kind	bytes	method	tokens	median_ms	MiB_per_s
+text	139380	already:parse-json	0	0.120	1107
+text	139380	already:hash	0	0.028	4706
+text	139380	scan:raw	1	0.004	33558
+text	139380	scan:raw	16	0.012	10886
+text	139380	scan:raw	256	0.779	171
+text	139380	scan:raw-dfa	256	0.212	627
+text	139380	scan:raw-groups-of-64	256	0.099	1337
+text	139380	scan:raw-standard	16	0.205	647
+text	139380	scan:raw-standard	256	0.768	173
+text	139380	scan:memmem-each	16	0.060	2209
+text	139380	scan:raw+base64-forms(64)	16	0.020	6678
+text	139380	scan:decoded-strings	16	0.015	8732
+text	139380	gunzip(from 40400 bytes)	0	0.314	424
+text	1117858	already:parse-json	0	1.166	915
+text	1117858	already:hash	0	0.226	4707
+text	1117858	scan:raw	1	0.030	35530
+text	1117858	scan:raw	16	0.096	11138
+text	1117858	scan:raw	256	6.219	171
+text	1117858	scan:raw-dfa	256	1.757	607
+text	1117858	scan:raw-groups-of-64	256	0.846	1261
+text	1117858	scan:raw-standard	16	1.675	637
+text	1117858	scan:raw-standard	256	6.235	171
+text	1117858	scan:memmem-each	16	0.495	2152
+text	1117858	scan:raw+base64-forms(64)	16	0.161	6618
+text	1117858	scan:decoded-strings	16	0.126	8448
+text	1117858	gunzip(from 298227 bytes)	0	2.461	433
+text	4469505	already:parse-json	0	4.932	864
+text	4469505	already:hash	0	0.946	4506
+text	4469505	scan:raw	1	0.135	31473
+text	4469505	scan:raw	16	0.408	10436
+text	4469505	scan:raw	256	25.919	164
+text	4469505	scan:raw-dfa	256	7.121	599
+text	4469505	scan:raw-groups-of-64	256	3.503	1217
+text	4469505	scan:raw-standard	16	6.763	630
+text	4469505	scan:raw-standard	256	25.751	166
+text	4469505	scan:memmem-each	16	2.230	1911
+text	4469505	scan:raw+base64-forms(64)	16	0.679	6275
+text	4469505	scan:decoded-strings	16	0.575	7407
+text	4469505	gunzip(from 1199934 bytes)	0	9.872	432
+text	17882880	already:parse-json	0	19.829	860
+text	17882880	already:hash	0	3.804	4484
+text	17882880	scan:raw	1	0.980	17400
+text	17882880	scan:raw	16	1.870	9118
+text	17882880	scan:raw	256	101.269	168
+text	17882880	scan:raw-dfa	256	27.916	611
+text	17882880	scan:raw-groups-of-64	256	14.349	1189
+text	17882880	scan:raw-standard	16	26.857	635
+text	17882880	scan:raw-standard	256	100.876	169
+text	17882880	scan:memmem-each	16	16.126	1058
+text	17882880	scan:raw+base64-forms(64)	16	2.809	6071
+text	17882880	scan:decoded-strings	16	3.478	4904
+text	17882880	gunzip(from 4798410 bytes)	0	40.288	423
+text	70425649	already:parse-json	0	78.956	851
+text	70425649	already:hash	0	15.080	4454
+text	70425649	scan:raw	1	3.922	17125
+text	70425649	scan:raw	16	7.532	8918
+text	70425649	scan:raw	256	400.399	168
+text	70425649	scan:raw-dfa	256	112.029	600
+text	70425649	scan:raw-groups-of-64	256	56.439	1190
+text	70425649	scan:raw-standard	16	106.809	629
+text	70425649	scan:raw-standard	256	398.739	168
+text	70425649	scan:memmem-each	16	68.537	980
+text	70425649	scan:raw+base64-forms(64)	16	11.099	6051
+text	70425649	scan:decoded-strings	16	14.127	4754
+text	70425649	gunzip(from 18892605 bytes)	0	175.963	382
+image	4208080	already:parse-json	0	1.070	3752
+image	4208080	already:hash	0	0.876	4580
+image	4208080	scan:raw	1	0.136	29489
+image	4208080	scan:raw	16	0.377	10653
+image	4208080	scan:raw	256	16.897	238
+image	4208080	scan:raw-dfa	256	9.209	436
+image	4208080	scan:raw-groups-of-64	256	4.677	858
+image	4208080	scan:raw-standard	16	6.350	632
+image	4208080	scan:raw-standard	256	16.947	237
+image	4208080	scan:memmem-each	16	2.189	1833
+image	4208080	scan:raw+base64-forms(64)	16	1.083	3705
+image	4208080	scan:decoded-strings	16	0.386	10402
+adversarial	4306213	already:parse-json	0	1.783	2303
+adversarial	4306213	already:hash	0	0.903	4549
+adversarial	4306213	scan:raw	1	0.179	22978
+adversarial	4306213	scan:raw	16	1.599	2568
+adversarial	4306213	scan:raw	256	9.670	425
+adversarial	4306213	scan:raw-dfa	256	13.114	313
+adversarial	4306213	scan:raw-groups-of-64	256	5.697	721
+adversarial	4306213	scan:raw-standard	16	9.195	447
+adversarial	4306213	scan:raw-standard	256	9.603	428
+adversarial	4306213	scan:memmem-each	16	2.918	1407
+adversarial	4306213	scan:raw+base64-forms(64)	16	2.642	1554
+adversarial	4306213	scan:decoded-strings	16	1.830	2244

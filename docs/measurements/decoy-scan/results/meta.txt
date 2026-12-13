@@ -1,0 +1,6 @@
+run 1 start 2026-12-13T22:59:21Z load 3.47 3.81 3.36
+run 1 exit 0 end 2026-12-13T23:00:08Z load 3.08 3.66 3.33
+run 2 start 2026-12-13T23:00:08Z load 3.08 3.66 3.33
+run 2 exit 0 end 2026-12-13T23:00:55Z load 2.64 3.46 3.28
+run 3 start 2026-12-13T23:00:55Z load 2.64 3.46 3.28
+run 3 exit 0 end 2026-12-13T23:01:42Z load 2.71 3.33 3.24
