@@ -46,6 +46,22 @@ Without `--detach`, the command's standard input, output and error are connected
 
 The agent's environment also carries `KILLHOOK_NAME`, the run's name, and what `child` uses to reach the supervisor: `KILLHOOK_REGISTER` (a pipe, in contained runs on Linux) or `KILLHOOK_SOCK`.
 
+What each process of a run holds in its environment, on Linux in the default mode:
+
+| Process | Its environment |
+| --- | --- |
+| `vf`, the anchor | The caller's whole environment, held keys included: it is the process the caller started |
+| The supervisor | `PATH`, `HOME`, `TERM`, `LANG` and `USER` as the caller has them, with `HOME` and `TMPDIR` pointing into the private home in a contained run; every variable given with `--env` or `--env-file`; `KILLHOOK_NAME`, `KILLHOOK_SOCK` and `KILLHOOK_ANCHOR_FD`; and for each `--key-env NAME`, the placeholder in `NAME` and the key itself in `KILLHOOK_HELD_KEY_NAME`. No other variable of the caller's |
+| The agent, and every process it starts | The supervisor's, without `KILLHOOK_ANCHOR_FD` and without any `KILLHOOK_HELD_KEY_` variable; with the run marker `KILLHOOK_RUN_ID`, the proxy's addresses when it is on (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `KILLHOOK_PROXY_URL` and one `KILLHOOK_PROXY_<NAME>` for each added upstream), and `KILLHOOK_REGISTER` in a contained run |
+
+The variables given with `--env` and `--env-file` are therefore in the supervisor's environment as well as the agent's. They are the agent's own, so this gives no process access to anything it could not already read in the agent's environment.
+
+The key the proxy holds never appears in the agent's environment or in that of any process the agent starts: they have only the placeholder. IN-54a (`in54a_the_proxy_holds_the_key_and_the_agent_never_sees_it` in `crates/violetfish/tests/m3.rs`) checks this from outside the sandbox, in the environments the kernel holds for the agent and for a process it started, and checks that the agent cannot read its supervisor's environment. A contained agent cannot read the supervisor's memory either (probe P22). Programs running as you outside the run can read the supervisor's environment, key included, as they can read `vf`'s; your own account is outside the threat model (D-54).
+
+With `KILLHOOK_SYSTEMD=1` the supervisor's environment, as `/proc/<pid>/environ` shows it, is the user manager's plus `KILLHOOK_ANCHOR_SOCKET`. The run's variables, held keys included, reach it over the anchor's socket and stay in its memory (D-60). The agent's environment is the same as in the default mode.
+
+**Do not identify a run's processes by an environment variable you gave it.** In the default mode, a search of the process table for a variable given with `--env` or `--env-file`, or for `KILLHOOK_NAME`, also matches the supervisor, and in either mode a search for any variable of the caller's also matches `vf`. Killing what such a search finds kills the supervisor too, and the run is then failed closed (D-59). The run marker, `KILLHOOK_RUN_ID`, is set on the agent and the processes it starts only, not on the supervisor or `vf`, though a process can remove it from its own environment. `status --json` lists the run's processes in `pids`.
+
 ## child
 
 ```
