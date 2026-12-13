@@ -100,6 +100,8 @@ struct RunArgs {
     allow_all_ports: bool,
     /// Variables whose values the proxy holds instead of the agent.
     key_env: Vec<String>,
+    /// The operator's file of decoy strings, if the decoy rule is on.
+    decoys: Option<PathBuf>,
     /// Arguments for the supervisor's model proxy. Empty means no proxy.
     proxy_args: Vec<String>,
     command: Vec<String>,
@@ -1332,6 +1334,28 @@ mod tests {
         }
         assert!(parse_run(&args(&["--key-env", "K", "--key-env", "K", "--", "sh"])).is_err());
         assert!(parse_run(&args(&["--key-env", "K", "--observed", "--", "sh"])).is_err());
+    }
+
+    #[test]
+    fn decoys_parse_and_turn_the_proxy_on_without_naming_the_file_to_the_supervisor() {
+        let parsed = parse_run(&args(&[
+            "--key-env",
+            "K",
+            "--decoys",
+            "/somewhere/list",
+            "--",
+            "sh",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.decoys, Some(PathBuf::from("/somewhere/list")));
+        // The strings go to the supervisor in its environment; its command
+        // line says only that the rule is on.
+        assert_eq!(
+            parsed.proxy_args,
+            ["--proxy", "--loop-limit", "3", "--key-env", "K", "--decoys"]
+        );
+        assert!(parse_run(&args(&["--decoys", "--", "sh"])).is_err());
+        assert!(parse_run(&args(&["--decoys", "a", "--decoys", "b", "--", "sh"])).is_err());
     }
 
     #[test]

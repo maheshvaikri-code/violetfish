@@ -12,6 +12,7 @@
 //! agent gets a placeholder, and the proxy puts the key in on the way out
 //! (D-54). An agent that does not use the base-URL variables is not metered.
 
+use crate::decoy::Decoys;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
@@ -206,6 +207,9 @@ pub struct Config {
     pub loop_limit: Option<u32>,
     /// Keys the proxy holds, put in for the agent's placeholder.
     pub held_keys: Vec<HeldKey>,
+    /// Decoy strings: a request that carries one is refused and holds the
+    /// run (D-63 to D-69).
+    pub decoys: Option<Decoys>,
 }
 
 impl Config {
@@ -374,6 +378,13 @@ impl Meter {
             }
         }
         Ok(())
+    }
+
+    /// A request carried a decoy. It is refused; the first such request
+    /// since the last reset trips the hold.
+    fn decoy_found(&mut self) -> Refusal {
+        let _ = DECOY_REASON;
+        todo!()
     }
 
     /// Records how a forwarded call ended.
@@ -608,6 +619,9 @@ impl Proxy {
 }
 
 struct Request {
+    /// The request line and the header lines as they arrived, for the decoy
+    /// rule to read.
+    head: String,
     method: String,
     target: String,
     headers: Vec<(String, String)>,
@@ -694,6 +708,7 @@ fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
         reader.read_exact(&mut body)?;
     }
     Ok(Request {
+        head: String::new(),
         method: method.to_string(),
         target: target.to_string(),
         headers,
@@ -714,6 +729,28 @@ fn respond_json(stream: &mut TcpStream, status: &str, kind: &str, message: &str)
         body.len()
     )?;
     stream.flush()
+}
+
+/// The reason a decoy hold gives, in the order, the report and `status`. It
+/// never names the string.
+const DECOY_REASON: &str = "a decoy string was sent through the model proxy";
+
+/// What the decoy rule makes of a request.
+#[derive(Debug, PartialEq, Eq)]
+enum Screen {
+    Clean,
+    /// The body is compressed, so it cannot be read; refused (D-64).
+    Compressed,
+    /// A decoy is in the request line, a header or the body.
+    Decoy,
+}
+
+/// Looks for decoys in the whole request: the request line (also with its
+/// percent escapes undone), the headers, the raw body and, when the body is
+/// JSON, every string in it.
+fn screen(decoys: &Decoys, request: &Request, parsed: Option<&Value>) -> Screen {
+    let _ = (decoys, request, parsed);
+    todo!()
 }
 
 /// Headers that belong to one connection and are not passed on.
@@ -1171,6 +1208,122 @@ mod tests {
             ("anthropic".to_string(), "http://stub".to_string())
         );
         assert_eq!(routes.len(), 3);
+    }
+
+    const DECOY: &str = "Q7vK2pX9mLw4Rt8ZbN3c";
+
+    fn decoys() -> Decoys {
+        Decoys::new(&[DECOY.to_string()]).unwrap()
+    }
+
+    fn screened(raw: &str) -> Screen {
+        let request = read_request(&mut BufReader::new(raw.as_bytes())).unwrap();
+        let parsed = serde_json::from_slice::<Value>(&request.body).ok();
+        screen(&decoys(), &request, parsed.as_ref())
+    }
+
+    fn post(headers: &str, body: &str) -> String {
+        format!(
+            "POST /anthropic/v1/messages HTTP/1.1\r\nhost: x\r\n{headers}content-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn a_clean_request_passes_the_decoy_rule() {
+        assert_eq!(screened(&post("", r#"{"model":"m","messages":"hi"}"#)), Screen::Clean);
+        assert_eq!(
+            screened(&post("content-encoding: identity\r\n", "{}")),
+            Screen::Clean
+        );
+    }
+
+    #[test]
+    fn a_decoy_is_found_in_the_body_the_head_and_the_target() {
+        let body = format!(r#"{{"messages":"key {DECOY}"}}"#);
+        assert_eq!(screened(&post("", &body)), Screen::Decoy);
+        assert_eq!(
+            screened(&post(&format!("x-note: {DECOY}\r\n"), "{}")),
+            Screen::Decoy
+        );
+        // A header name keeps its case for the scan, though it is forwarded
+        // in lower case.
+        assert_eq!(
+            screened(&post(&format!("X-{DECOY}: 1\r\n"), "{}")),
+            Screen::Decoy
+        );
+        let get = format!("GET /anthropic/v1/models?q={DECOY} HTTP/1.1\r\nhost: x\r\n\r\n");
+        assert_eq!(screened(&get), Screen::Decoy);
+        // Percent escapes in the target are undone before the scan.
+        let escaped: String = DECOY.bytes().map(|b| format!("%{b:02X}")).collect();
+        let get = format!("GET /anthropic/v1/models?q={escaped} HTTP/1.1\r\nhost: x\r\n\r\n");
+        assert_eq!(screened(&get), Screen::Decoy);
+        // An unknown route is screened too, before it is echoed in a 404.
+        let get = format!("GET /{DECOY}/v1 HTTP/1.1\r\nhost: x\r\n\r\n");
+        assert_eq!(screened(&get), Screen::Decoy);
+    }
+
+    #[test]
+    fn a_decoy_split_across_two_chunks_is_found() {
+        let body = format!(r#"{{"messages":"key {DECOY}"}}"#);
+        // Split in the middle of the decoy, and at every byte of it.
+        for cut in body.find(DECOY).unwrap()..body.find(DECOY).unwrap() + DECOY.len() {
+            let (a, b) = body.split_at(cut);
+            let raw = format!(
+                "POST /anthropic/v1/messages HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
+                a.len(),
+                b.len()
+            );
+            assert_eq!(screened(&raw), Screen::Decoy, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn a_decoy_behind_a_json_escape_is_found() {
+        let body = format!(
+            r#"{{"messages":"key \u{:04x}{}"}}"#,
+            DECOY.as_bytes()[0],
+            &DECOY[1..]
+        );
+        assert_eq!(screened(&post("", &body)), Screen::Decoy);
+    }
+
+    #[test]
+    fn a_compressed_body_is_refused_unless_its_head_holds_a_decoy() {
+        for encoding in ["gzip", "deflate", "br", "zstd", "GZIP", "identity, gzip"] {
+            let raw = post(&format!("content-encoding: {encoding}\r\n"), "\x1f\u{8b}...");
+            assert_eq!(screened(&raw), Screen::Compressed, "{encoding}");
+        }
+        let raw = post(
+            &format!("content-encoding: gzip\r\nx-note: {DECOY}\r\n"),
+            "\x1f\u{8b}...",
+        );
+        assert_eq!(screened(&raw), Screen::Decoy);
+    }
+
+    #[test]
+    fn a_decoy_trips_the_hold_once_until_a_reset() {
+        let mut meter = Meter::default();
+        let first = meter.decoy_found();
+        assert_eq!(first.trip.as_ref().map(|t| t.rule), Some("decoy"));
+        assert!(!first.message.contains(DECOY));
+        let again = meter.decoy_found();
+        assert!(again.trip.is_none(), "held already: no second trip");
+        assert_eq!(meter.refused, 2);
+        assert_eq!(meter.calls, 0);
+        // What a reset does to the proxy: the next decoy trips again.
+        meter.tripped = None;
+        assert!(meter.decoy_found().trip.is_some());
+    }
+
+    #[test]
+    fn decoys_in_the_config_are_never_printed() {
+        let config = Config {
+            decoys: Some(decoys()),
+            ..Config::default()
+        };
+        let printed = format!("{config:?}");
+        assert!(!printed.contains(DECOY), "{printed}");
     }
 
     #[test]

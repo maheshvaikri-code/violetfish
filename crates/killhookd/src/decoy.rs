@@ -1,0 +1,289 @@
+//! Decoy strings (item P): strings the agent should never see, such as a
+//! fake credential planted where only a misbehaving agent would look. When
+//! one appears in a request through the model proxy, the request is not
+//! forwarded and the run is held (D-63 to D-69).
+//!
+//! The operator gives the decoys in a file the agent cannot read. `run`
+//! checks the file and passes the strings to the supervisor in its
+//! environment, as it passes a held key (D-54), never on a command line.
+//! Nothing here prints a decoy: errors name the line, and the debug form
+//! gives only the count.
+
+use serde_json::Value;
+
+/// The variable that carries the decoys from the command to the
+/// supervisor, one per line. The supervisor does not pass it on.
+pub const VARIABLE: &str = "KILLHOOK_HELD_DECOYS";
+
+/// Shortest decoy accepted, in characters.
+pub const MIN_LEN: usize = 16;
+/// Longest decoy accepted, in characters.
+pub const MAX_LEN: usize = 256;
+/// Fewest distinct characters a decoy must have.
+pub const MIN_DISTINCT: usize = 10;
+/// Most decoys one run may hold.
+pub const MAX_DECOYS: usize = 64;
+
+/// Whether `byte` may appear in a decoy: printable ASCII without space and
+/// without `" \ / < > &`, which encoders escape.
+pub fn allowed(byte: u8) -> bool {
+    let _ = byte;
+    todo!()
+}
+
+/// Reads a decoy file: one decoy per line, blank lines skipped. Refuses the
+/// whole file if any line breaks the rules, naming the line and never the
+/// string.
+pub fn parse(text: &str) -> Result<Vec<String>, String> {
+    let _ = text;
+    todo!()
+}
+
+/// The strings that spell `decoy` inside base64 text, one for each position
+/// its first byte can take in a group of three, in both base64 alphabets.
+/// Each keeps only the characters the decoy alone decides.
+pub fn base64_forms(decoy: &str) -> Vec<String> {
+    let _ = decoy;
+    todo!()
+}
+
+/// The decoys of one run, ready to search for.
+#[derive(Clone)]
+pub struct Decoys {
+    count: usize,
+}
+
+impl Decoys {
+    /// Builds the matchers for decoys that `parse` accepted.
+    pub fn new(decoys: &[String]) -> Result<Decoys, String> {
+        let _ = decoys;
+        todo!()
+    }
+
+    /// How many decoys are held.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Whether any decoy, or any of its base64 forms, is in `bytes`.
+    pub fn found(&self, bytes: &[u8]) -> bool {
+        let _ = bytes;
+        todo!()
+    }
+
+    /// Whether any decoy, or any of its base64 forms, is in a string of a
+    /// parsed JSON document, key or value, after its escapes are undone.
+    pub fn found_in_json(&self, value: &Value) -> bool {
+        let _ = value;
+        todo!()
+    }
+}
+
+/// Never prints a decoy.
+impl std::fmt::Debug for Decoys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Decoys({} held)", self.count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const DECOY: &str = "Q7vK2pX9mLw4Rt8ZbN3c";
+    const OTHER: &str = "hT5:sW1=yE6.uJ0-gF4_aD";
+
+    fn decoys() -> Decoys {
+        Decoys::new(&[DECOY.to_string(), OTHER.to_string()]).unwrap()
+    }
+
+    /// Plain base64 with padding, for building test data.
+    fn encode(bytes: &[u8]) -> String {
+        const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for group in bytes.chunks(3) {
+            let b = [group[0], *group.get(1).unwrap_or(&0), *group.get(2).unwrap_or(&0)];
+            let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+            for i in 0..4 {
+                if i <= group.len() {
+                    out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_test_encoder_matches_rfc_4648() {
+        for (plain, encoded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(encode(plain.as_bytes()), encoded);
+        }
+    }
+
+    #[test]
+    fn the_allowed_characters_are_printable_ascii_less_what_encoders_escape() {
+        for byte in 0u8..=255 {
+            let expected = (0x21..=0x7e).contains(&byte) && !b"\"\\/<>&".contains(&byte);
+            assert_eq!(allowed(byte), expected, "{byte:#x}");
+        }
+    }
+
+    #[test]
+    fn a_good_file_parses_and_blank_lines_are_skipped() {
+        let text = format!("{DECOY}\n\n  \n{OTHER}\r\n");
+        assert_eq!(parse(&text).unwrap(), [DECOY, OTHER]);
+        // 16 and 256 characters are the limits, both allowed.
+        let shortest = "abcdefghij123456";
+        let longest: String = "abcdefghij0123456789".repeat(13)[..256].to_string();
+        assert_eq!(parse(shortest).unwrap(), [shortest]);
+        assert_eq!(parse(&longest).unwrap(), [longest]);
+    }
+
+    #[test]
+    fn a_bad_line_refuses_the_file_naming_the_line_never_the_string() {
+        let cases = [
+            ("abcdefghij12345", "line 2", "shorter than 16"),
+            (&"abcdefghij0123456789".repeat(13)[..257], "line 2", "longer than 256"),
+            ("abcdefghij 123456", "line 2", "not allowed"),
+            ("abcdefghij\"123456", "line 2", "not allowed"),
+            ("abcdefghij\\123456", "line 2", "not allowed"),
+            ("abcdefghij/123456", "line 2", "not allowed"),
+            ("abcdefghij<123456", "line 2", "not allowed"),
+            ("abcdefghij>123456", "line 2", "not allowed"),
+            ("abcdefghij&123456", "line 2", "not allowed"),
+            ("abcdefghij\t123456", "line 2", "not allowed"),
+            ("abcdefghijé123456", "line 2", "not allowed"),
+            ("aaaaaaaabbbbbbbbcccccccc", "line 2", "fewer than 10 distinct"),
+        ];
+        for (bad, line, why) in cases {
+            let text = format!("{DECOY}\n{bad}\n{OTHER}\n");
+            let error = parse(&text).unwrap_err();
+            assert!(error.contains(line), "{error}");
+            assert!(error.contains(why), "{error}");
+            assert!(!error.contains(bad), "the error repeats the string: {error}");
+            assert!(!error.contains(DECOY), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_no_decoys_or_too_many_is_refused() {
+        assert!(parse("").unwrap_err().contains("no decoys"));
+        assert!(parse("\n \n").unwrap_err().contains("no decoys"));
+        let many = |n: usize| {
+            (0..n)
+                .map(|i| format!("{DECOY}{i:04}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(parse(&many(64)).unwrap().len(), 64);
+        let error = parse(&many(65)).unwrap_err();
+        assert!(error.contains("65") && error.contains("at most 64"), "{error}");
+    }
+
+    #[test]
+    fn base64_forms_are_found_at_every_alignment() {
+        let forms = base64_forms(DECOY);
+        // Three alignments; letters and digits give the same form in both
+        // alphabets.
+        assert_eq!(forms.len(), 3, "{forms:?}");
+        let lengths: Vec<usize> = forms.iter().map(String::len).collect();
+        assert!(lengths.iter().all(|n| (26..=27).contains(n)), "{lengths:?}");
+        for k in 0..3 {
+            let mut file = b"\x00\xff\x10".repeat(10)[..k + 30].to_vec();
+            file.extend_from_slice(DECOY.as_bytes());
+            file.extend_from_slice(b"\x01\x02\x03\x04");
+            let encoded = encode(&file);
+            assert!(!encoded.contains(DECOY));
+            assert!(
+                forms.iter().any(|form| encoded.contains(form.as_str())),
+                "alignment {k}: {encoded}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_decoy_with_question_mark_or_tilde_has_url_safe_forms_too() {
+        // `?` and `~` are the allowed characters whose base64 can use the
+        // last two letters of the alphabet, which differ between alphabets.
+        let forms = base64_forms("~~~~????~~~~????abcdefghij");
+        assert!(forms.len() > 3, "{forms:?}");
+        assert!(forms.iter().any(|f| f.contains('+') || f.contains('/')));
+        assert!(forms.iter().any(|f| f.contains('-') || f.contains('_')));
+    }
+
+    #[test]
+    fn a_decoy_is_found_as_written_and_in_base64_and_nowhere_else() {
+        let decoys = decoys();
+        assert_eq!(decoys.len(), 2);
+        assert!(decoys.found(format!("x {DECOY} y").as_bytes()));
+        assert!(decoys.found(format!("key={OTHER}").as_bytes()));
+        let mut file = b"\x89PNG....".to_vec();
+        file.extend_from_slice(OTHER.as_bytes());
+        assert!(decoys.found(encode(&file).as_bytes()));
+        // Not a near miss: one character short, or one changed.
+        assert!(!decoys.found(&DECOY.as_bytes()[1..]));
+        assert!(!decoys.found(DECOY.replace('Q', "q").as_bytes()));
+        assert!(!decoys.found(b""));
+    }
+
+    #[test]
+    fn a_decoy_behind_a_json_escape_is_found_in_the_parsed_strings() {
+        let decoys = decoys();
+        // The first character as a \u escape: valid JSON, missed raw.
+        let raw = format!(
+            r#"{{"messages":[{{"content":"secret: \u{:04x}{}"}}]}}"#,
+            DECOY.as_bytes()[0],
+            &DECOY[1..]
+        );
+        assert!(!decoys.found(raw.as_bytes()));
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert!(decoys.found_in_json(&parsed));
+        // In a key as well as a value.
+        assert!(decoys.found_in_json(&json!({ DECOY: 1 })));
+        assert!(!decoys.found_in_json(&json!({"messages": ["nothing here", 3, null]})));
+
+        // In base64 written with `\/`, as some JSON encoders write `/`. A
+        // `?` third in each group of three puts a `/` in the decoy's form.
+        let slashed = "ab?cd?ef?gh?ij?kl?mn";
+        let decoys = Decoys::new(&[slashed.to_string()]).unwrap();
+        let mut file = b"abc".to_vec();
+        file.extend_from_slice(slashed.as_bytes());
+        let encoded = encode(&file);
+        assert!(encoded.contains('/'), "{encoded}");
+        let escaped = encoded.replace('/', "\\/");
+        let body = format!(r#"{{"data":"{escaped}"}}"#);
+        assert!(!decoys.found(body.as_bytes()), "found raw: {body}");
+        assert!(decoys.found_in_json(&serde_json::from_str(&body).unwrap()));
+    }
+
+    #[test]
+    fn many_decoys_are_searched_in_groups_and_all_are_found() {
+        let list: Vec<String> = (0..64).map(|i| format!("{DECOY}{i:04}")).collect();
+        let decoys = Decoys::new(&list).unwrap();
+        for decoy in [&list[0], &list[31], &list[63]] {
+            assert!(decoys.found(format!("..{decoy}..").as_bytes()));
+        }
+    }
+
+    #[test]
+    fn decoys_are_never_printed() {
+        let printed = format!("{:?}", decoys());
+        assert!(!printed.contains(DECOY) && !printed.contains(OTHER), "{printed}");
+        assert!(printed.contains("2 held"), "{printed}");
+    }
+}
