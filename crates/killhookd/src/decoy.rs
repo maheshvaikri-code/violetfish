@@ -9,6 +9,7 @@
 //! Nothing here prints a decoy: errors name the line, and the debug form
 //! gives only the count.
 
+use aho_corasick::{AhoCorasick, MatchKind};
 use serde_json::Value;
 
 /// The variable that carries the decoys from the command to the
@@ -23,41 +24,139 @@ pub const MAX_LEN: usize = 256;
 pub const MIN_DISTINCT: usize = 10;
 /// Most decoys one run may hold.
 pub const MAX_DECOYS: usize = 64;
+/// Most strings searched for in one pass. Below 128 the search library
+/// uses its vectorised search, and only with leftmost semantics (D-63).
+const GROUP: usize = 64;
 
 /// Whether `byte` may appear in a decoy: printable ASCII without space and
 /// without `" \ / < > &`, which encoders escape.
 pub fn allowed(byte: u8) -> bool {
-    let _ = byte;
-    todo!()
+    (0x21..=0x7e).contains(&byte) && !b"\"\\/<>&".contains(&byte)
 }
 
 /// Reads a decoy file: one decoy per line, blank lines skipped. Refuses the
 /// whole file if any line breaks the rules, naming the line and never the
 /// string.
 pub fn parse(text: &str) -> Result<Vec<String>, String> {
-    let _ = text;
-    todo!()
+    let mut decoys = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let number = index + 1;
+        let length = line.chars().count();
+        if length < MIN_LEN {
+            return Err(format!("line {number}: shorter than {MIN_LEN} characters"));
+        }
+        if length > MAX_LEN {
+            return Err(format!("line {number}: longer than {MAX_LEN} characters"));
+        }
+        if !line.bytes().all(allowed) {
+            return Err(format!(
+                "line {number}: a character that is not allowed: use printable ASCII without space and without \" \\ / < > &"
+            ));
+        }
+        let mut distinct = line.as_bytes().to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        if distinct.len() < MIN_DISTINCT {
+            return Err(format!(
+                "line {number}: fewer than {MIN_DISTINCT} distinct characters; generate decoys at random"
+            ));
+        }
+        decoys.push(line.to_string());
+    }
+    if decoys.is_empty() {
+        return Err("the file holds no decoys".to_string());
+    }
+    if decoys.len() > MAX_DECOYS {
+        return Err(format!(
+            "the file holds {} decoys; at most {MAX_DECOYS} are allowed",
+            decoys.len()
+        ));
+    }
+    Ok(decoys)
+}
+
+const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Base64 without padding.
+fn encode(bytes: &[u8], alphabet: &[u8; 64]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let n = (group[0] as u32) << 16
+            | (*group.get(1).unwrap_or(&0) as u32) << 8
+            | *group.get(2).unwrap_or(&0) as u32;
+        for i in 0..=group.len() {
+            out.push(alphabet[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
 }
 
 /// The strings that spell `decoy` inside base64 text, one for each position
 /// its first byte can take in a group of three, in both base64 alphabets.
 /// Each keeps only the characters the decoy alone decides.
 pub fn base64_forms(decoy: &str) -> Vec<String> {
-    let _ = decoy;
-    todo!()
+    let mut forms: Vec<String> = Vec::new();
+    for alphabet in [STANDARD, URL_SAFE] {
+        for k in 0..3usize {
+            let mut bytes = vec![0u8; k];
+            bytes.extend_from_slice(decoy.as_bytes());
+            let encoded = encode(&bytes, alphabet);
+            // The characters before `first` mix in the bytes in front of the
+            // decoy, and those from `last` the bytes after it.
+            let first = (8 * k).div_ceil(6);
+            let last = (8 * (k + decoy.len())) / 6;
+            let form = encoded[first..last].to_string();
+            if !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+    }
+    forms
 }
 
 /// The decoys of one run, ready to search for.
 #[derive(Clone)]
 pub struct Decoys {
     count: usize,
+    /// The decoys and their base64 forms, at most `GROUP` to a matcher.
+    groups: Vec<AhoCorasick>,
 }
 
 impl Decoys {
     /// Builds the matchers for decoys that `parse` accepted.
     pub fn new(decoys: &[String]) -> Result<Decoys, String> {
-        let _ = decoys;
-        todo!()
+        let mut strings: Vec<String> = Vec::new();
+        for decoy in decoys {
+            if !strings.contains(decoy) {
+                strings.push(decoy.clone());
+            }
+            for form in base64_forms(decoy) {
+                if !strings.contains(&form) {
+                    strings.push(form);
+                }
+            }
+        }
+        let groups = strings
+            .chunks(GROUP)
+            .map(|group| {
+                // Leftmost semantics: "is any present" has the same answer
+                // under every semantics, and only leftmost ones get the
+                // vectorised search (D-63).
+                AhoCorasick::builder()
+                    .match_kind(MatchKind::LeftmostFirst)
+                    .build(group)
+                    .map_err(|e| format!("cannot build the decoy search: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Decoys {
+            count: decoys.len(),
+            groups,
+        })
     }
 
     /// How many decoys are held.
@@ -71,15 +170,22 @@ impl Decoys {
 
     /// Whether any decoy, or any of its base64 forms, is in `bytes`.
     pub fn found(&self, bytes: &[u8]) -> bool {
-        let _ = bytes;
-        todo!()
+        self.groups.iter().any(|group| group.is_match(bytes))
     }
 
     /// Whether any decoy, or any of its base64 forms, is in a string of a
     /// parsed JSON document, key or value, after its escapes are undone.
     pub fn found_in_json(&self, value: &Value) -> bool {
-        let _ = value;
-        todo!()
+        // serde_json refuses documents nested more than 128 deep, so this
+        // recursion is bounded.
+        match value {
+            Value::String(text) => self.found(text.as_bytes()),
+            Value::Array(items) => items.iter().any(|item| self.found_in_json(item)),
+            Value::Object(map) => map
+                .iter()
+                .any(|(key, item)| self.found(key.as_bytes()) || self.found_in_json(item)),
+            _ => false,
+        }
     }
 }
 
@@ -107,7 +213,11 @@ mod tests {
         const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::new();
         for group in bytes.chunks(3) {
-            let b = [group[0], *group.get(1).unwrap_or(&0), *group.get(2).unwrap_or(&0)];
+            let b = [
+                group[0],
+                *group.get(1).unwrap_or(&0),
+                *group.get(2).unwrap_or(&0),
+            ];
             let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
             for i in 0..4 {
                 if i <= group.len() {
@@ -158,7 +268,11 @@ mod tests {
     fn a_bad_line_refuses_the_file_naming_the_line_never_the_string() {
         let cases = [
             ("abcdefghij12345", "line 2", "shorter than 16"),
-            (&"abcdefghij0123456789".repeat(13)[..257], "line 2", "longer than 256"),
+            (
+                &"abcdefghij0123456789".repeat(13)[..257],
+                "line 2",
+                "longer than 256",
+            ),
             ("abcdefghij 123456", "line 2", "not allowed"),
             ("abcdefghij\"123456", "line 2", "not allowed"),
             ("abcdefghij\\123456", "line 2", "not allowed"),
@@ -168,14 +282,21 @@ mod tests {
             ("abcdefghij&123456", "line 2", "not allowed"),
             ("abcdefghij\t123456", "line 2", "not allowed"),
             ("abcdefghijé123456", "line 2", "not allowed"),
-            ("aaaaaaaabbbbbbbbcccccccc", "line 2", "fewer than 10 distinct"),
+            (
+                "aaaaaaaabbbbbbbbcccccccc",
+                "line 2",
+                "fewer than 10 distinct",
+            ),
         ];
         for (bad, line, why) in cases {
             let text = format!("{DECOY}\n{bad}\n{OTHER}\n");
             let error = parse(&text).unwrap_err();
             assert!(error.contains(line), "{error}");
             assert!(error.contains(why), "{error}");
-            assert!(!error.contains(bad), "the error repeats the string: {error}");
+            assert!(
+                !error.contains(bad),
+                "the error repeats the string: {error}"
+            );
             assert!(!error.contains(DECOY), "{error}");
         }
     }
@@ -192,7 +313,10 @@ mod tests {
         };
         assert_eq!(parse(&many(64)).unwrap().len(), 64);
         let error = parse(&many(65)).unwrap_err();
-        assert!(error.contains("65") && error.contains("at most 64"), "{error}");
+        assert!(
+            error.contains("65") && error.contains("at most 64"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -204,7 +328,7 @@ mod tests {
         let lengths: Vec<usize> = forms.iter().map(String::len).collect();
         assert!(lengths.iter().all(|n| (26..=27).contains(n)), "{lengths:?}");
         for k in 0..3 {
-            let mut file = b"\x00\xff\x10".repeat(10)[..k + 30].to_vec();
+            let mut file = b"\x00\xff\x10".repeat(11)[..k + 30].to_vec();
             file.extend_from_slice(DECOY.as_bytes());
             file.extend_from_slice(b"\x01\x02\x03\x04");
             let encoded = encode(&file);
@@ -283,7 +407,10 @@ mod tests {
     #[test]
     fn decoys_are_never_printed() {
         let printed = format!("{:?}", decoys());
-        assert!(!printed.contains(DECOY) && !printed.contains(OTHER), "{printed}");
+        assert!(
+            !printed.contains(DECOY) && !printed.contains(OTHER),
+            "{printed}"
+        );
         assert!(printed.contains("2 held"), "{printed}");
     }
 }

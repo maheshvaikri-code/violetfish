@@ -1165,7 +1165,9 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
     command.env(marker, run_id);
     // The anchor's pipe is the supervisor's alone.
     command.env_remove(crate::anchor::FD_VARIABLE);
-    // Held keys stay with the proxy: the agent has only their placeholders.
+    // Held keys and decoys stay with the proxy: the agent has only the
+    // keys' placeholders, and nothing of the decoys.
+    command.env_remove(crate::decoy::VARIABLE);
     for (name, _) in std::env::vars_os() {
         if name
             .to_str()
@@ -1355,6 +1357,7 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut tcp_ports: Vec<u16> = Vec::new();
     let mut key_env: Vec<String> = Vec::new();
     let mut register_dir: Option<PathBuf> = None;
+    let mut decoys = false;
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
@@ -1379,6 +1382,11 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
         }
         if key == "--proxy" {
             proxy.get_or_insert_with(proxy::Config::default);
+            i += 1;
+            continue;
+        }
+        if key == "--decoys" {
+            decoys = true;
             i += 1;
             continue;
         }
@@ -1440,6 +1448,19 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
                 proxy::placeholder(name, key_env.len()),
                 key,
             ));
+    }
+    // Decoys come the way a held key does, in this process's environment,
+    // and are meaningful only when the agent cannot call the provider
+    // directly, that is when the proxy holds its key (D-65).
+    if decoys {
+        if key_env.is_empty() {
+            return Err("--decoys needs --key-env".to_string());
+        }
+        let text = std::env::var(crate::decoy::VARIABLE)
+            .map_err(|_| "--decoys: the decoys were not passed to the supervisor".to_string())?;
+        let list = crate::decoy::parse(&text).map_err(|e| format!("--decoys: {e}"))?;
+        proxy.get_or_insert_with(proxy::Config::default).decoys =
+            Some(crate::decoy::Decoys::new(&list)?);
     }
     if let Some(config) = &proxy {
         if matches!(config.budget, Some(proxy::Budget::Usd(_))) && config.prices.is_empty() {

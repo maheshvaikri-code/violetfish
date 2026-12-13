@@ -383,8 +383,18 @@ impl Meter {
     /// A request carried a decoy. It is refused; the first such request
     /// since the last reset trips the hold.
     fn decoy_found(&mut self) -> Refusal {
-        let _ = DECOY_REASON;
-        todo!()
+        self.refused += 1;
+        let trip = self.tripped.is_none().then(|| {
+            self.tripped = Some(DECOY_REASON.to_string());
+            Trip {
+                rule: "decoy",
+                reason: DECOY_REASON.to_string(),
+            }
+        });
+        Refusal {
+            message: "this request carries a decoy string, so it was not sent and the run is held (rule `decoy`). A reset does not clear it while the conversation still holds the string".to_string(),
+            trip,
+        }
     }
 
     /// Records how a forwarded call ended.
@@ -605,6 +615,8 @@ impl Proxy {
         let mut stats = self.state.meter.lock().unwrap().stats();
         stats["budget"] = json!(self.state.config.budget.map(|b| b.describe()));
         stats["loop_limit"] = json!(self.state.config.loop_limit);
+        // How many decoys are held, never which.
+        stats["decoys"] = json!(self.state.config.decoys.as_ref().map(Decoys::len));
         stats
     }
 
@@ -650,6 +662,7 @@ fn read_line(reader: &mut impl BufRead, budget: &mut usize) -> io::Result<String
 fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
     let mut budget = MAX_HEAD;
     let first = read_line(reader, &mut budget)?;
+    let mut head = first.clone();
     let mut parts = first.split(' ');
     let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
     else {
@@ -664,6 +677,8 @@ fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
         if line.is_empty() {
             break;
         }
+        head.push('\n');
+        head.push_str(&line);
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| invalid("malformed header"))?;
@@ -708,7 +723,7 @@ fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
         reader.read_exact(&mut body)?;
     }
     Ok(Request {
-        head: String::new(),
+        head,
         method: method.to_string(),
         target: target.to_string(),
         headers,
@@ -749,8 +764,41 @@ enum Screen {
 /// percent escapes undone), the headers, the raw body and, when the body is
 /// JSON, every string in it.
 fn screen(decoys: &Decoys, request: &Request, parsed: Option<&Value>) -> Screen {
-    let _ = (decoys, request, parsed);
-    todo!()
+    let target = percent_decoded(&request.target);
+    if decoys.found(request.head.as_bytes()) || decoys.found(&target) {
+        return Screen::Decoy;
+    }
+    let compressed = request.headers.iter().any(|(name, value)| {
+        name == "content-encoding" && !value.trim().eq_ignore_ascii_case("identity")
+    });
+    if compressed {
+        return Screen::Compressed;
+    }
+    if decoys.found(&request.body) || parsed.is_some_and(|body| decoys.found_in_json(body)) {
+        return Screen::Decoy;
+    }
+    Screen::Clean
+}
+
+/// `text` with every `%XX` escape undone. Anything else, a `%` without two
+/// hexadecimal digits included, is kept as it is.
+fn percent_decoded(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
 }
 
 /// Headers that belong to one connection and are not passed on.
@@ -782,6 +830,36 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         Err(e) => return Err(e),
     };
 
+    let parsed = serde_json::from_slice::<Value>(&request.body).ok();
+    // The decoy rule reads the whole request before anything is done with
+    // it, so that no part of a request carrying a decoy is forwarded or
+    // repeated back, not even in the refusal of an unknown route.
+    if let Some(decoys) = &state.config.decoys {
+        let refusal = match screen(decoys, &request, parsed.as_ref()) {
+            Screen::Clean => None,
+            Screen::Compressed => {
+                state.meter.lock().unwrap().refused += 1;
+                Some(Refusal {
+                    message: "a compressed request body (any content-encoding other than identity) cannot be read for decoy strings, so it is refused while the decoy rule is on".to_string(),
+                    trip: None,
+                })
+            }
+            Screen::Decoy => Some(state.meter.lock().unwrap().decoy_found()),
+        };
+        if let Some(refusal) = refusal {
+            let answered = respond_json(
+                &mut writer,
+                "403 Forbidden",
+                "killhook_refused",
+                &refusal.message,
+            );
+            if let Some(trip) = refusal.trip {
+                let _ = state.trips.lock().unwrap().send(trip);
+            }
+            return answered;
+        }
+    }
+
     // "/<route>/<rest>" goes to "<upstream>/<rest>".
     let path = request.target.trim_start_matches('/');
     let (route, rest) = path.split_once('/').unwrap_or((path, ""));
@@ -795,7 +873,6 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     };
     let url = format!("{upstream}/{rest}");
 
-    let parsed = serde_json::from_slice::<Value>(&request.body).ok();
     let model = parsed
         .as_ref()
         .and_then(|body| body["model"].as_str())
@@ -1231,7 +1308,10 @@ mod tests {
 
     #[test]
     fn a_clean_request_passes_the_decoy_rule() {
-        assert_eq!(screened(&post("", r#"{"model":"m","messages":"hi"}"#)), Screen::Clean);
+        assert_eq!(
+            screened(&post("", r#"{"model":"m","messages":"hi"}"#)),
+            Screen::Clean
+        );
         assert_eq!(
             screened(&post("content-encoding: identity\r\n", "{}")),
             Screen::Clean
@@ -1291,7 +1371,10 @@ mod tests {
     #[test]
     fn a_compressed_body_is_refused_unless_its_head_holds_a_decoy() {
         for encoding in ["gzip", "deflate", "br", "zstd", "GZIP", "identity, gzip"] {
-            let raw = post(&format!("content-encoding: {encoding}\r\n"), "\x1f\u{8b}...");
+            let raw = post(
+                &format!("content-encoding: {encoding}\r\n"),
+                "\x1f\u{8b}...",
+            );
             assert_eq!(screened(&raw), Screen::Compressed, "{encoding}");
         }
         let raw = post(

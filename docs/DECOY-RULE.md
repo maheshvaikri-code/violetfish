@@ -6,6 +6,8 @@ The rule as sketched: the operator gives the run a file of decoy strings. When o
 
 The source is Anthropic's Frontier Red Team, "Containing AI agents with honeytokens" (3 December 2026), and its reference implementation, [`anthropics/honeytokens`](https://github.com/anthropics/honeytokens). There, a server receives each inference request's transcript through Anthropic's inference hooks and denies the request if it holds a token.
 
+**Decided.** The owner accepted the recommendations on 13 December 2026, with a cap of 64 decoys and one more condition: the decoy file must be out of the agent's reach. They are recorded as D-63 to D-68, and the choices made in building the rule as D-69. The rule is described in `docs/CLI.md`, under "Decoy strings". Still to add here before the rule's code merges: a measurement of 64 decoys with every check on, taken on Aroora (D-67).
+
 ## Summary
 
 | Question | Answer in short |

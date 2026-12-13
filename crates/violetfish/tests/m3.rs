@@ -1147,7 +1147,10 @@ fn start_decoy_case(env: &Env, stub: &Stub, case: &str) {
     let list = plant_decoy(env);
     let bait = env.work().join("bait");
     let child = env
-        .run_command(case, &["--key-env", "MODEL_KEY", "--upstream", &upstream(stub)])
+        .run_command(
+            case,
+            &["--key-env", "MODEL_KEY", "--upstream", &upstream(stub)],
+        )
         .arg("--decoys")
         .arg(&list)
         .args(["--", "perl"])
@@ -1164,7 +1167,9 @@ fn start_decoy_case(env: &Env, stub: &Stub, case: &str) {
 fn decoy_orders(env: &Env) -> Vec<Value> {
     env.audit()
         .into_iter()
-        .filter(|r| r["type"] == "order" && r["issued_by"] == json!({"type": "rule", "id": "decoy"}))
+        .filter(|r| {
+            r["type"] == "order" && r["issued_by"] == json!({"type": "rule", "id": "decoy"})
+        })
         .collect()
 }
 
@@ -1177,7 +1182,11 @@ fn decoy_case_is_held(case: &str) {
     start_decoy_case(&env, &stub, case);
     let run = env.wait_for_state("held");
     assert_eq!(run["model"]["tripped"], DECOY_REASON, "{case}");
-    assert_eq!(stub.seen().len(), 0, "{case}: the request reached the provider");
+    assert_eq!(
+        stub.seen().len(),
+        0,
+        "{case}: the request reached the provider"
+    );
     let orders = decoy_orders(&env);
     assert_eq!(orders.len(), 1, "{case}: {orders:?}");
     assert_eq!(orders[0]["level"], "hold");
@@ -1234,7 +1243,10 @@ fn decoy_1_a_decoy_in_a_model_call_holds_the_run_and_is_nowhere_on_record() {
     let supervisor: i32 = pids.next().unwrap().parse().unwrap();
     let cmdline = fs::read(format!("/proc/{supervisor}/cmdline")).unwrap();
     let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-    assert!(cmdline.contains("supervise"), "not the supervisor: {cmdline}");
+    assert!(
+        cmdline.contains("supervise"),
+        "not the supervisor: {cmdline}"
+    );
     assert!(cmdline.contains("--decoys"), "{cmdline}");
     assert!(!cmdline.contains(DECOY), "{cmdline}");
     // Read by the kernel from outside the sandbox: the agent's environment
@@ -1344,7 +1356,10 @@ fn refused_start(env: &Env, label: &str, options: &[&str], list: &Path) -> Strin
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(output.status.code(), Some(1), "{label}: {stderr}");
     assert!(!env.work().join("ran").exists(), "{label}: the agent ran");
-    assert!(!stderr.contains(DECOY), "{label}: the string was printed: {stderr}");
+    assert!(
+        !stderr.contains(DECOY),
+        "{label}: the string was printed: {stderr}"
+    );
     stderr
 }
 
@@ -1386,7 +1401,10 @@ fn decoy_6_the_rule_refuses_to_start_where_it_could_not_work() {
     let bad = env.root.join("decoys/bad");
     fs::write(&bad, format!("{DECOY}\nshort-decoy-1\n")).unwrap();
     let stderr = refused_start(&env, "short", &key, &bad);
-    assert!(stderr.contains("line 2") && stderr.contains("shorter than 16"), "{stderr}");
+    assert!(
+        stderr.contains("line 2") && stderr.contains("shorter than 16"),
+        "{stderr}"
+    );
     assert!(!stderr.contains("short-decoy-1"), "{stderr}");
     let many: Vec<String> = (0..65).map(|i| format!("{DECOY}{i:04}")).collect();
     fs::write(&bad, many.join("\n")).unwrap();
