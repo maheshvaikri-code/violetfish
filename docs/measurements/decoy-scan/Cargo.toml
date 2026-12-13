@@ -1,0 +1,18 @@
+[package]
+name = "p-scan-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+aho-corasick = "1"
+memchr = "2"
+serde_json = "=1.0.154"
+base64 = "0.23"
+flate2 = "1"
+
+[profile.release]
+debug = false
+
+# Not part of the VioletFish workspace.
+[workspace]
