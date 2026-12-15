@@ -9,7 +9,7 @@
 
 Agent kill switch, powered by KillHook. Stop any AI agent, and prove it stopped.
 
-**Status: pre-release. Tested on Linux only; macOS support is written but has never been run on a Mac.** Contained runs (file and signal scope), hold, kill, reset, the latch, environment scrubbing, signed orders, named child agents, the model proxy with budget cap and loop breaker, and reports work and are tested with fake agents and a stub provider. One real coding agent, Claude Code, has been run through it on one machine against a real model provider, with hold and kill tested on it; Codex and Cursor have not. **Containment is not complete:** a contained agent on Linux can connect over TCP only to ports 53, 80, 443 and those you allow, but UDP is not controlled, local services on allowed ports stay reachable, and macOS has no network rule at all. **The decoy rule sees only the proxy:** a decoy string sent on a connection that does not pass through the model proxy, such as one straight to a provider or to a logging service, is not seen; holding the provider key only ensures that a model call sent that way is not authorised. See `docs/STATUS.md` before relying on anything.
+**Status: pre-release. Tested on Linux only; macOS support is written but has never been run on a Mac.** Contained runs (file and signal scope), hold, kill, reset, the latch, environment scrubbing, signed orders, named child agents, the model proxy with budget cap and loop breaker, and reports work and are tested with fake agents and a stub provider. One real coding agent, Claude Code, has been run through it on one machine against a real model provider, with hold and kill tested on it; Codex and Cursor have not. **Containment is not complete:** a contained agent on Linux can connect over TCP only to ports 53, 80, 443 and those you allow, but UDP is not controlled, local services on allowed ports stay reachable, and macOS has no network rule at all. **The decoy rule sees only the proxy:** a decoy string sent on a connection that does not pass through the model proxy, such as one straight to a provider or to a logging service, is not seen; holding the provider key only ensures that a model call sent that way is not authorised. The decoy rule is Linux-only, as holding the key is. See `docs/STATUS.md` before relying on anything.
 
 ## What it will do in 0.1
 
@@ -26,7 +26,7 @@ vf killhook reset anl://alex/coder        --reason "fixed"
 - A killed or held name cannot run again until you reset it.
 - Every order produces a report: what stopped, how long it took, and anything that could not be confirmed stopped.
 - A model proxy enforces a budget per run and holds an agent that repeats the same call.
-- Decoy strings: a request through the proxy that carries one of the operator's decoys is refused, and the run is held.
+- Decoy strings (Linux only): a request through the proxy that carries one of the operator's decoys is refused, and the run is held.
 
 ## Names
 
