@@ -293,7 +293,8 @@ fn set_by_violetfish(name: &str) -> bool {
         "KILLHOOK_SOCK",
         killhookd::anchor::FD_VARIABLE,
         killhookd::anchor::SOCKET_VARIABLE,
-        killhookd::register::VARIABLE,
+        // killhookd::register::VARIABLE, a module built on Linux only.
+        "KILLHOOK_REGISTER",
     ];
     // Held keys (and decoys), and the proxy's addresses.
     const PREFIXES: [&str; 2] = ["KILLHOOK_HELD_", "KILLHOOK_PROXY_"];
