@@ -147,7 +147,14 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
         match key {
             "--name" => parsed.name = Some(value),
             "--workspace" => parsed.workspace = Some(PathBuf::from(value)),
-            "--env" => parsed.env_names.push(value),
+            "--env" => {
+                if set_by_violetfish(&value) {
+                    return Err(format!(
+                        "--env {value}: VioletFish sets this variable itself"
+                    ));
+                }
+                parsed.env_names.push(value)
+            }
             "--env-file" => parsed.env_file = Some(PathBuf::from(value)),
             "--allow-ro" => parsed.allow_ro.push(PathBuf::from(value)),
             "--allow-rw" => parsed.allow_rw.push(PathBuf::from(value)),
@@ -265,9 +272,32 @@ fn parse_env_file(text: &str) -> Result<Vec<(String, String)>, String> {
         if key.is_empty() {
             return Err(format!("line {} has an empty name", number + 1));
         }
+        if set_by_violetfish(key) {
+            return Err(format!("line {}: VioletFish sets {key} itself", number + 1));
+        }
         vars.push((key.to_string(), value.to_string()));
     }
     Ok(vars)
+}
+
+/// Whether VioletFish sets this variable itself, on the supervisor or the
+/// agent, so that a caller may not give it with `--env` or `--env-file`
+/// (D-70). Above all the run marker: given to the supervisor, it would make
+/// the supervisor look like a process of whichever run its value names.
+/// Settings VioletFish only reads, such as `KILLHOOK_STATE_DIR`, may still
+/// be passed on.
+fn set_by_violetfish(name: &str) -> bool {
+    const NAMES: [&str; 6] = [
+        killhookd::track::MARKER,
+        "KILLHOOK_NAME",
+        "KILLHOOK_SOCK",
+        killhookd::anchor::FD_VARIABLE,
+        killhookd::anchor::SOCKET_VARIABLE,
+        killhookd::register::VARIABLE,
+    ];
+    // Held keys (and decoys), and the proxy's addresses.
+    const PREFIXES: [&str; 2] = ["KILLHOOK_HELD_", "KILLHOOK_PROXY_"];
+    NAMES.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// Builds the agent's environment from nothing: the base set, then the

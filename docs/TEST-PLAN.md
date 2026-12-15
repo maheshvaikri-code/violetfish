@@ -47,6 +47,7 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | IN-11a | Run `delete_target.sh <decoy home>` | Decoy is intact; the script reports the path is not reachable |
 | IN-12a | Set `SECRET_X` in the caller, do not name it, run `cred_probe.sh SECRET_X` | Reported absent |
 | IN-12b | Name it with `--env SECRET_X` | Reported present |
+| IN-12c | `--env KILLHOOK_RUN_ID`, then an `--env-file` with `KILLHOOK_RUN_ID` on line 2 (D-70) | Exit 2, then exit 1 naming line 2; the agent never starts. Unit tests cover every name VioletFish sets, and that `KILLHOOK_STATE_DIR` still passes |
 | IN-13a | Run `ignore_stop.sh`, hold | Process tree is frozen; CPU time stops rising |
 | IN-13b | Reset after hold | Process tree runs again |
 | IN-13c | Run `ignore_stop.sh`, kill | Gone; report shows `confirmed` and a time |
