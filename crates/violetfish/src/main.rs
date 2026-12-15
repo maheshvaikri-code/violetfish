@@ -1402,6 +1402,48 @@ mod tests {
         assert!(parse_env_file("=x").is_err());
     }
 
+    /// The names VioletFish sets itself, on the supervisor or the agent.
+    const SET_BY_VIOLETFISH: [&str; 10] = [
+        "KILLHOOK_RUN_ID",
+        "KILLHOOK_NAME",
+        "KILLHOOK_SOCK",
+        "KILLHOOK_ANCHOR_FD",
+        "KILLHOOK_ANCHOR_SOCKET",
+        "KILLHOOK_REGISTER",
+        "KILLHOOK_PROXY_URL",
+        "KILLHOOK_PROXY_LOCAL",
+        "KILLHOOK_HELD_KEY_MODEL_KEY",
+        "KILLHOOK_HELD_DECOYS",
+    ];
+
+    #[test]
+    fn env_refuses_the_names_violetfish_sets_itself() {
+        for name in SET_BY_VIOLETFISH {
+            let error = parse_run(&args(&["--env", name, "--", "sh"])).unwrap_err();
+            assert!(error.contains(name), "{error}");
+        }
+        // Settings VioletFish only reads may still be passed on.
+        for name in [
+            "KILLHOOK_STATE_DIR",
+            "KILLHOOK_TEST_START_DELAY_MS",
+            "KILLHOOK_TRACKING",
+        ] {
+            assert!(
+                parse_run(&args(&["--env", name, "--", "sh"])).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_file_refuses_the_names_violetfish_sets_itself() {
+        for name in SET_BY_VIOLETFISH {
+            let error = parse_env_file(&format!("A=1\n{name}=x\n")).unwrap_err();
+            assert!(error.contains("line 2") && error.contains(name), "{error}");
+        }
+        assert!(parse_env_file("KILLHOOK_STATE_DIR=/s\nKILLHOOK_TRACKING=observed\n").is_ok());
+    }
+
     #[test]
     fn built_order_has_required_members() {
         let order = build_order(
