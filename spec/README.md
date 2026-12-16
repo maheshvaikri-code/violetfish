@@ -12,7 +12,7 @@ that what it cites is never out of date. Change the specification there.
 ## Where the code stands
 
 Checked against killhook/killhook at
-[26b22b5](https://github.com/killhook/killhook/commit/26b22b5), 16 December
+[c3859b4](https://github.com/killhook/killhook/commit/c3859b4), 16 December
 2026. When the specification moves, check this list again.
 
 The code implements the record format of an earlier revision,
@@ -30,5 +30,7 @@ schema. Implementing these fields is a separate item.
 
 The commit check for released calls (Section 8 of the draft, with the call
 token, check, verdict and outcome records) is not implemented. The draft does
-not require it for the Hookable level, and says the authors have not yet
-implemented it. Reset is Section 9 of the current draft.
+not require it for the Hookable level, and says the authors' implementation
+is in progress. Reset is Section 9 of the current draft. The draft's new
+Appendix C, Implementation Status, lists VioletFish 0.1.0 and agrees with this
+list.
