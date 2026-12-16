@@ -1,0 +1,106 @@
+name: repeat
+
+# Runs named integration tests many times in each CI mode and counts the
+# failures, for a flaky or timing-dependent test (item R asks for 200 runs
+# per mode). Started by hand, never on push:
+#
+#   gh workflow run repeat.yml --ref <branch> \
+#     -f test=m7 -f names="<test name> <test name>" -f runs=200
+#
+# The branch given with --ref must hold this file.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Integration test file in crates/violetfish/tests, without .rs (such as m7)"
+        required: true
+        default: m7
+      names:
+        description: "Exact test names, separated by spaces; empty runs the whole file"
+        required: false
+        default: ""
+      runs:
+        description: "Runs in each mode"
+        required: true
+        default: "200"
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            tracking: ""
+            systemd: ""
+          - os: ubuntu-latest
+            tracking: observed
+            systemd: ""
+          - os: ubuntu-latest
+            tracking: ""
+            systemd: "1"
+          - os: macos-latest
+            tracking: ""
+            systemd: ""
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    env:
+      KILLHOOK_TRACKING: ${{ matrix.tracking }}
+      KILLHOOK_SYSTEMD: ${{ matrix.systemd }}
+      KILLHOOK_REQUIRE_SYSTEMD: ${{ matrix.systemd }}
+      # The inputs reach the shell as variables only, never as script text.
+      TEST: ${{ inputs.test }}
+      NAMES: ${{ inputs.names }}
+      RUNS: ${{ inputs.runs }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: uname -sr
+      # As in ci.yml: a runner has no login session, so its user manager is
+      # started by lingering, and found through the runtime directory.
+      - name: Start a systemd user manager
+        if: matrix.systemd == '1'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          dir="/run/user/$(id -u)"
+          for _ in $(seq 1 100); do [ -S "$dir/systemd/private" ] && break; sleep 0.1; done
+          echo "XDG_RUNTIME_DIR=$dir" >> "$GITHUB_ENV"
+          XDG_RUNTIME_DIR="$dir" systemctl --user is-system-running --wait || true
+      - name: Check the inputs
+        run: |
+          case "$TEST" in ''|*[!a-z0-9_]*) echo "test: not a test file name: $TEST"; exit 2;; esac
+          [ -f "crates/violetfish/tests/$TEST.rs" ] || { echo "test: no crates/violetfish/tests/$TEST.rs"; exit 2; }
+          case "$RUNS" in ''|*[!0-9]*) echo "runs: not a number: $RUNS"; exit 2;; esac
+          [ "$RUNS" -ge 1 ] && [ "$RUNS" -le 1000 ] || { echo "runs: 1 to 1000"; exit 2; }
+          for name in $NAMES; do
+            case "$name" in *[!A-Za-z0-9_:]*) echo "names: not a test name: $name"; exit 2;; esac
+          done
+      - name: Build once
+        run: cargo test -q -p violetfish --test "$TEST" --no-run
+      - name: Run ${{ inputs.runs }} times
+        run: |
+          mode="${{ matrix.os }} tracking=${KILLHOOK_TRACKING:-default} systemd=${KILLHOOK_SYSTEMD:-0}"
+          mkdir -p failed
+          failed=0
+          for i in $(seq 1 "$RUNS"); do
+            # shellcheck disable=SC2086 # names split on spaces, checked above
+            if ! cargo test -q -p violetfish --test "$TEST" -- --exact $NAMES > run.log 2>&1; then
+              failed=$((failed + 1))
+              mv run.log "failed/run-$i.log"
+              echo "run $i of $RUNS failed:"
+              grep -E "panicked|FAILED|assert" "failed/run-$i.log" | head -20
+            fi
+          done
+          echo "$mode: $failed of $RUNS runs failed (${TEST}: ${NAMES:-every test})" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$failed" -eq 0 ]
+      - name: Keep the logs of failed runs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-runs-${{ matrix.os }}-${{ matrix.tracking || 'default' }}-${{ matrix.systemd || '0' }}
+          path: failed/
+          if-no-files-found: ignore
