@@ -81,6 +81,16 @@ jobs:
           done
       - name: Build once
         run: cargo test -q -p violetfish --test "$TEST" --no-run
+      # A name that matches no test would otherwise pass every run.
+      - name: Count the tests the names select
+        run: |
+          # shellcheck disable=SC2086 # names split on spaces, checked above
+          selected=$(cargo test -q -p violetfish --test "$TEST" -- --exact $NAMES --list 2>/dev/null | grep -c ': test$' || true)
+          given=$(echo $NAMES | wc -w)
+          [ "$selected" -ge 1 ] || { echo "names: no test in $TEST matches: $NAMES"; exit 2; }
+          [ "$given" -eq 0 ] || [ "$selected" -eq "$given" ] || { echo "names: $given given, $selected match a test in $TEST"; exit 2; }
+          echo "$selected tests selected"
+          echo "SELECTED=$selected" >> "$GITHUB_ENV"
       - name: Run ${{ inputs.runs }} times
         run: |
           mode="${{ matrix.os }} tracking=${KILLHOOK_TRACKING:-default} systemd=${KILLHOOK_SYSTEMD:-0}"
@@ -88,12 +98,17 @@ jobs:
           failed=0
           for i in $(seq 1 "$RUNS"); do
             # shellcheck disable=SC2086 # names split on spaces, checked above
-            if ! cargo test -q -p violetfish --test "$TEST" -- --exact $NAMES > run.log 2>&1; then
-              failed=$((failed + 1))
-              mv run.log "failed/run-$i.log"
+            if cargo test -q -p violetfish --test "$TEST" -- --exact $NAMES > run.log 2>&1; then
+              # A run counts only if every selected test ran and passed.
+              passed=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' run.log)
+              [ "$passed" = "$SELECTED" ] && continue
+              echo "run $i of $RUNS: ${passed:-no} tests passed, $SELECTED selected"
+            else
               echo "run $i of $RUNS failed:"
-              grep -E "panicked|FAILED|assert" "failed/run-$i.log" | head -20
+              grep -E "panicked|FAILED|assert" run.log | head -20
             fi
+            failed=$((failed + 1))
+            mv run.log "failed/run-$i.log"
           done
           echo "$mode: $failed of $RUNS runs failed (${TEST}: ${NAMES:-every test})" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$failed" -eq 0 ]

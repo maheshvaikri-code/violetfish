@@ -146,7 +146,7 @@ Record for each replay: backend, platform, agent and version, result, `time_to_h
 - Every push: formatting, lints, unit tests, and integration tests in Observed mode on Linux and macOS.
 - Backend tests run on Linux runners that provide the backend.
 - T1 fake-agent replays run on every push once M1 is complete. Real-agent replays are run by hand before a release.
-- By hand, to count failures of a timing-dependent test: the `repeat` workflow (`.github/workflows/repeat.yml`) builds one integration test file once and runs the named tests N times (default 200) in each CI mode: Linux, Linux in observed tracking, Linux with `KILLHOOK_SYSTEMD=1`, and macOS. It reports failures out of N and keeps the logs of failed runs. Start it with `gh workflow run repeat.yml --ref <branch> -f test=m7 -f names="<test> <test>" -f runs=200`; the branch must hold the workflow file.
+- By hand, to count failures of a timing-dependent test: the `repeat` workflow (`.github/workflows/repeat.yml`) builds one integration test file once and runs the named tests N times (default 200) in each CI mode: Linux, Linux in observed tracking, Linux with `KILLHOOK_SYSTEMD=1`, and macOS. Before the runs it lists the tests the names select, and stops if any name matches no test. A run counts as passed only if as many tests passed as were selected. It reports failures out of N and keeps the logs of failed runs. Start it with `gh workflow run repeat.yml --ref <branch> -f test=m7 -f names="<test> <test>" -f runs=200`; the branch must hold the workflow file.
 
 ## What the suite does not show
 
