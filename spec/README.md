@@ -12,7 +12,7 @@ that what it cites is never out of date. Change the specification there.
 ## Where the code stands
 
 Checked against killhook/killhook at
-[19ac786](https://github.com/killhook/killhook/commit/19ac786), 16 December
+[26b22b5](https://github.com/killhook/killhook/commit/26b22b5), 16 December
 2026. When the specification moves, check this list again.
 
 The code implements the record format of an earlier revision,
