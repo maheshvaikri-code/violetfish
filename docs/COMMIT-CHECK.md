@@ -1,8 +1,12 @@
 # Commit check for released calls: design before building
 
-Written 16 December 2026, before any code, for the owner's review. It designs a reference implementation of Section 8 of the KillHook draft, "Commit Check for Released Calls", as it stands at [killhook/killhook 26b22b5](https://github.com/killhook/killhook/commit/26b22b5). Section numbers below are that commit's. No code is written until the owner accepts this document.
+Written 16 December 2026, before any code, for the owner's review. It designs a reference implementation of Section 8 of the KillHook draft, "Commit Check for Released Calls", as it stands at [killhook/killhook c3859b4](https://github.com/killhook/killhook/commit/c3859b4). Section numbers below are that commit's. No code is written until the owner accepts this document.
 
-The draft says Section 8 "is specified but has not yet been implemented by the authors", and lists its default times as provisional until implementations are measured (Appendix B). This implementation is meant to show that the section can be built as written, find where it cannot, and measure its times.
+Amended the same day after the owner's first review, which accepted the design with changes: the order of verdicts, a kill followed by a reset, what confirms a pending call, the `ext` key, step numbers, which ports a contained agent can reach, and `final`'s hold as an option.
+
+Rechecked against c3859b4. Its Section 8 makes no change to the rules since 26b22b5, against which this document was first written. Section 8.1 now says "This section is specified. Its implementation by the authors is in progress", and Appendix B says the commit check "is in progress and has not been measured". The new Appendix C, Implementation Status, lists VioletFish 0.1.0. It says reports lack `id`, `basis` and `window_ms` (item S), and that no released code implements the commit check. Section numbers are unchanged.
+
+The draft lists the commit check's default times as provisional until implementations are measured (Appendix B). This implementation is meant to show that the section can be built as written, find where it cannot, and measure its times.
 
 ## The owner's conditions
 
@@ -20,11 +24,12 @@ The draft says Section 8 "is specified but has not yet been implemented by the a
 | The gate (§8.2) | The run's existing model proxy. A route the operator names with `--check <route>=<class>` becomes checked: each call on it gets a call token on its way out. A checked route needs a held key, so the agent holds only a placeholder |
 | The Warden's key | One Ed25519 key per machine, in KillHook's state directory, apart from the operator's key. A contained agent cannot read it. The supervisor signs call tokens with it, and the check service signs verdicts with it |
 | The check address (§8.5, §8.7) | A new long-lived command, `vf killhook check-service`, at a fixed loopback address. It answers from the latches on disk, so it gives the right verdict after a run has ended, including after a kill |
-| Verdicts (§8.5) | No latch: go. Held: wait. Killed or severed: abort, reason 20. A first check after the token's `expires_at`: abort, reason 21. Throttle and halt are not built (D-19) |
+| Verdicts (§8.5) | In this order: a kill of the name, in force or ordered since the call was released: abort, reason 20. A first check after the token's `expires_at`: abort, reason 21. Held: wait. Otherwise go. Throttle and halt are not built (D-19) |
 | Outcomes (§8.6) | Received at the check address and written to the audit log. `calls` in reports waits for item S |
 | The reference receiving system | A separate crate and binary, `kh-receiver`, sharing no code with KillHook's crates. Its one action writes a line in a decoy directory. It honours tokens as §8.4 to §8.7 require |
 | Action classes (§8.3) | `pending` and `final` are built. `leased` and `compensable` are refused at start with "not implemented" |
-| Open issues in the draft | Three provisional choices: checks and outcomes carried by HTTP `POST`; the action digested over method, request target and body; a verdict bound to its check through `ext` and the connection it came on |
+| Open issues in the draft | Five provisional choices: checks and outcomes carried by HTTP `POST`; the action digested over method, request target and body; a verdict bound to its check through `ext` and the connection it came on; a pending call confirmed by a second call from the agent through the gate; steps numbered by the receiving system |
+| Reach | A contained agent cannot connect to the check service or to the receiving system: `--check` is refused when either's port is one the agent may connect to |
 | Platform | Linux, contained runs only, as for held keys |
 
 ## What exists, and what is missing
@@ -47,8 +52,8 @@ A new `run` option, `--check <route>=<class>`, marks an existing route as checke
 1. refuses it, as for any call, when the run is held or killed;
 2. builds a call token (§8.4): `type` "call", `v`, `id` (a new call identifier), `name` (the run's or child's name), `digest` (see D-73), `class`, and `expires_at` 30 seconds on;
 3. signs it with the Warden key, as a compact JWS like orders;
-4. forwards the call with the token in the `KillHook-Call-Token` header field, and the held key in place of the placeholder;
-5. records the call as released, in the audit log, with its identifier, class and digest.
+4. writes a release record to the audit log: `{"type": "call_released", "call_id", "name", "class", "digest", "at"}`. If the record cannot be written, the call is refused and not forwarded, because the check service relies on the record (part 3);
+5. forwards the call with the token in the `KillHook-Call-Token` header field, and the held key in place of the placeholder.
 
 The agent never sees the token: the proxy adds it on the way out, and the response is passed back without it.
 
@@ -56,7 +61,15 @@ A checked route needs a held key for that route. With `--observed`, or off Linux
 
 `--check` on the `anthropic` or `openai` route is refused: those services do not check tokens, so the check would promise what it cannot do.
 
-`final` (§8.3): the draft asks the gate to apply "its strictest rule" to a final action before release, "a longer hold, a tighter rule, or approval by a person". Proposed: the proxy holds each final call for one go-validity period (500 ms) before release, and releases it only if the run is still not held or killed at the end. Approval by a person is out of scope for a first build.
+`final` (§8.3): the draft asks the gate to apply "its strictest rule" to a final action before release, "a longer hold, a tighter rule, or approval by a person". The proxy holds each final call before release for the time given by a `run` option, `--final-hold <ms>`, which defaults to 500 ms, one go-validity period. At the end of the hold it releases the call only if the run is still not held or killed. `--final-hold 0` releases at once, so that the hold's cost can be measured against no hold. Approval by a person is out of scope for a first build.
+
+**What the agent can reach.** A contained agent on Linux can connect over TCP only to ports 53, 80 and 443, its own proxy's port, and ports named with `--allow-port` (D-52). The check service and the receiving system must not be among them. If they were, the agent could send the receiving system a call with the placeholder past the gate, or send outcomes to the check service. So `--check` is refused at start:
+
+- with `--allow-all-ports`;
+- when the port of the checked route's upstream URL is one the agent may connect to: 53, 80, 443, or one named with `--allow-port`;
+- when the check service's port is one the agent may connect to. The run reads that port from `warden/check-address`, which the check service writes when it starts. Without that file, `--check` is refused: the check service must be running before a checked run starts.
+
+Landlock's port rule covers every address, so this holds for loopback and for other hosts alike. A receiving system on another host at port 443 cannot be checked with this design. That is a limit of a first build on loopback, not a rule of the draft.
 
 ### 2. The Warden key
 
@@ -66,25 +79,35 @@ A key per run would have to be registered again for every run, which §8.7 rules
 
 ### 3. The check address: `vf killhook check-service`
 
-A new command that runs until stopped, at a loopback address the operator gives (`--listen 127.0.0.1:<port>`). The operator starts it once, before any checked run, by hand or as a user service. It reads the latches on every check and keeps no state of its own about runs. It keeps one record per call identifier it has checked, under the state directory until the call's wait limit has passed, so that it can tell a first check from a later one. So:
+A new command that runs until stopped, at a loopback address the operator gives (`--listen 127.0.0.1:<port>`). It writes that address to `warden/check-address` when it starts, for `run --check` to read (part 1). The operator starts it once, before any checked run, by hand or as a user service. On every check it reads the latches and the audit log, and keeps no state of its own about runs. It keeps one record per call identifier it has checked, under the state directory until the call's wait limit has passed, so that it can tell a first check from a later one. So:
 
 - it answers about a run that has ended, and gives abort with reason 20 after a kill, not silence;
 - if it is not running, receiving systems get no answer and abort with reason 24, which §12.8 calls the intended direction of failure.
 
 It is the one place that answers checks, so it is a long-lived process in a design that otherwise has none (D-21). It signs verdicts and writes to the audit log, and does nothing else.
 
-Its answers, from the latches covering the token's `name`:
+Before it answers, the token must verify under the Warden key, and the audit log must hold the call's release record (part 1). A check whose token does not verify gets HTTP 400 and no verdict. A verified token with no release record gets HTTP 500 and no verdict, and the check service logs it. The gate writes the record before it forwards, so this should not happen. In both cases the receiving system has no answer, and after three tries aborts with reason 24.
 
-| Latch covering the name | Verdict | Draft |
-| --- | --- | --- |
-| None | 0 go | "none: go" |
-| `held` | 1 wait | "hold: wait" |
-| `killed` or `severed` | 2 abort, reason 20 | "kill: abort, reason 20" |
-| None, but this is the first check for the call and the token's `expires_at` has passed | 2 abort, reason 21 | §8.4: `expires_at` "limits when the token may first be presented" |
+Then it answers by the first of these rules that applies, for the token's `name`:
 
-Reasons 22 (mismatch), 23 (duplicate) and 24 (no answer) are found by the receiving system, which alone has the action and its own history; the check service never gives them. A check whose token does not verify under the Warden key gets HTTP 400 and no verdict, so the receiving system treats it as no answer.
+| # | Condition | Verdict | Draft |
+| --- | --- | --- | --- |
+| 1 | A `killed` or `severed` latch covers the name; or the audit log holds a kill order whose target covers the name, written after the call's release record | 2 abort, reason 20 | "kill: abort, reason 20" |
+| 2 | This is the first check for the call, and the token's `expires_at` has passed, whether or not the name is held | 2 abort, reason 21 | §8.4: `expires_at` "limits when the token may first be presented" |
+| 3 | A `held` latch covers the name | 1 wait | "hold: wait" |
+| 4 | Otherwise | 0 go | "none: go" |
 
-Throttle and halt are not built (D-19), so their rows of the table never apply here.
+Rule 1's second half is the owner's: a call released before a kill of its name is aborted with reason 20, even if a reset has since removed the latch. The kill orders in the audit log are those of an operator, a breaker and a lost supervisor's anchor. "After" means later in the log, which is written in order, so clocks do not matter. Read alone, the draft's Table 12 maps "the order in force", and after a reset no order is in force, so the draft's wording would give go. That is question 7 for the draft.
+
+Rule 2 comes before rule 3, so a held call whose token expired before its first check is aborted rather than kept waiting. Once a call has had any verdict, rule 2 no longer applies to it, as §8.5 says.
+
+Reasons 22 (mismatch), 23 (duplicate) and 24 (no answer) are found by the receiving system, which alone has the action and its own history; the check service never gives them.
+
+Reading the whole audit log on every check costs time that grows with the log. That is accepted for a reference build and shows in the measured times.
+
+Throttle and halt are not built (D-19), so their rows of the draft's Table 12 never apply here.
+
+**Steps (D-84, provisional).** A check's `step` is numbered by the receiving system, which alone knows where in its work it is. It starts at 1 for a call, and adds one at each later point in its work where an effect would follow. Asking again at the same point keeps the same number: after a wait, after a go older than its 500 ms, or after a check that got no answer. The check service does not interpret the step. It copies it into the verdict and writes it to the audit log. "First check", for rule 2, means the first check for the call identifier at any step. In `kh-receiver`, a `final` call has one step, 1, just before the line is appended. A `pending` call has two: step 1 when the call arrives and its line is prepared, and step 2 when its confirmation arrives, just before the line is appended (part 5).
 
 ### 4. Outcomes
 
@@ -98,37 +121,65 @@ It takes its registration at start: the Warden's public key, the check address, 
 
 What it does:
 
+- refuses a call that does not carry its credential: the placeholder the agent holds is not its credential;
 - refuses a call made with its credential that carries no call token, or one that does not verify (§8.7);
 - refuses a call whose method, target and body do not match the token's `digest` (abort, reason 22);
 - treats a call identifier seen again with the same content as a retry: it does not append a second time, and returns the result it recorded or that the call is in progress; with different content, abort, reason 23;
 - checks at the last step before appending, and appends only within 500 ms of a go; after that it checks again;
 - on wait, keeps the prepared line and checks again, up to the wait limit of 5 minutes from its first check (then abort, reason 21);
 - retries an unanswered check up to three times, then aborts with reason 24;
-- for `pending`: holds the line until a second step's check gives go, so that a hold or kill between preparation and commit stops it;
+- for `pending`: holds the line until the call is confirmed, as below;
 - after acting, sends the outcome: committed, aborted, or indeterminate when it got a go and cannot say whether the line was written.
+
+**What confirms a pending call (D-83, provisional).** §8.3 says only that the receiving system "holds the action until it is confirmed". It does not say who confirms, how, or whether the confirmation carries a token. In `kh-receiver`:
+
+1. The pending call, `POST /append` on a route checked as `pending`, arrives with its token. The receiver verifies it, prepares the line, and checks at step 1. On go it keeps the line and answers HTTP 202 with the call identifier. On wait it keeps the line and asks again. On abort it drops the line. A killed name's call is therefore refused at once, not kept for a confirmation that cannot come.
+2. The confirmation comes from the agent, as a second call through the gate on the same route: `POST /confirm/<call id>`, with an empty body. Like any call made with the credential, it carries a call token of its own, with its own identifier, and is refused without one (§8.7). The receiver verifies that token and its digest. It refuses a confirmation whose token's `name` differs from the pending call's, or one for a call identifier it does not hold.
+3. The receiver then checks the pending call, with the pending call's own token, at step 2, and appends the line only on go. The confirmation's own token is not checked separately: its name is the pending call's name, whose standing the step 2 check asks about. The confirmation's outcome is the pending call's: committed if the line was appended, otherwise aborted.
+4. A pending call not confirmed within the wait limit (5 minutes from its first check) is dropped, with the outcome aborted.
+
+The operator is not involved, and there is no approval by a person.
 
 Its wait limit, go validity and retry count are options, so that tests can shorten them. The defaults are the draft's.
 
 ## Provisional choices where the draft is open
 
-The draft leaves these open (Appendix B). Each is needed to build, and each is recorded as provisional in `docs/DECISIONS.md` and listed in the report as a question for the draft. None is the specification.
+The draft leaves these open: the first three are in its Appendix B, and the last two were found while writing this design. Each is needed to build, and each is recorded as provisional in `docs/DECISIONS.md` and listed in the report as a question for the draft. None is the specification.
 
 - **D-72, how a check and an outcome are carried.** Each is an HTTP `POST` of the JSON object to the check address, a URL, with `content-type: application/json`. The verdict is the response body, a compact JWS, with status 200. An outcome is answered with status 204 and no body.
 - **D-73, how the action is serialised before it is digested.** The bytes digested are the method, a line feed, the request target exactly as the receiving system receives it (path and query), a line feed, then the body as sent. SHA-256 over those bytes, encoded as base64url without padding, which gives the draft example's 43 characters. Header fields are not included. The gate digests the target it forwards to, not the agent's `/<route>/...` path.
-- **D-74, how a verdict is bound to its check.** A receiving system accepts a verdict only as the response to its own request on the same connection. The verdict also carries, in `ext`, the SHA-256 of the exact check body it answers and the time it was issued, under one member named with a reversed domain name VioletFish controls. The receiving system refuses a verdict whose check hash differs, or that was issued more than the go validity before it arrived. The check record has no `ext` member in the schema, so the binding has to sit on the verdict.
+- **D-74, how a verdict is bound to its check.** A receiving system accepts a verdict only as the response to its own request on the same connection. The verdict also carries one `ext` member, the only one VioletFish adds:
 
-## Choices for the owner
+  ```json
+  "ext": {
+    "dev.violetfish.check-binding": {
+      "check_sha256": "<SHA-256 of the exact check body, base64url without padding>",
+      "issued_at": "<the time the verdict was issued, RFC 3339>"
+    }
+  }
+  ```
 
-Proposed, for the owner to accept or change:
+  The key is the one the owner gave, and it matches the schema's pattern for `ext` names. The receiving system refuses a verdict whose `check_sha256` is not the hash of the body it sent, or whose `issued_at` is more than the go validity before it arrived. The check record has no `ext` member in the schema, so the binding has to sit on the verdict.
+- **D-83, what confirms a pending call.** A second call from the agent through the gate, carrying its own token; see part 5.
+- **D-84, who numbers steps.** The receiving system; see part 3.
 
-- **D-75.** The commit check is Linux-only and for contained runs only, and each checked route needs a held key: `--check` is refused with `--observed`, off Linux, and without `--key-env` for that route.
-- **D-76.** `--check` is refused on the `anthropic` and `openai` routes.
-- **D-77.** One Warden key per machine, under the state directory, apart from the operator's key.
-- **D-78.** `vf killhook check-service` is the check address: one long-lived process per machine, answering from the latches. This adds a long-lived process beside D-21's one supervisor per run, and does not replace it.
-- **D-79.** `pending` and `final` are built. `leased` and `compensable` are refused with "not implemented": a lease needs renewal, and an undo is a new call that the Warden issues under its own authority (§8.3), which is its own item.
-- **D-80.** A final call is held at the gate for 500 ms before release, and released only if the run is still not held or killed.
-- **D-81.** Until item S is done, outcomes go to the audit log only, and reports do not change.
-- **D-82.** The reference receiving system is the crate `kh-receiver`, with no KillHook crate as a dependency, and acts only on a decoy directory.
+## Decisions
+
+Where each decision stands after the owner's review on 16 December:
+
+- **D-72, D-73.** Accepted as provisional. They are still questions for the draft.
+- **D-74.** Provisional. The owner gave the `ext` key, `dev.violetfish.check-binding`, and it is now in the text.
+- **D-75.** Accepted. The commit check is Linux-only and for contained runs only, and each checked route needs a held key: `--check` is refused with `--observed`, off Linux, and without `--key-env` for that route.
+- **D-76.** Accepted. `--check` is refused on the `anthropic` and `openai` routes.
+- **D-77.** Accepted. One Warden key per machine, under the state directory, apart from the operator's key.
+- **D-78.** Accepted. `vf killhook check-service` is the check address: one long-lived process per machine, answering from the latches and the audit log. This adds a long-lived process beside D-21's one supervisor per run, and does not replace it. Its verdicts follow the order the owner set, in part 3.
+- **D-79.** Accepted. `pending` and `final` are built. `leased` and `compensable` are refused with "not implemented": a lease needs renewal, and an undo is a new call that the Warden issues under its own authority (§8.3), which is its own item.
+- **D-80.** Accepted as an option. `--final-hold <ms>`, default 500, holds a final call at the gate before release, and releases it only if the run is still not held or killed.
+- **D-81.** Accepted. Until item S is done, outcomes go to the audit log only, and reports do not change.
+- **D-82.** Accepted. The reference receiving system is the crate `kh-receiver`, with no KillHook crate as a dependency, and acts only on a decoy directory.
+- **D-83, D-84.** New and provisional: what confirms a pending call, and who numbers steps. Both are questions for the draft.
+- **D-85.** New, proposed: `--check` is refused when the agent could connect to the receiving system's or the check service's port (part 1).
+- **D-86.** New, set by the owner: the order of verdicts, and abort with reason 20 for a call released before a kill of its name, even after a reset, decided from the release record in the audit log (part 3). It is also question 7 for the draft.
 
 New dependency: `sha2`, for SHA-256. It is already in `Cargo.lock` through `ed25519-dalek`, so nothing new is downloaded. `kh-receiver` uses `ed25519-dalek`, `sha2` and `serde_json`, and no HTTP crate: like the proxy, it speaks plain HTTP/1.1 over loopback.
 
@@ -143,12 +194,22 @@ All on Linux, contained, against `kh-receiver` on loopback, with random credenti
 | A call with the credential and no token, or a token signed by another key, is refused by the receiver | §8.7 |
 | A body changed after the gate is refused with reason 22 | the digest |
 | The same call identifier with the same content is not appended twice; with other content it gets reason 23 | §8.5, retries |
-| A `pending` call prepared, then the run held: wait until reset, then committed | wait |
-| A `pending` call prepared, then the run killed: abort with reason 20, nothing appended | abort |
+| A `pending` call prepared, then the run held, then confirmed: wait until reset, then committed | wait |
+| A `pending` call prepared, then the run killed, then confirmed: abort with reason 20, nothing appended | abort |
+| A `pending` call confirmed by a call with no token, or with a token for another name, is not committed | D-83 |
+| A `pending` call never confirmed is dropped at the wait limit, with the outcome aborted | D-83 |
 | The check service stopped: the receiver aborts with reason 24 after three tries | silence means abort |
 | A first check after `expires_at`: abort with reason 21 | token expiry |
+| A first check after `expires_at` while the run is held: abort with reason 21, not wait | D-86, the order of verdicts |
+| A call released, then its name killed and reset, then its first check: abort with reason 20, nothing appended | D-86, a kill then a reset |
+| A call released after a kill and a reset of its name: go | D-86 does not reach calls released after the kill |
 | The wait limit reached while held: abort with reason 21 | the wait limit |
-| A `final` call is not released while the run is held during its 500 ms | D-80 |
+| Each verdict echoes the check's step, and a re-ask after wait keeps the step | D-84 |
+| A `final` call is not released while the run is held during its `--final-hold`; with `--final-hold 0` it is released at once | D-80 |
+| A contained agent connecting straight to `kh-receiver`'s port, with the placeholder, is refused: the connection fails, and nothing is appended | D-85 |
+| A request sent straight to `kh-receiver` by the test, with the placeholder and no token, is refused, and nothing is appended | §8.7, without containment |
+| A contained agent connecting straight to the check service's port is refused | D-85 |
+| `--check` with `--allow-all-ports`, with `--allow-port` naming the receiver's or the check service's port, or with no check service running, is refused before the agent starts | D-85 |
 | Each outcome is in the audit log, with its call identifier; a call with no outcome is recorded as unknown | §8.6 |
 | `--check` with `--observed`, off Linux, without a held key, on `anthropic`, or with `leased` is refused before the agent starts | D-75, D-76, D-79 |
 
@@ -160,9 +221,11 @@ Measured on Aroora, after the AgentOutlaw table run ends, and on the Linux CI ru
 - **wait:** the same, with the run held; and from the hold's order being issued to the first wait the receiver gets;
 - **abort:** the same, with the run killed; and from the kill's order being issued to the first abort the receiver gets;
 - **the go window (§12.8):** how often an order issued after a go still lets the effect be committed, and by how much it was late;
-- **the gate's added time:** a call through a checked route against the same call through an unchecked one.
+- **the gate's added time:** a call through a checked route against the same call through an unchecked one;
+- **the final hold (D-80):** a `final` call's added time at the gate with `--final-hold 500` against `--final-hold 0`, so that the hold's cost is known apart from the gate's;
+- **the audit log's size:** the check times above with a short audit log and with one of 10,000 records, since the check service reads the log on every check (part 3).
 
-They go in this document, beside the draft's defaults: go valid for about 500 ms, token expiry 30 s, three tries, a 5-minute wait limit.
+They go in this document, beside the draft's defaults: go valid for about 500 ms, token expiry 30 s, three tries, a 5-minute wait limit, and the final hold's 500 ms.
 
 ## What this does not do
 
@@ -179,7 +242,10 @@ From building this, for killhook/killhook. Each is answered here only provisiona
 
 1. How a check and an outcome are carried (D-72).
 2. The exact bytes digested (D-73): whether header fields count, and which request target, since a gate that rewrites the path sees a different one from the receiving system.
-3. How a verdict is bound to its check (D-74). The check record has no `ext`, so the binding can only go on the verdict.
+3. How a verdict is bound to its check (D-74). The check record has no `ext`, so the binding can only go on the verdict. And since "a receiver ignores members it does not understand", a binding carried in `ext` protects only receiving systems that know it.
 4. Which reasons the Warden gives, and which the receiving system gives. §8.5 lists the reasons without saying who finds each.
 5. What the Warden answers for a token that does not verify. No reason fits, and silence leads to reason 24, "no answer", which misnames it.
-6. What "first presented" means for `expires_at` when the receiving system holds a call before its first check.
+6. What "first presented" means for `expires_at` when the receiving system holds a call before its first check. And which comes first when a call is both held and past `expires_at` at its first check: wait or abort with reason 21 (D-86 chooses abort).
+7. A kill and then a reset before a released call's first check. Table 12 maps "the order in force", and after the reset there is none, so the draft's wording gives go. D-86 gives abort with reason 20, because the call was released by an agent that was then killed. Should a kill reach every call released before it, whatever follows?
+8. What confirms a `pending` action (D-83): who sends the confirmation, how, and whether it carries its own token and is checked on its own.
+9. Who numbers `step`, and whether asking again at the same point repeats the number (D-84).
