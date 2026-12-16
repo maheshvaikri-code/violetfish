@@ -98,6 +98,7 @@
         "id": { "$ref": "#/$defs/id" },
         "holder": { "$ref": "#/$defs/anlName" },
         "kind": { "$ref": "#/$defs/grantKind" },
+        "class": { "description": "For tool and credential grants: what can still be done after a call is released.", "$ref": "#/$defs/actionClass" },
         "scope": { "description": "Exactly what is permitted. Keys depend on the kind.", "type": "object", "minProperties": 1 },
         "issuer": { "$ref": "#/$defs/issuer" },
         "parent": { "description": "The grant this one was derived from, or null for a root grant.", "oneOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] },
@@ -209,6 +210,7 @@
         "items": { "type": "array", "items": { "$ref": "#/$defs/reportItem" } },
         "time_to_halt_ms": { "description": "From issued to the last confirmed item. Absent while anything is unconfirmed.", "type": "integer", "minimum": 0 },
         "residual": { "type": "array", "items": { "$ref": "#/$defs/residualItem" } },
+        "calls": { "description": "Every call the agent had released, and what became of it.", "type": "array", "items": { "$ref": "#/$defs/releasedCall" } },
         "result": { "$ref": "#/$defs/nameState" },
         "reported_by": { "description": "The killhookd that observed the outcome. Never the agent.", "type": "string", "minLength": 1 },
         "reported_at": { "$ref": "#/$defs/timestamp" },
@@ -235,6 +237,78 @@
         "expires_at": { "$ref": "#/$defs/timestamp" },
         "epoch": { "type": "integer", "minimum": 0 },
         "ext": { "$ref": "#/$defs/ext" }
+      }
+    },
+    "actionClass": { "enum": ["pending", "leased", "compensable", "final"] },
+    "callOutcome": {
+      "description": "0 committed, 1 aborted, 2 partial, 3 undone, 4 undo failed, 5 indeterminate.",
+      "enum": [0, 1, 2, 3, 4, 5]
+    },
+    "callToken": {
+      "description": "Attached by the gate to a call as it leaves. Signed by the Warden. Never visible to the agent.",
+      "type": "object",
+      "required": ["type", "v", "id", "name", "digest", "class", "expires_at"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "call" },
+        "v": { "$ref": "#/$defs/version" },
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "$ref": "#/$defs/anlName" },
+        "digest": { "description": "SHA-256 digest of the exact action: method, target and body.", "type": "string", "minLength": 1 },
+        "class": { "$ref": "#/$defs/actionClass" },
+        "expires_at": { "description": "Limits when the token may first be presented.", "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "check": {
+      "description": "Sent by the receiving system to the check address before the effect.",
+      "type": "object",
+      "required": ["type", "v", "call", "step"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "check" },
+        "v": { "$ref": "#/$defs/version" },
+        "call": { "description": "The call token as received.", "type": "string", "minLength": 1 },
+        "step": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "verdict": {
+      "description": "The Warden's answer to a check. 0 go, 1 wait, 2 abort.",
+      "type": "object",
+      "required": ["type", "v", "call_id", "step", "verdict"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "verdict" },
+        "v": { "$ref": "#/$defs/version" },
+        "call_id": { "$ref": "#/$defs/id" },
+        "step": { "type": "integer", "minimum": 1 },
+        "verdict": { "enum": [0, 1, 2] },
+        "reason": { "description": "20 killed, 21 expired, 22 mismatch, 23 duplicate, 24 no answer.", "enum": [20, 21, 22, 23, 24] }
+      },
+      "allOf": [
+        { "if": { "properties": { "verdict": { "const": 2 } }, "required": ["verdict"] }, "then": { "required": ["reason"] }, "else": { "not": { "required": ["reason"] } } }
+      ]
+    },
+    "outcome": {
+      "description": "Reported by the receiving system after acting.",
+      "type": "object",
+      "required": ["type", "v", "call", "outcome", "at"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "outcome" },
+        "v": { "$ref": "#/$defs/version" },
+        "call": { "description": "The call token.", "type": "string", "minLength": 1 },
+        "outcome": { "$ref": "#/$defs/callOutcome" },
+        "at": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "releasedCall": {
+      "type": "object",
+      "required": ["call_id", "class", "outcome"],
+      "additionalProperties": false,
+      "properties": {
+        "call_id": { "$ref": "#/$defs/id" },
+        "class": { "$ref": "#/$defs/actionClass" },
+        "outcome": { "description": "The reported outcome, or \"unknown\" when nothing was heard.", "anyOf": [ { "$ref": "#/$defs/callOutcome" }, { "const": "unknown" } ] }
       }
     },
     "ext": {

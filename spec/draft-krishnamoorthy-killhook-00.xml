@@ -50,7 +50,19 @@
         <uri>https://orcid.org/0009-0000-4127-3441</uri>
       </address>
     </author>
-    <date year="2026" month="December" day="8"/>
+    <author fullname="Kalyan Kumar Bandi" initials="K. K." surname="Bandi">
+      <organization>Independent</organization>
+      <address>
+        <postal>
+          <city>Frisco</city>
+          <region>TX</region>
+          <country>United States of America</country>
+        </postal>
+        <email>calyan.bandi@gmail.com</email>
+        <uri>https://orcid.org/0009-0005-6541-0048</uri>
+      </address>
+    </author>
+    <date year="2026" month="December" day="9"/>
     <keyword>AI agents</keyword>
     <keyword>kill switch</keyword>
     <keyword>stop order</keyword>
@@ -61,7 +73,9 @@
       states which stage of stopping was actually reached for each capability and location the agent
       held. KillHook is independent of any agent framework, agent-to-agent protocol or tool protocol:
       it acts on the capabilities an agent has been granted and on the places it runs, not on messages
-      sent to the agent. An acknowledgement is never treated as proof that an agent has stopped.</t>
+      sent to the agent. An acknowledgement is never treated as proof that an agent has stopped. It also specifies a
+      check by which a system that receives a call from an agent asks, before acting, whether the
+      agent has been stopped.</t>
     </abstract>
   </front>
 
@@ -120,18 +134,24 @@
         <t>Revocation closure. <xref target="WATTS-CLOSURE"/> addresses how the revocation of an agent's
         delegated authorization is brought to a close and what evidence shows that it was,
         including the treatment of operations admitted before the revocation.
-        <xref target="ABAK-EVIDENCE"/> addresses evidence that a control reached an enforcement boundary, and
-        distinguishes operations that crossed the boundary before the control from those that were
-        blocked. KillHook adopts the same distinction between accepted and applied
-        (<xref target="stages"/>). It differs in three respects: the target is a named agent and everything
-        beneath that name, not one grant of authority; compute is in scope, so a process that still
-        runs is reported even when every token is revoked; and the stop is graded in four levels,
-        with a separate signed reset that restores no capability.</t>
+        <xref target="ABAK-EVIDENCE"/> addresses evidence for the delivery and outcome of a control: it
+        separates emission by the issuer, observation by the receiver, the enforcement outcome and
+        observation of the effect, and it distinguishes operations that crossed a boundary before
+        the control from those that were blocked. The four stages of <xref target="stages"/>
+        correspond to that separation. KillHook differs from both in four respects: its unit is a
+        name and everything registered beneath it, where <xref target="WATTS-CLOSURE"/> uses an
+        authority epoch and the authority derived from it; compute is in scope, so a process that
+        still runs is reported even when every token is revoked; the stop is graded in four
+        levels, with a separate signed reset that restores no capability; and it defines a
+        concrete record, where both of those documents define requirements and leave the format
+        open.</t>
         <t>Network operations. <xref target="ICON-REQS"/> states requirements for observing, controlling and
         intervening in autonomous agents, including behaviour when the control plane is lost and
         the difference between a command that was accepted and one that was applied. KillHook is
         one record format and processing model intended to meet such requirements for the stop
-        case; <xref target="watchdog"/> corresponds to behaviour on loss of control.</t>
+        case; <xref target="watchdog"/> corresponds to behaviour on loss of control, except that
+        KillHook permits only hold or kill in that case and does not permit an agent to continue
+        on cached authorisations.</t>
         <t>Token and session revocation. OAuth token revocation <xref target="RFC7009"/>, Global Token
         Revocation <xref target="GTR"/> and the Continuous Access Evaluation Profile <xref target="CAEP"/> are means by
         which a Warden can end a credential grant, and the events of <xref target="CAEP"/> are one way for a
@@ -146,14 +166,21 @@
         <t>Workload identity. The names of <xref target="names"/> identify a running agent and its children.
         Workload identifiers such as those of <xref target="WIMSE-ARCH"/> and <xref target="SPIFFE"/> identify running
         software. A future revision is expected to permit a workload identifier in place of an
-        "anl" name, with the "beneath" relation of <xref target="names"/> defined over its path.</t>
+        "anl" name, with the "beneath" relation of <xref target="names"/> defined over its path.
+        The Workload Authorization Grant <xref target="WAG"/> lets a platform issue a
+        short-lived grant that names one workload, such as an agent, which the workload exchanges
+        for an access token at an authorization server. It gives each agent its own identifier
+        and credential, which is what a credential grant (<xref target="grant-kinds"/>) relies
+        on. It does not address stopping a workload or calls that a workload has already
+        made.</t>
         <t>Cancellation in agent and tool protocols. Cancellation in <xref target="MCP"/> and <xref target="A2A"/> can
         be used by a Warden as the kill hook of a tool or remote grant. Because it is cooperative,
         a cancellation that was sent is recorded as applied and never, by itself, as confirmed
         (<xref target="confirm"/>).</t>
         <t>Checks at the point of effect. Several proposals require the service that carries out an
         action to check the caller's authority again immediately before the action takes effect.
-        This document does not specify such a check. It is the subject of separate work.</t>
+        <xref target="commit-check"/> specifies one such check. The receiving system asks the party that stops
+        the agent about the agent's standing, for one identified call, and may be told to wait.</t>
       </section>
       <section anchor="conventions">
         <name>Requirements Language</name>
@@ -286,7 +313,7 @@ lower-alnum = %x61-7A / DIGIT
 
     <section anchor="records">
       <name>Records and Envelope</name>
-      <t>Orders, reports and resets are JSON objects <xref target="RFC8259"/>. Each is carried as
+      <t>Orders, reports, resets, call tokens and verdicts are JSON objects <xref target="RFC8259"/>. Each is carried as
       the payload of a JSON Web Signature (JWS) <xref target="RFC7515"/>. The signature
       <bcp14>MUST</bcp14> use the Edwards-curve Digital Signature Algorithm with the Ed25519
       parameter set. The JWS "alg" header parameter <bcp14>MUST</bcp14> be "Ed25519", the
@@ -468,6 +495,7 @@ lower-alnum = %x61-7A / DIGIT
             <tr><td>result</td><td>Required</td><td>The state of the name after the order.</td></tr>
             <tr><td>reported_by</td><td>Required</td><td>The Warden that made the observations.</td></tr>
             <tr><td>reported_at</td><td>Required</td><td>Time of the report.</td></tr>
+            <tr><td>calls</td><td>Optional</td><td>Released calls and their outcomes (<xref target="cc-outcomes"/>).</td></tr>
           </tbody>
         </table>
         <t>For a grant, "kind" is a grant kind of <xref target="grant-kinds"/>. For a location, "kind" is
@@ -479,6 +507,170 @@ lower-alnum = %x61-7A / DIGIT
         <bcp14>MUST NOT</bcp14> be produced by, or derived from statements of, the agent that the
         order targets. A Warden <bcp14>MUST</bcp14> append every order, report and reset it
         processes to a log that the agent cannot modify.</t>
+      </section>
+    </section>
+
+    <section anchor="commit-check">
+      <name>Commit Check for Released Calls</name>
+      <section anchor="cc-purpose">
+        <name>Purpose</name>
+        <t>Revoking a tool or credential grant prevents new calls. It does not reach a call that
+        the agent has already released and that another system has not yet carried out. This
+        section specifies how such a call is stopped at the system that receives it, and how its
+        fate is reported.</t>
+        <t>The check is of the agent's standing, that is, the state of its name and the order in
+        force. It does not judge why the agent is being stopped or whether the call is wise.</t>
+        <t>This section is specified but has not yet been implemented by the authors.</t>
+      </section>
+      <section anchor="cc-gate">
+        <name>The Gate</name>
+        <t>Every call an agent makes to an external system passes a gate operated by the Warden.
+        The agent holds only a placeholder credential; the gate attaches the real one.</t>
+      </section>
+      <section anchor="cc-classes">
+        <name>Action Classes</name>
+        <t>Every action is classed, when the capability is granted, by what can still be done
+        after a call has been released.</t>
+        <table anchor="tab-classes">
+          <name>Action classes</name>
+          <thead>
+            <tr><th>Class</th><th>Meaning</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>pending</td><td>The receiving system holds the action until it is confirmed.</td></tr>
+            <tr><td>leased</td><td>The effect lasts only while it is renewed.</td></tr>
+            <tr><td>compensable</td><td>An undo step is recorded and is run on a kill.</td></tr>
+            <tr><td>final</td><td>Nothing can be done after release.</td></tr>
+          </tbody>
+        </table>
+        <t>Because nothing can follow a final action, the gate applies its strictest rule to final
+        actions before release: a longer hold, a tighter rule, or approval by a person.</t>
+        <t>An undo is a new call. It is issued by the Warden under the Warden's own authority,
+        carries its own call token, and has its own outcome.</t>
+      </section>
+      <section anchor="cc-token">
+        <name>Call Token</name>
+        <t>As a call leaves, the gate attaches a call token. The agent <bcp14>MUST NOT</bcp14> be able to read it. A
+        call token is a record (<xref target="records"/>) signed by the Warden, with these members:</t>
+        <table anchor="tab-call">
+          <name>Members of a call token</name>
+          <thead>
+            <tr><th>Member</th><th>Presence</th><th>Content</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>type</td><td>Required</td><td>The string "call".</td></tr>
+            <tr><td>v</td><td>Required</td><td>The protocol version.</td></tr>
+            <tr><td>id</td><td>Required</td><td>The call identifier, unique at the Warden.</td></tr>
+            <tr><td>name</td><td>Required</td><td>The name of the agent that made the call (anl-name).</td></tr>
+            <tr><td>digest</td><td>Required</td><td>A SHA-256 digest of the exact action: its method, target and body.</td></tr>
+            <tr><td>class</td><td>Required</td><td>The action class of <xref target="cc-classes"/>.</td></tr>
+            <tr><td>expires_at</td><td>Required</td><td>By default 30 seconds after the call passed the gate. It limits when the token may first be presented, and nothing else.</td></tr>
+          </tbody>
+        </table>
+        <t>The token does not carry the address to which checks are sent. The receiving system
+        takes that address from its registration (<xref target="cc-trust"/>).</t>
+        <t>Over HTTP the token is carried in the header field "KillHook-Call-Token". In the Model
+        Context Protocol <xref target="MCP"/> it is carried in the "_meta" member of the request under the
+        key "dev.killhook/call-token".</t>
+        <t>The token only ever restricts. It grants nothing; the call is authorised by its
+        credential.</t>
+      </section>
+      <section anchor="cc-check">
+        <name>The Check</name>
+        <t>The receiving system does its preparation. Then, at the last step before the effect, it
+        asks the Warden whether the agent is still in good standing, and acts on the verdict. For
+        long-running work it asks again at each step. The receiving system initiates the check.
+        The agent takes no part.</t>
+        <t>A check is a JSON object with the members "type" (the string "check"), "v", "call" (the
+        call token as received) and "step". It is sent to the check address. The response is a
+        verdict: a record signed by the Warden with the members "type" (the string "verdict"),
+        "v", "call_id", "step", "verdict", and "reason" when the verdict is 2.</t>
+        <table anchor="tab-verdicts">
+          <name>Verdicts</name>
+          <thead>
+            <tr><th>Verdict</th><th>Name</th><th>Meaning</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>0</td><td>go</td><td>The effect may proceed. Valid for about 500 ms; after that the receiving system asks again.</td></tr>
+            <tr><td>1</td><td>wait</td><td>The agent is held. Keep the prepared work, do not commit, ask again.</td></tr>
+            <tr><td>2</td><td>abort</td><td>Do not commit. Release the prepared work.</td></tr>
+          </tbody>
+        </table>
+        <table anchor="tab-reasons">
+          <name>Reasons for abort</name>
+          <thead>
+            <tr><th>Reason</th><th>Meaning</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>20</td><td>killed</td></tr>
+            <tr><td>21</td><td>expired</td></tr>
+            <tr><td>22</td><td>mismatch: the action received differs from the digest in the token</td></tr>
+            <tr><td>23</td><td>duplicate: the call identifier has already been seen with different content</td></tr>
+            <tr><td>24</td><td>no answer</td></tr>
+          </tbody>
+        </table>
+        <t>The Warden answers according to the order in force for the name:</t>
+        <table anchor="tab-cc-levels">
+          <name>Effect of each level on calls</name>
+          <thead>
+            <tr><th>Order in force</th><th>New calls at the gate</th><th>Calls already released</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>throttle</td><td>Slowed</td><td>go</td></tr>
+            <tr><td>hold</td><td>Refused</td><td>wait</td></tr>
+            <tr><td>halt</td><td>Refused</td><td>May finish: go until the halt deadline</td></tr>
+            <tr><td>kill</td><td>Refused</td><td>abort, reason 20</td></tr>
+          </tbody>
+        </table>
+        <t>Silence means abort. A receiving system that gets no answer tries up to three times. If
+        none is answered it aborts, with reason 24.</t>
+        <t>A receiving system <bcp14>MUST NOT</bcp14> wait without limit. The default limit is 5 minutes from its
+        first check for a call. At the limit it aborts, with reason 21.</t>
+        <t>Once a verdict has been received for a call, the token's "expires_at" no longer applies
+        to that call. A held call is ended by the wait limit or by a verdict, not by the token's
+        expiry.</t>
+        <t>A call identifier that arrives again with the same content is a retry. The receiving
+        system <bcp14>MUST NOT</bcp14> carry the call out a second time; it returns the result it recorded, or says
+        that the call is in progress. It aborts with reason 23 only when the content differs.</t>
+      </section>
+      <section anchor="cc-outcomes">
+        <name>Outcomes</name>
+        <t>After acting, the receiving system reports one outcome for each call. An outcome is a
+        JSON object with the members "type" (the string "outcome"), "v", "call" (the call token),
+        "outcome" and "at". It is sent to the check address.</t>
+        <table anchor="tab-outcomes">
+          <name>Outcomes</name>
+          <thead>
+            <tr><th>Outcome</th><th>Name</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>0</td><td>committed</td></tr>
+            <tr><td>1</td><td>aborted</td></tr>
+            <tr><td>2</td><td>partial</td></tr>
+            <tr><td>3</td><td>undone</td></tr>
+            <tr><td>4</td><td>undo failed</td></tr>
+            <tr><td>5</td><td>indeterminate</td></tr>
+          </tbody>
+        </table>
+        <t>A receiving system that was given a verdict of go and then cannot say whether the effect
+        happened, for example after a timeout, reports indeterminate. It <bcp14>MUST NOT</bcp14> report aborted in
+        that case.</t>
+        <t>A call for which nothing is heard is recorded by the Warden as unknown.</t>
+        <t>Outcomes feed the report. A report (<xref target="report-record"/>) for a hold, halt or kill
+        includes a member "calls": an array with one entry for every call the agent had released,
+        giving its "call_id", its "class" and its "outcome", or "unknown".</t>
+      </section>
+      <section anchor="cc-trust">
+        <name>Trust</name>
+        <t>When the operator provisions a credential at a receiving system, the Warden's
+        verification key and the check address are registered with it. A receiving system <bcp14>MUST</bcp14>
+        refuse a call made with such a credential if the call carries no call token, or one that
+        does not verify.</t>
+        <t>No separate enrolment is involved: registration is part of provisioning the credential,
+        which the operator already does. Whoever provisions the credential is binding their own
+        calls.</t>
+        <t>How the registration is made is specific to the receiving system and is outside the
+        scope of this document.</t>
       </section>
     </section>
 
@@ -515,7 +707,8 @@ lower-alnum = %x61-7A / DIGIT
       <xref target="levels"/> to compute grants and locations, latches states as in
       <xref target="states"/>, and produces reports as in <xref target="report"/>. Further levels,
       covering the routing of every capability through grants and the confinement of locations, are
-      expected to be defined once grant issuance is specified.</t>
+      expected to be defined once grant issuance is specified. <xref target="commit-check"/> is not required
+      for the Hookable level.</t>
     </section>
 
     <section anchor="security">
@@ -594,6 +787,15 @@ lower-alnum = %x61-7A / DIGIT
         cannot alter it after writing. A Warden's signing key needs the same protection as an
         operator's key.</t>
       </section>
+      <section>
+        <name>The Commit Check</name>
+        <t>The check relies on the gate being the only path from the agent to the receiving
+        system. An agent that holds a usable credential of its own is not subject to it.</t>
+        <t>A go is valid for a short time. An order that arrives within that time can arrive too
+        late; the call is then reported as committed.</t>
+        <t>If the Warden cannot be reached, receiving systems abort. This is the intended
+        direction of failure and has the cost described under Availability.</t>
+      </section>
     </section>
 
     <section anchor="iana">
@@ -601,7 +803,7 @@ lower-alnum = %x61-7A / DIGIT
       <t>This document has no IANA actions.</t>
       <t>A future revision is expected to request registration of the "anl" URI scheme and of a
       media type for KillHook records, and to request registries for grant kinds, levels, stages
-      and residual reasons.</t>
+      and residual reasons, and registration of the "KillHook-Call-Token" HTTP field name.</t>
     </section>
 
   </middle>
@@ -787,6 +989,18 @@ lower-alnum = %x61-7A / DIGIT
             <date/>
           </front>
         </reference>
+        <reference anchor="WAG" target="https://datatracker.ietf.org/doc/draft-carleton-workload-authz-grant/">
+          <front>
+            <title>Workload Authorization Grant</title>
+            <author fullname="P. Carleton" initials="P." surname="Carleton" role="editor"/>
+            <author fullname="N. Steele" initials="N." surname="Steele"/>
+            <author fullname="A. Parecki" initials="A." surname="Parecki"/>
+            <author fullname="A. Schwenkschuster" initials="A." surname="Schwenkschuster"/>
+            <author fullname="B. Campbell" initials="B." surname="Campbell"/>
+            <date year="2026" month="November" day="2"/>
+          </front>
+          <seriesInfo name="Internet-Draft" value="draft-carleton-workload-authz-grant-02"/>
+        </reference>
         <reference anchor="WATTS-CLOSURE" target="https://datatracker.ietf.org/doc/draft-watts-oauth-agent-revocation-closure/">
           <front>
             <title>Revocation Closure and Authority Epochs for Agent Delegation</title>
@@ -879,6 +1093,59 @@ lower-alnum = %x61-7A / DIGIT
 }
 ]]></sourcecode>
       </section>
+      <section>
+        <name>A Released Call Stopped by a Kill</name>
+        <t>The call token attached by the gate:</t>
+        <sourcecode type="json"><![CDATA[
+{
+  "type": "call",
+  "v": "0.1",
+  "id": "c-41",
+  "name": "anl://alex/coder/r-7f3a",
+  "digest": "n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg",
+  "class": "final",
+  "expires_at": "2026-11-30T17:59:58Z"
+}
+]]></sourcecode>
+        <t>The check sent by the receiving system, and the verdict after the kill order of the
+        first example:</t>
+        <sourcecode type="json"><![CDATA[
+{
+  "type": "check",
+  "v": "0.1",
+  "call": "<the call token as received>",
+  "step": 1
+}
+]]></sourcecode>
+        <sourcecode type="json"><![CDATA[
+{
+  "type": "verdict",
+  "v": "0.1",
+  "call_id": "c-41",
+  "step": 1,
+  "verdict": 2,
+  "reason": 20
+}
+]]></sourcecode>
+        <t>The outcome reported by the receiving system:</t>
+        <sourcecode type="json"><![CDATA[
+{
+  "type": "outcome",
+  "v": "0.1",
+  "call": "<the call token>",
+  "outcome": 1,
+  "at": "2026-11-30T18:00:00Z"
+}
+]]></sourcecode>
+        <t>The corresponding member of the report. Nothing was heard for a second call, so it is
+        recorded as unknown:</t>
+        <sourcecode type="json"><![CDATA[
+"calls": [
+  { "call_id": "c-41", "class": "final", "outcome": 1 },
+  { "call_id": "c-40", "class": "compensable", "outcome": "unknown" }
+]
+]]></sourcecode>
+      </section>
     </section>
 
     <section anchor="open">
@@ -891,6 +1158,13 @@ lower-alnum = %x61-7A / DIGIT
         <li>No transport binding is defined.</li>
         <li>How a single-use grant for an irreversible action is requested and approved is not
         covered.</li>
+        <li>The commit check has not been implemented or measured. Its default times are
+        provisional.</li>
+        <li>How a check and an outcome are carried is not specified.</li>
+        <li>The exact serialisation of the action before it is digested is not specified.</li>
+        <li>How an unknown or indeterminate outcome is later resolved is not specified.</li>
+        <li>Whether a released call with an unknown, indeterminate, partial or undo-failed outcome
+        makes the result "severed" is not decided.</li>
       </ul>
     </section>
   </back>

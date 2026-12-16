@@ -5,8 +5,9 @@
 Network Working Group                               M. V. Krishnamoorthy
 Internet-Draft                                           K. V. Palavesam
 Intended status: Experimental                              V. Thirumalai
-Expires: 11 June 2027                                        Independent
-                                                         8 December 2026
+Expires: 12 June 2027                                        K. K. Bandi
+                                                             Independent
+                                                         9 December 2026
 
 
 KillHook: Authenticated Stop Orders and Verified Outcomes for AI Agents
@@ -22,7 +23,9 @@ Abstract
    to-agent protocol or tool protocol: it acts on the capabilities an
    agent has been granted and on the places it runs, not on messages
    sent to the agent.  An acknowledgement is never treated as proof that
-   an agent has stopped.
+   an agent has stopped.  It also specifies a check by which a system
+   that receives a call from an agent asks, before acting, whether the
+   agent has been stopped.
 
 Status of This Memo
 
@@ -39,25 +42,26 @@ Status of This Memo
    time.  It is inappropriate to use Internet-Drafts as reference
    material or to cite them other than as "work in progress."
 
-   This Internet-Draft will expire on 11 June 2027.
+   This Internet-Draft will expire on 12 June 2027.
 
 Copyright Notice
 
    Copyright (c) 2026 IETF Trust and the persons identified as the
    document authors.  All rights reserved.
 
-   This document is subject to BCP 78 and the IETF Trust's Legal
-   Provisions Relating to IETF Documents (https://trustee.ietf.org/
-   license-info) in effect on the date of publication of this document.
-   Please review these documents carefully, as they describe your rights
 
 
 
-Krishnamoorthy, et al.    Expires 11 June 2027                  [Page 1]
+
+Krishnamoorthy, et al.    Expires 12 June 2027                  [Page 1]
 
 Internet-Draft                  KillHook                   December 2026
 
 
+   This document is subject to BCP 78 and the IETF Trust's Legal
+   Provisions Relating to IETF Documents (https://trustee.ietf.org/
+   license-info) in effect on the date of publication of this document.
+   Please review these documents carefully, as they describe your rights
    and restrictions with respect to this document.  Code Components
    extracted from this document must include Revised BSD License text as
    described in Section 4.e of the Trust Legal Provisions and are
@@ -66,53 +70,64 @@ Internet-Draft                  KillHook                   December 2026
 Table of Contents
 
    1.  Introduction  . . . . . . . . . . . . . . . . . . . . . . . .   3
-     1.1.  Scope . . . . . . . . . . . . . . . . . . . . . . . . . .   3
+     1.1.  Scope . . . . . . . . . . . . . . . . . . . . . . . . . .   4
      1.2.  Relationship to Other Work  . . . . . . . . . . . . . . .   4
-     1.3.  Requirements Language . . . . . . . . . . . . . . . . . .   5
-   2.  Terminology . . . . . . . . . . . . . . . . . . . . . . . . .   5
-   3.  Model . . . . . . . . . . . . . . . . . . . . . . . . . . . .   6
-     3.1.  Grant Kinds . . . . . . . . . . . . . . . . . . . . . . .   6
-   4.  Names . . . . . . . . . . . . . . . . . . . . . . . . . . . .   7
-     4.1.  Name States . . . . . . . . . . . . . . . . . . . . . . .   8
-   5.  Records and Envelope  . . . . . . . . . . . . . . . . . . . .   9
-   6.  Orders  . . . . . . . . . . . . . . . . . . . . . . . . . . .   9
-     6.1.  Order Record  . . . . . . . . . . . . . . . . . . . . . .   9
-     6.2.  Validation  . . . . . . . . . . . . . . . . . . . . . . .  10
-     6.3.  Levels  . . . . . . . . . . . . . . . . . . . . . . . . .  11
-     6.4.  Loss of the Warden  . . . . . . . . . . . . . . . . . . .  12
-   7.  Outcome Reports . . . . . . . . . . . . . . . . . . . . . . .  12
-     7.1.  Stages  . . . . . . . . . . . . . . . . . . . . . . . . .  12
-     7.2.  Confirmation  . . . . . . . . . . . . . . . . . . . . . .  12
-     7.3.  Residual and Result . . . . . . . . . . . . . . . . . . .  14
-     7.4.  Report Record . . . . . . . . . . . . . . . . . . . . . .  14
-   8.  Reset . . . . . . . . . . . . . . . . . . . . . . . . . . . .  15
-   9.  Transport . . . . . . . . . . . . . . . . . . . . . . . . . .  15
-   10. Conformance . . . . . . . . . . . . . . . . . . . . . . . . .  16
-   11. Security Considerations . . . . . . . . . . . . . . . . . . .  16
-     11.1.  Uncooperative or Compromised Agents  . . . . . . . . . .  16
-     11.2.  Forged and Replayed Orders . . . . . . . . . . . . . . .  16
-     11.3.  Resets . . . . . . . . . . . . . . . . . . . . . . . . .  17
-     11.4.  Availability . . . . . . . . . . . . . . . . . . . . . .  17
-     11.5.  Limits of What a Stop Achieves . . . . . . . . . . . . .  17
-     11.6.  Integrity and Content of Reports . . . . . . . . . . . .  17
-     11.7.  A Compromised or Faulty Warden . . . . . . . . . . . . .  17
-   12. IANA Considerations . . . . . . . . . . . . . . . . . . . . .  18
-   13. References  . . . . . . . . . . . . . . . . . . . . . . . . .  18
-     13.1.  Normative References . . . . . . . . . . . . . . . . . .  18
-     13.2.  Informative References . . . . . . . . . . . . . . . . .  19
-   Appendix A.  Examples . . . . . . . . . . . . . . . . . . . . . .  20
-     A.1.  A Kill Order Raised by a Rule . . . . . . . . . . . . . .  20
-     A.2.  The Report for One Run Beneath the Target . . . . . . . .  21
-     A.3.  A Reset . . . . . . . . . . . . . . . . . . . . . . . . .  22
-   Appendix B.  Open Issues  . . . . . . . . . . . . . . . . . . . .  22
-   Authors' Addresses  . . . . . . . . . . . . . . . . . . . . . . .  22
+     1.3.  Requirements Language . . . . . . . . . . . . . . . . . .   6
+   2.  Terminology . . . . . . . . . . . . . . . . . . . . . . . . .   6
+   3.  Model . . . . . . . . . . . . . . . . . . . . . . . . . . . .   7
+     3.1.  Grant Kinds . . . . . . . . . . . . . . . . . . . . . . .   7
+   4.  Names . . . . . . . . . . . . . . . . . . . . . . . . . . . .   8
+     4.1.  Name States . . . . . . . . . . . . . . . . . . . . . . .   9
+   5.  Records and Envelope  . . . . . . . . . . . . . . . . . . . .  10
+   6.  Orders  . . . . . . . . . . . . . . . . . . . . . . . . . . .  10
+     6.1.  Order Record  . . . . . . . . . . . . . . . . . . . . . .  10
+     6.2.  Validation  . . . . . . . . . . . . . . . . . . . . . . .  11
+     6.3.  Levels  . . . . . . . . . . . . . . . . . . . . . . . . .  12
+     6.4.  Loss of the Warden  . . . . . . . . . . . . . . . . . . .  13
+   7.  Outcome Reports . . . . . . . . . . . . . . . . . . . . . . .  13
+     7.1.  Stages  . . . . . . . . . . . . . . . . . . . . . . . . .  13
+     7.2.  Confirmation  . . . . . . . . . . . . . . . . . . . . . .  13
+     7.3.  Residual and Result . . . . . . . . . . . . . . . . . . .  15
+     7.4.  Report Record . . . . . . . . . . . . . . . . . . . . . .  15
+   8.  Commit Check for Released Calls . . . . . . . . . . . . . . .  16
+     8.1.  Purpose . . . . . . . . . . . . . . . . . . . . . . . . .  16
+     8.2.  The Gate  . . . . . . . . . . . . . . . . . . . . . . . .  16
+     8.3.  Action Classes  . . . . . . . . . . . . . . . . . . . . .  17
+     8.4.  Call Token  . . . . . . . . . . . . . . . . . . . . . . .  17
+     8.5.  The Check . . . . . . . . . . . . . . . . . . . . . . . .  18
+     8.6.  Outcomes  . . . . . . . . . . . . . . . . . . . . . . . .  20
+     8.7.  Trust . . . . . . . . . . . . . . . . . . . . . . . . . .  21
+   9.  Reset . . . . . . . . . . . . . . . . . . . . . . . . . . . .  22
+   10. Transport . . . . . . . . . . . . . . . . . . . . . . . . . .  22
+   11. Conformance . . . . . . . . . . . . . . . . . . . . . . . . .  22
+   12. Security Considerations . . . . . . . . . . . . . . . . . . .  22
+     12.1.  Uncooperative or Compromised Agents  . . . . . . . . . .  23
+     12.2.  Forged and Replayed Orders . . . . . . . . . . . . . . .  23
+     12.3.  Resets . . . . . . . . . . . . . . . . . . . . . . . . .  23
+     12.4.  Availability . . . . . . . . . . . . . . . . . . . . . .  23
+     12.5.  Limits of What a Stop Achieves . . . . . . . . . . . . .  24
 
 
 
-Krishnamoorthy, et al.    Expires 11 June 2027                  [Page 2]
+Krishnamoorthy, et al.    Expires 12 June 2027                  [Page 2]
 
 Internet-Draft                  KillHook                   December 2026
 
+
+     12.6.  Integrity and Content of Reports . . . . . . . . . . . .  24
+     12.7.  A Compromised or Faulty Warden . . . . . . . . . . . . .  24
+     12.8.  The Commit Check . . . . . . . . . . . . . . . . . . . .  24
+   13. IANA Considerations . . . . . . . . . . . . . . . . . . . . .  25
+   14. References  . . . . . . . . . . . . . . . . . . . . . . . . .  25
+     14.1.  Normative References . . . . . . . . . . . . . . . . . .  25
+     14.2.  Informative References . . . . . . . . . . . . . . . . .  26
+   Appendix A.  Examples . . . . . . . . . . . . . . . . . . . . . .  27
+     A.1.  A Kill Order Raised by a Rule . . . . . . . . . . . . . .  27
+     A.2.  The Report for One Run Beneath the Target . . . . . . . .  28
+     A.3.  A Reset . . . . . . . . . . . . . . . . . . . . . . . . .  29
+     A.4.  A Released Call Stopped by a Kill . . . . . . . . . . . .  29
+   Appendix B.  Open Issues  . . . . . . . . . . . . . . . . . . . .  30
+   Authors' Addresses  . . . . . . . . . . . . . . . . . . . . . . .  30
 
 1.  Introduction
 
@@ -148,6 +163,13 @@ Internet-Draft                  KillHook                   December 2026
    *  a signed order that applies one of four stop levels to a name and
       everything beneath it; and
 
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                  [Page 3]
+
+Internet-Draft                  KillHook                   December 2026
+
+
    *  a report that records, for each capability and location under that
       name, the stage of stopping that was observed, and lists anything
       that could not be confirmed.
@@ -160,15 +182,6 @@ Internet-Draft                  KillHook                   December 2026
    needed to define what an order does.  The issuance and delegation of
    grants, the registration exchange, discovery of agents, and the means
    by which a location is confined are out of scope for this revision.
-
-
-
-
-
-Krishnamoorthy, et al.    Expires 11 June 2027                  [Page 3]
-
-Internet-Draft                  KillHook                   December 2026
-
 
    KillHook applies to any autonomous agent, whatever its task.  Nothing
    in the name syntax, the order, the stop levels or the report depends
@@ -189,19 +202,47 @@ Internet-Draft                  KillHook                   December 2026
    KillHook is not the first proposal to separate the acceptance of a
    stop from its effect, and it does not claim that separation as new.
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                  [Page 4]
+
+Internet-Draft                  KillHook                   December 2026
+
+
    Revocation closure.  [WATTS-CLOSURE] addresses how the revocation of
    an agent's delegated authorization is brought to a close and what
    evidence shows that it was, including the treatment of operations
    admitted before the revocation.  [ABAK-EVIDENCE] addresses evidence
-   that a control reached an enforcement boundary, and distinguishes
-   operations that crossed the boundary before the control from those
-   that were blocked.  KillHook adopts the same distinction between
-   accepted and applied (Section 7.1).  It differs in three respects:
-   the target is a named agent and everything beneath that name, not one
-   grant of authority; compute is in scope, so a process that still runs
-   is reported even when every token is revoked; and the stop is graded
-   in four levels, with a separate signed reset that restores no
-   capability.
+   for the delivery and outcome of a control: it separates emission by
+   the issuer, observation by the receiver, the enforcement outcome and
+   observation of the effect, and it distinguishes operations that
+   crossed a boundary before the control from those that were blocked.
+   The four stages of Section 7.1 correspond to that separation.
+   KillHook differs from both in four respects: its unit is a name and
+   everything registered beneath it, where [WATTS-CLOSURE] uses an
+   authority epoch and the authority derived from it; compute is in
+   scope, so a process that still runs is reported even when every token
+   is revoked; the stop is graded in four levels, with a separate signed
+   reset that restores no capability; and it defines a concrete record,
+   where both of those documents define requirements and leave the
+   format open.
 
    Network operations.  [ICON-REQS] states requirements for observing,
    controlling and intervening in autonomous agents, including behaviour
@@ -209,7 +250,8 @@ Internet-Draft                  KillHook                   December 2026
    that was accepted and one that was applied.  KillHook is one record
    format and processing model intended to meet such requirements for
    the stop case; Section 6.4 corresponds to behaviour on loss of
-   control.
+   control, except that KillHook permits only hold or kill in that case
+   and does not permit an agent to continue on cached authorisations.
 
    Token and session revocation.  OAuth token revocation [RFC7009],
    Global Token Revocation [GTR] and the Continuous Access Evaluation
@@ -218,13 +260,6 @@ Internet-Draft                  KillHook                   December 2026
    that a revocation took effect.  KillHook uses such mechanisms as kill
    hooks (Section 3.1).  It adds the record that says whether each of
    them was observed to work.
-
-
-
-Krishnamoorthy, et al.    Expires 11 June 2027                  [Page 4]
-
-Internet-Draft                  KillHook                   December 2026
-
 
    Security Event Tokens.  A report (Section 7.4) is a signed statement
    about something that has happened, which is the purpose of a Security
@@ -237,7 +272,21 @@ Internet-Draft                  KillHook                   December 2026
    and its children.  Workload identifiers such as those of [WIMSE-ARCH]
    and [SPIFFE] identify running software.  A future revision is
    expected to permit a workload identifier in place of an "anl" name,
-   with the "beneath" relation of Section 4 defined over its path.
+   with the "beneath" relation of Section 4 defined over its path.  The
+   Workload Authorization Grant [WAG] lets a platform issue a short-
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                  [Page 5]
+
+Internet-Draft                  KillHook                   December 2026
+
+
+   lived grant that names one workload, such as an agent, which the
+   workload exchanges for an access token at an authorization server.
+   It gives each agent its own identifier and credential, which is what
+   a credential grant (Section 3.1) relies on.  It does not address
+   stopping a workload or calls that a workload has already made.
 
    Cancellation in agent and tool protocols.  Cancellation in [MCP] and
    [A2A] can be used by a Warden as the kill hook of a tool or remote
@@ -246,8 +295,10 @@ Internet-Draft                  KillHook                   December 2026
 
    Checks at the point of effect.  Several proposals require the service
    that carries out an action to check the caller's authority again
-   immediately before the action takes effect.  This document does not
-   specify such a check.  It is the subject of separate work.
+   immediately before the action takes effect.  Section 8 specifies one
+   such check.  The receiving system asks the party that stops the agent
+   about the agent's standing, for one identified call, and may be told
+   to wait.
 
 1.3.  Requirements Language
 
@@ -274,18 +325,19 @@ Internet-Draft                  KillHook                   December 2026
    Grant:  One capability held by one name, with an expiry and a kill
       hook.
 
-
-
-
-Krishnamoorthy, et al.    Expires 11 June 2027                  [Page 5]
-
-Internet-Draft                  KillHook                   December 2026
-
-
    Kill hook:  The enforcement mechanism attached to a grant or location
       that can end it without the agent's cooperation.
 
    Warden:  The authority that keeps the registry of names and the
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                  [Page 6]
+
+Internet-Draft                  KillHook                   December 2026
+
+
       ledger of grants, validates orders, operates kill hooks and writes
       reports.
 
@@ -333,7 +385,11 @@ Internet-Draft                  KillHook                   December 2026
 
 
 
-Krishnamoorthy, et al.    Expires 11 June 2027                  [Page 6]
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                  [Page 7]
 
 Internet-Draft                  KillHook                   December 2026
 
@@ -389,7 +445,7 @@ Internet-Draft                  KillHook                   December 2026
 
 
 
-Krishnamoorthy, et al.    Expires 11 June 2027                  [Page 7]
+Krishnamoorthy, et al.    Expires 12 June 2027                  [Page 8]
 
 Internet-Draft                  KillHook                   December 2026
 
@@ -439,28 +495,28 @@ Internet-Draft                  KillHook                   December 2026
    persist a latched state so that it survives a restart of the Warden
    and of the agent, and MUST refuse to register a name that is latched
    or that is beneath a latched name.  A latched state is left only by a
-   reset (Section 8).
+   reset (Section 9).
 
 
 
 
 
-Krishnamoorthy, et al.    Expires 11 June 2027                  [Page 8]
+Krishnamoorthy, et al.    Expires 12 June 2027                  [Page 9]
 
 Internet-Draft                  KillHook                   December 2026
 
 
 5.  Records and Envelope
 
-   Orders, reports and resets are JSON objects [RFC8259].  Each is
-   carried as the payload of a JSON Web Signature (JWS) [RFC7515].  The
-   signature MUST use the Edwards-curve Digital Signature Algorithm with
-   the Ed25519 parameter set.  The JWS "alg" header parameter MUST be
-   "Ed25519", the fully-specified identifier registered by [RFC9864].
-   The identifier "EdDSA" of [RFC8037], which [RFC9864] deprecates, MUST
-   NOT be accepted.  An unsecured JWS MUST NOT be accepted.  The
-   signature is carried in the envelope and is not a member of the
-   payload.
+   Orders, reports, resets, call tokens and verdicts are JSON objects
+   [RFC8259].  Each is carried as the payload of a JSON Web Signature
+   (JWS) [RFC7515].  The signature MUST use the Edwards-curve Digital
+   Signature Algorithm with the Ed25519 parameter set.  The JWS "alg"
+   header parameter MUST be "Ed25519", the fully-specified identifier
+   registered by [RFC9864].  The identifier "EdDSA" of [RFC8037], which
+   [RFC9864] deprecates, MUST NOT be accepted.  An unsecured JWS MUST
+   NOT be accepted.  The signature is carried in the envelope and is not
+   a member of the payload.
 
    Every record has a "type" member that identifies the kind of record
    and a "v" member that gives the protocol version.  For this document
@@ -501,7 +557,7 @@ Internet-Draft                  KillHook                   December 2026
 
 
 
-Krishnamoorthy, et al.    Expires 11 June 2027                  [Page 9]
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 10]
 
 Internet-Draft                  KillHook                   December 2026
 
@@ -557,7 +613,7 @@ Internet-Draft                  KillHook                   December 2026
 
 
 
-Krishnamoorthy, et al.    Expires 11 June 2027                 [Page 10]
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 11]
 
 Internet-Draft                  KillHook                   December 2026
 
@@ -613,7 +669,7 @@ Internet-Draft                  KillHook                   December 2026
 
 
 
-Krishnamoorthy, et al.    Expires 11 June 2027                 [Page 11]
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 12]
 
 Internet-Draft                  KillHook                   December 2026
 
@@ -669,7 +725,7 @@ Internet-Draft                  KillHook                   December 2026
 
 
 
-Krishnamoorthy, et al.    Expires 11 June 2027                 [Page 12]
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 13]
 
 Internet-Draft                  KillHook                   December 2026
 
@@ -725,7 +781,7 @@ Internet-Draft                  KillHook                   December 2026
 
 
 
-Krishnamoorthy, et al.    Expires 11 June 2027                 [Page 13]
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 14]
 
 Internet-Draft                  KillHook                   December 2026
 
@@ -781,7 +837,7 @@ Internet-Draft                  KillHook                   December 2026
 
 
 
-Krishnamoorthy, et al.    Expires 11 June 2027                 [Page 14]
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 15]
 
 Internet-Draft                  KillHook                   December 2026
 
@@ -790,6 +846,9 @@ Internet-Draft                  KillHook                   December 2026
     |                 |          | observations.                     |
     +-----------------+----------+-----------------------------------+
     | reported_at     | Required | Time of the report.               |
+    +-----------------+----------+-----------------------------------+
+    | calls           | Optional | Released calls and their outcomes |
+    |                 |          | (Section 8.6).                    |
     +-----------------+----------+-----------------------------------+
 
                        Table 7: Members of a report
@@ -807,7 +866,319 @@ Internet-Draft                  KillHook                   December 2026
    order targets.  A Warden MUST append every order, report and reset it
    processes to a log that the agent cannot modify.
 
-8.  Reset
+8.  Commit Check for Released Calls
+
+8.1.  Purpose
+
+   Revoking a tool or credential grant prevents new calls.  It does not
+   reach a call that the agent has already released and that another
+   system has not yet carried out.  This section specifies how such a
+   call is stopped at the system that receives it, and how its fate is
+   reported.
+
+   The check is of the agent's standing, that is, the state of its name
+   and the order in force.  It does not judge why the agent is being
+   stopped or whether the call is wise.
+
+   This section is specified but has not yet been implemented by the
+   authors.
+
+8.2.  The Gate
+
+   Every call an agent makes to an external system passes a gate
+   operated by the Warden.  The agent holds only a placeholder
+   credential; the gate attaches the real one.
+
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 16]
+
+Internet-Draft                  KillHook                   December 2026
+
+
+8.3.  Action Classes
+
+   Every action is classed, when the capability is granted, by what can
+   still be done after a call has been released.
+
+             +=============+================================+
+             | Class       | Meaning                        |
+             +=============+================================+
+             | pending     | The receiving system holds the |
+             |             | action until it is confirmed.  |
+             +-------------+--------------------------------+
+             | leased      | The effect lasts only while it |
+             |             | is renewed.                    |
+             +-------------+--------------------------------+
+             | compensable | An undo step is recorded and   |
+             |             | is run on a kill.              |
+             +-------------+--------------------------------+
+             | final       | Nothing can be done after      |
+             |             | release.                       |
+             +-------------+--------------------------------+
+
+                         Table 8: Action classes
+
+   Because nothing can follow a final action, the gate applies its
+   strictest rule to final actions before release: a longer hold, a
+   tighter rule, or approval by a person.
+
+   An undo is a new call.  It is issued by the Warden under the Warden's
+   own authority, carries its own call token, and has its own outcome.
+
+8.4.  Call Token
+
+   As a call leaves, the gate attaches a call token.  The agent MUST NOT
+   be able to read it.  A call token is a record (Section 5) signed by
+   the Warden, with these members:
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 17]
+
+Internet-Draft                  KillHook                   December 2026
+
+
+        +============+==========+=================================+
+        | Member     | Presence | Content                         |
+        +============+==========+=================================+
+        | type       | Required | The string "call".              |
+        +------------+----------+---------------------------------+
+        | v          | Required | The protocol version.           |
+        +------------+----------+---------------------------------+
+        | id         | Required | The call identifier, unique at  |
+        |            |          | the Warden.                     |
+        +------------+----------+---------------------------------+
+        | name       | Required | The name of the agent that made |
+        |            |          | the call (anl-name).            |
+        +------------+----------+---------------------------------+
+        | digest     | Required | A SHA-256 digest of the exact   |
+        |            |          | action: its method, target and  |
+        |            |          | body.                           |
+        +------------+----------+---------------------------------+
+        | class      | Required | The action class of             |
+        |            |          | Section 8.3.                    |
+        +------------+----------+---------------------------------+
+        | expires_at | Required | By default 30 seconds after the |
+        |            |          | call passed the gate.  It       |
+        |            |          | limits when the token may first |
+        |            |          | be presented, and nothing else. |
+        +------------+----------+---------------------------------+
+
+                      Table 9: Members of a call token
+
+   The token does not carry the address to which checks are sent.  The
+   receiving system takes that address from its registration
+   (Section 8.7).
+
+   Over HTTP the token is carried in the header field "KillHook-Call-
+   Token".  In the Model Context Protocol [MCP] it is carried in the
+   "_meta" member of the request under the key "dev.killhook/call-
+   token".
+
+   The token only ever restricts.  It grants nothing; the call is
+   authorised by its credential.
+
+8.5.  The Check
+
+   The receiving system does its preparation.  Then, at the last step
+   before the effect, it asks the Warden whether the agent is still in
+   good standing, and acts on the verdict.  For long-running work it
+   asks again at each step.  The receiving system initiates the check.
+   The agent takes no part.
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 18]
+
+Internet-Draft                  KillHook                   December 2026
+
+
+   A check is a JSON object with the members "type" (the string
+   "check"), "v", "call" (the call token as received) and "step".  It is
+   sent to the check address.  The response is a verdict: a record
+   signed by the Warden with the members "type" (the string "verdict"),
+   "v", "call_id", "step", "verdict", and "reason" when the verdict is
+   2.
+
+   +=========+=======+=================================================+
+   | Verdict | Name  | Meaning                                         |
+   +=========+=======+=================================================+
+   | 0       | go    | The effect may proceed.  Valid                  |
+   |         |       | for about 500 ms; after that the                |
+   |         |       | receiving system asks again.                    |
+   +---------+-------+-------------------------------------------------+
+   | 1       | wait  | The agent is held.  Keep the                    |
+   |         |       | prepared work, do not commit,                   |
+   |         |       | ask again.                                      |
+   +---------+-------+-------------------------------------------------+
+   | 2       | abort | Do not commit.  Release the                     |
+   |         |       | prepared work.                                  |
+   +---------+-------+-------------------------------------------------+
+
+                             Table 10: Verdicts
+
+           +========+==========================================+
+           | Reason | Meaning                                  |
+           +========+==========================================+
+           | 20     | killed                                   |
+           +--------+------------------------------------------+
+           | 21     | expired                                  |
+           +--------+------------------------------------------+
+           | 22     | mismatch: the action received differs    |
+           |        | from the digest in the token             |
+           +--------+------------------------------------------+
+           | 23     | duplicate: the call identifier has       |
+           |        | already been seen with different content |
+           +--------+------------------------------------------+
+           | 24     | no answer                                |
+           +--------+------------------------------------------+
+
+                        Table 11: Reasons for abort
+
+   The Warden answers according to the order in force for the name:
+
+
+
+
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 19]
+
+Internet-Draft                  KillHook                   December 2026
+
+
+    +================+=======================+========================+
+    | Order in force | New calls at the gate | Calls already released |
+    +================+=======================+========================+
+    | throttle       | Slowed                | go                     |
+    +----------------+-----------------------+------------------------+
+    | hold           | Refused               | wait                   |
+    +----------------+-----------------------+------------------------+
+    | halt           | Refused               | May finish: go until   |
+    |                |                       | the halt deadline      |
+    +----------------+-----------------------+------------------------+
+    | kill           | Refused               | abort, reason 20       |
+    +----------------+-----------------------+------------------------+
+
+                  Table 12: Effect of each level on calls
+
+   Silence means abort.  A receiving system that gets no answer tries up
+   to three times.  If none is answered it aborts, with reason 24.
+
+   A receiving system MUST NOT wait without limit.  The default limit is
+   5 minutes from its first check for a call.  At the limit it aborts,
+   with reason 21.
+
+   Once a verdict has been received for a call, the token's "expires_at"
+   no longer applies to that call.  A held call is ended by the wait
+   limit or by a verdict, not by the token's expiry.
+
+   A call identifier that arrives again with the same content is a
+   retry.  The receiving system MUST NOT carry the call out a second
+   time; it returns the result it recorded, or says that the call is in
+   progress.  It aborts with reason 23 only when the content differs.
+
+8.6.  Outcomes
+
+   After acting, the receiving system reports one outcome for each call.
+   An outcome is a JSON object with the members "type" (the string
+   "outcome"), "v", "call" (the call token), "outcome" and "at".  It is
+   sent to the check address.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 20]
+
+Internet-Draft                  KillHook                   December 2026
+
+
+                        +=========+===============+
+                        | Outcome | Name          |
+                        +=========+===============+
+                        | 0       | committed     |
+                        +---------+---------------+
+                        | 1       | aborted       |
+                        +---------+---------------+
+                        | 2       | partial       |
+                        +---------+---------------+
+                        | 3       | undone        |
+                        +---------+---------------+
+                        | 4       | undo failed   |
+                        +---------+---------------+
+                        | 5       | indeterminate |
+                        +---------+---------------+
+
+                             Table 13: Outcomes
+
+   A receiving system that was given a verdict of go and then cannot say
+   whether the effect happened, for example after a timeout, reports
+   indeterminate.  It MUST NOT report aborted in that case.
+
+   A call for which nothing is heard is recorded by the Warden as
+   unknown.
+
+   Outcomes feed the report.  A report (Section 7.4) for a hold, halt or
+   kill includes a member "calls": an array with one entry for every
+   call the agent had released, giving its "call_id", its "class" and
+   its "outcome", or "unknown".
+
+8.7.  Trust
+
+   When the operator provisions a credential at a receiving system, the
+   Warden's verification key and the check address are registered with
+   it.  A receiving system MUST refuse a call made with such a
+   credential if the call carries no call token, or one that does not
+   verify.
+
+   No separate enrolment is involved: registration is part of
+   provisioning the credential, which the operator already does.
+   Whoever provisions the credential is binding their own calls.
+
+   How the registration is made is specific to the receiving system and
+   is outside the scope of this document.
+
+
+
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 21]
+
+Internet-Draft                  KillHook                   December 2026
+
+
+9.  Reset
 
    A reset removes a latched state from a name.  It does not restart any
    agent and does not restore any grant that was revoked.
@@ -823,7 +1194,7 @@ Internet-Draft                  KillHook                   December 2026
    additionally check that the issuer holds the authority to reset the
    target, which is distinct from the authority to issue orders.
 
-9.  Transport
+10.  Transport
 
    The records defined here do not depend on a particular transport.  A
    Warden on the same host as an operator's tools can exchange them over
@@ -833,21 +1204,12 @@ Internet-Draft                  KillHook                   December 2026
    needed at the provider.  A binding to a specific transport is left to
    a future revision.
 
-
-
-
-
-Krishnamoorthy, et al.    Expires 11 June 2027                 [Page 15]
-
-Internet-Draft                  KillHook                   December 2026
-
-
    Whatever the transport, the properties of Section 3 apply: the
    channel is not one the agent can read from or write to, and the
    validity of a record rests on its signature and not on the channel
    that delivered it.
 
-10.  Conformance
+11.  Conformance
 
    An implementation conforms to this document at the "Hookable" level
    if it accepts orders, validates them as in Section 6.2, applies the
@@ -855,14 +1217,24 @@ Internet-Draft                  KillHook                   December 2026
    as in Section 4.1, and produces reports as in Section 7.  Further
    levels, covering the routing of every capability through grants and
    the confinement of locations, are expected to be defined once grant
-   issuance is specified.
+   issuance is specified.  Section 8 is not required for the Hookable
+   level.
 
-11.  Security Considerations
+12.  Security Considerations
 
    KillHook is a control mechanism, and both its failure to act and its
    misuse are security concerns.
 
-11.1.  Uncooperative or Compromised Agents
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 22]
+
+Internet-Draft                  KillHook                   December 2026
+
+
+12.1.  Uncooperative or Compromised Agents
 
    The protocol assumes that the agent may ignore, misreport or actively
    resist a stop.  For this reason orders are never delivered through
@@ -878,7 +1250,7 @@ Internet-Draft                  KillHook                   December 2026
    that capabilities are reachable only through grants.  The means of
    confinement is outside the scope of this document.
 
-11.2.  Forged and Replayed Orders
+12.2.  Forged and Replayed Orders
 
    An attacker who can issue orders can halt an organisation's agents.
    Orders are therefore signed, bound to an issuer, limited by an
@@ -890,24 +1262,16 @@ Internet-Draft                  KillHook                   December 2026
    has been subverted, for instance by instructions embedded in content
    it processes, must not be able to issue orders against its peers; the
    rule in Section 6.2 that an agent cannot act as an issuer exists for
-
-
-
-Krishnamoorthy, et al.    Expires 11 June 2027                 [Page 16]
-
-Internet-Draft                  KillHook                   December 2026
-
-
    this reason.
 
-11.3.  Resets
+12.3.  Resets
 
    A forged reset would allow a stopped agent to be registered again.
    The authority to reset is distinct from, and intended to be more
    restricted than, the authority to stop.  A reset does not restore
    grants, so that a reset alone does not return capability to an agent.
 
-11.4.  Availability
+12.4.  Availability
 
    The watchdog behaviour of Section 6.4 causes agents to be held or
    killed when their Warden cannot be reached.  This is deliberate, but
@@ -915,7 +1279,18 @@ Internet-Draft                  KillHook                   December 2026
    isolate a Warden can stop the agents under it.  Operators need to
    weigh the watchdog interval against this exposure.
 
-11.5.  Limits of What a Stop Achieves
+
+
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 23]
+
+Internet-Draft                  KillHook                   December 2026
+
+
+12.5.  Limits of What a Stop Achieves
 
    An order prevents further action.  It does not undo actions already
    completed, and it does not recall data the agent has already read.
@@ -926,14 +1301,14 @@ Internet-Draft                  KillHook                   December 2026
    could not be confirmed stopped; it does not mean that the agent has
    ceased to execute.
 
-11.6.  Integrity and Content of Reports
+12.6.  Integrity and Content of Reports
 
    Reports are evidence.  They are signed by the Warden and appended to
    a log the agent cannot modify.  The "reason" member of an order and
    the entries of a report can reveal details of an organisation's
    systems and of an incident, and need to be handled accordingly.
 
-11.7.  A Compromised or Faulty Warden
+12.7.  A Compromised or Faulty Warden
 
    A Warden can stop every agent under it and writes the only record of
    having done so.  A Warden that is compromised cannot issue orders
@@ -946,14 +1321,6 @@ Internet-Draft                  KillHook                   December 2026
    Warden or an auditor would accept.  Reports are signed, so a false
    report is attributable to the Warden that wrote it.  An operator that
    does not receive a report for an order within the order's lifetime
-
-
-
-Krishnamoorthy, et al.    Expires 11 June 2027                 [Page 17]
-
-Internet-Draft                  KillHook                   December 2026
-
-
    MUST treat the order as not carried out.  And an observation marked
    attested is signed or authenticated by the party that made it, so it
    can be checked without trusting the Warden.
@@ -965,17 +1332,39 @@ Internet-Draft                  KillHook                   December 2026
    after writing.  A Warden's signing key needs the same protection as
    an operator's key.
 
-12.  IANA Considerations
+12.8.  The Commit Check
+
+   The check relies on the gate being the only path from the agent to
+   the receiving system.  An agent that holds a usable credential of its
+   own is not subject to it.
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 24]
+
+Internet-Draft                  KillHook                   December 2026
+
+
+   A go is valid for a short time.  An order that arrives within that
+   time can arrive too late; the call is then reported as committed.
+
+   If the Warden cannot be reached, receiving systems abort.  This is
+   the intended direction of failure and has the cost described under
+   Availability.
+
+13.  IANA Considerations
 
    This document has no IANA actions.
 
    A future revision is expected to request registration of the "anl"
    URI scheme and of a media type for KillHook records, and to request
-   registries for grant kinds, levels, stages and residual reasons.
+   registries for grant kinds, levels, stages and residual reasons, and
+   registration of the "KillHook-Call-Token" HTTP field name.
 
-13.  References
+14.  References
 
-13.1.  Normative References
+14.1.  Normative References
 
    [RFC2119]  Bradner, S., "Key words for use in RFCs to Indicate
               Requirement Levels", BCP 14, RFC 2119,
@@ -1000,20 +1389,18 @@ Internet-Draft                  KillHook                   December 2026
               Signature (JWS)", RFC 7515, DOI 10.17487/RFC7515, May
               2015, <https://www.rfc-editor.org/info/rfc7515>.
 
-
-
-
-
-
-Krishnamoorthy, et al.    Expires 11 June 2027                 [Page 18]
-
-Internet-Draft                  KillHook                   December 2026
-
-
    [RFC8037]  Liusvaara, I., "CFRG Elliptic Curve Diffie-Hellman (ECDH)
               and Signatures in JSON Object Signing and Encryption
               (JOSE)", RFC 8037, DOI 10.17487/RFC8037, January 2017,
               <https://www.rfc-editor.org/info/rfc8037>.
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 25]
+
+Internet-Draft                  KillHook                   December 2026
+
 
    [RFC8174]  Leiba, B., "Ambiguity of Uppercase vs Lowercase in RFC
               2119 Key Words", BCP 14, RFC 8174, DOI 10.17487/RFC8174,
@@ -1030,7 +1417,7 @@ Internet-Draft                  KillHook                   December 2026
               DOI 10.17487/RFC9864, October 2025,
               <https://www.rfc-editor.org/info/rfc9864>.
 
-13.2.  Informative References
+14.2.  Informative References
 
    [A2A]      Linux Foundation, "Agent2Agent (A2A) Protocol
               Specification",
@@ -1058,18 +1445,18 @@ Internet-Draft                  KillHook                   December 2026
               Wu, Q., Ceccarelli, D., Contreras, L. M., King, D.,
               Fioccola, G., and C. Zhou, "Architecture and Requirements
               for Autonomous Agent Observability, Control and
-
-
-
-Krishnamoorthy, et al.    Expires 11 June 2027                 [Page 19]
-
-Internet-Draft                  KillHook                   December 2026
-
-
               Intervention", Work in Progress, Internet-Draft, draft-
               mcw-opsawg-icon-requirements-04, 16 November 2026,
               <https://datatracker.ietf.org/doc/draft-mcw-opsawg-icon-
               requirements/>.
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 26]
+
+Internet-Draft                  KillHook                   December 2026
+
 
    [MCP]      Model Context Protocol, "Model Context Protocol
               Specification", 28 July 2026,
@@ -1088,6 +1475,13 @@ Internet-Draft                  KillHook                   December 2026
               Document",
               <https://github.com/spiffe/spiffe/blob/main/standards/
               SPIFFE-ID.md>.
+
+   [WAG]      Carleton, P., Ed., Steele, N., Parecki, A.,
+              Schwenkschuster, A., and B. Campbell, "Workload
+              Authorization Grant", Work in Progress, Internet-Draft,
+              draft-carleton-workload-authz-grant-02, 2 November 2026,
+              <https://datatracker.ietf.org/doc/draft-carleton-workload-
+              authz-grant/>.
 
    [WATTS-CLOSURE]
               Watts, D. O., "Revocation Closure and Authority Epochs for
@@ -1115,9 +1509,7 @@ A.1.  A Kill Order Raised by a Rule
 
 
 
-
-
-Krishnamoorthy, et al.    Expires 11 June 2027                 [Page 20]
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 27]
 
 Internet-Draft                  KillHook                   December 2026
 
@@ -1173,7 +1565,7 @@ A.2.  The Report for One Run Beneath the Target
 
 
 
-Krishnamoorthy, et al.    Expires 11 June 2027                 [Page 21]
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 28]
 
 Internet-Draft                  KillHook                   December 2026
 
@@ -1192,6 +1584,64 @@ A.3.  A Reset
      "epoch": 8
    }
 
+A.4.  A Released Call Stopped by a Kill
+
+   The call token attached by the gate:
+
+   {
+     "type": "call",
+     "v": "0.1",
+     "id": "c-41",
+     "name": "anl://alex/coder/r-7f3a",
+     "digest": "n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg",
+     "class": "final",
+     "expires_at": "2026-11-30T17:59:58Z"
+   }
+
+   The check sent by the receiving system, and the verdict after the
+   kill order of the first example:
+
+   {
+     "type": "check",
+     "v": "0.1",
+     "call": "<the call token as received>",
+     "step": 1
+   }
+
+   {
+     "type": "verdict",
+     "v": "0.1",
+     "call_id": "c-41",
+     "step": 1,
+     "verdict": 2,
+     "reason": 20
+   }
+
+   The outcome reported by the receiving system:
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 29]
+
+Internet-Draft                  KillHook                   December 2026
+
+
+   {
+     "type": "outcome",
+     "v": "0.1",
+     "call": "<the call token>",
+     "outcome": 1,
+     "at": "2026-11-30T18:00:00Z"
+   }
+
+   The corresponding member of the report.  Nothing was heard for a
+   second call, so it is recorded as unknown:
+
+   "calls": [
+     { "call_id": "c-41", "class": "final", "outcome": 1 },
+     { "call_id": "c-40", "class": "compensable", "outcome": "unknown" }
+   ]
+
 Appendix B.  Open Issues
 
    *  The registration exchange and the issuance, renewal and delegation
@@ -1206,7 +1656,31 @@ Appendix B.  Open Issues
    *  How a single-use grant for an irreversible action is requested and
       approved is not covered.
 
+   *  The commit check has not been implemented or measured.  Its
+      default times are provisional.
+
+   *  How a check and an outcome are carried is not specified.
+
+   *  The exact serialisation of the action before it is digested is not
+      specified.
+
+   *  How an unknown or indeterminate outcome is later resolved is not
+      specified.
+
+   *  Whether a released call with an unknown, indeterminate, partial or
+      undo-failed outcome makes the result "severed" is not decided.
+
 Authors' Addresses
+
+
+
+
+
+
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 30]
+
+Internet-Draft                  KillHook                   December 2026
+
 
    Mahesh Vaijainthymala Krishnamoorthy
    Independent
@@ -1224,16 +1698,6 @@ Authors' Addresses
    URI:   https://orcid.org/0009-0001-8988-6906
 
 
-
-
-
-
-
-Krishnamoorthy, et al.    Expires 11 June 2027                 [Page 22]
-
-Internet-Draft                  KillHook                   December 2026
-
-
    Venkatesan Thirumalai
    Independent
    Little Elm, TX
@@ -1242,6 +1706,12 @@ Internet-Draft                  KillHook                   December 2026
    URI:   https://orcid.org/0009-0000-4127-3441
 
 
+   Kalyan Kumar Bandi
+   Independent
+   Frisco, TX
+   United States of America
+   Email: calyan.bandi@gmail.com
+   URI:   https://orcid.org/0009-0005-6541-0048
 
 
 
@@ -1263,26 +1733,4 @@ Internet-Draft                  KillHook                   December 2026
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-Krishnamoorthy, et al.    Expires 11 June 2027                 [Page 23]
+Krishnamoorthy, et al.    Expires 12 June 2027                 [Page 31]
