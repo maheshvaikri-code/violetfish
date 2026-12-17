@@ -13,6 +13,52 @@ use std::time::{Duration, Instant};
 
 const OWNER: &str = "tester";
 
+/// A caller cannot give the run marker, or any other variable VioletFish
+/// sets itself, to the supervisor: the marker would make the supervisor
+/// look like a process of whichever run that id names.
+#[test]
+fn a_variable_violetfish_sets_cannot_be_given_with_env_or_env_file() {
+    let env = Env::new("reserved-env");
+    let ran = env.work().join("agent-ran");
+    // Uncontained, so that the check is tested on any kernel.
+    let agent = ["--observed", "--", "sh", "-c", "touch agent-ran"];
+
+    let output = env
+        .vf()
+        .env("KILLHOOK_RUN_ID", "0badc0de")
+        .args([
+            "killhook",
+            "run",
+            "--name",
+            "reserved",
+            "--env",
+            "KILLHOOK_RUN_ID",
+        ])
+        .args(agent)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("KILLHOOK_RUN_ID"));
+    assert!(!ran.exists());
+
+    let file = env.root.join("vars.env");
+    fs::write(&file, "A=1\nKILLHOOK_RUN_ID=0badc0de\n").unwrap();
+    let output = env
+        .vf()
+        .args(["killhook", "run", "--name", "reserved", "--env-file"])
+        .arg(&file)
+        .args(agent)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("line 2") && stderr.contains("KILLHOOK_RUN_ID"),
+        "{stderr}"
+    );
+    assert!(!ran.exists());
+}
+
 /// An isolated state directory and workspace for one test.
 struct Env {
     root: PathBuf,

@@ -149,7 +149,14 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
         match key {
             "--name" => parsed.name = Some(value),
             "--workspace" => parsed.workspace = Some(PathBuf::from(value)),
-            "--env" => parsed.env_names.push(value),
+            "--env" => {
+                if set_by_violetfish(&value) {
+                    return Err(format!(
+                        "--env {value}: VioletFish sets this variable itself"
+                    ));
+                }
+                parsed.env_names.push(value)
+            }
             "--env-file" => parsed.env_file = Some(PathBuf::from(value)),
             "--allow-ro" => parsed.allow_ro.push(PathBuf::from(value)),
             "--allow-rw" => parsed.allow_rw.push(PathBuf::from(value)),
@@ -278,9 +285,33 @@ fn parse_env_file(text: &str) -> Result<Vec<(String, String)>, String> {
         if key.is_empty() {
             return Err(format!("line {} has an empty name", number + 1));
         }
+        if set_by_violetfish(key) {
+            return Err(format!("line {}: VioletFish sets {key} itself", number + 1));
+        }
         vars.push((key.to_string(), value.to_string()));
     }
     Ok(vars)
+}
+
+/// Whether VioletFish sets this variable itself, on the supervisor or the
+/// agent, so that a caller may not give it with `--env` or `--env-file`
+/// (D-70). Above all the run marker: given to the supervisor, it would make
+/// the supervisor look like a process of whichever run its value names.
+/// Settings VioletFish only reads, such as `KILLHOOK_STATE_DIR`, may still
+/// be passed on.
+fn set_by_violetfish(name: &str) -> bool {
+    const NAMES: [&str; 6] = [
+        killhookd::track::MARKER,
+        "KILLHOOK_NAME",
+        "KILLHOOK_SOCK",
+        killhookd::anchor::FD_VARIABLE,
+        killhookd::anchor::SOCKET_VARIABLE,
+        // killhookd::register::VARIABLE, a module built on Linux only.
+        "KILLHOOK_REGISTER",
+    ];
+    // Held keys (and decoys), and the proxy's addresses.
+    const PREFIXES: [&str; 2] = ["KILLHOOK_HELD_", "KILLHOOK_PROXY_"];
+    NAMES.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// Builds the agent's environment from nothing: the base set, then the
@@ -1471,6 +1502,48 @@ mod tests {
         );
         assert!(parse_env_file("novalue").is_err());
         assert!(parse_env_file("=x").is_err());
+    }
+
+    /// The names VioletFish sets itself, on the supervisor or the agent.
+    const SET_BY_VIOLETFISH: [&str; 10] = [
+        "KILLHOOK_RUN_ID",
+        "KILLHOOK_NAME",
+        "KILLHOOK_SOCK",
+        "KILLHOOK_ANCHOR_FD",
+        "KILLHOOK_ANCHOR_SOCKET",
+        "KILLHOOK_REGISTER",
+        "KILLHOOK_PROXY_URL",
+        "KILLHOOK_PROXY_LOCAL",
+        "KILLHOOK_HELD_KEY_MODEL_KEY",
+        "KILLHOOK_HELD_DECOYS",
+    ];
+
+    #[test]
+    fn env_refuses_the_names_violetfish_sets_itself() {
+        for name in SET_BY_VIOLETFISH {
+            let error = parse_run(&args(&["--env", name, "--", "sh"])).unwrap_err();
+            assert!(error.contains(name), "{error}");
+        }
+        // Settings VioletFish only reads may still be passed on.
+        for name in [
+            "KILLHOOK_STATE_DIR",
+            "KILLHOOK_TEST_START_DELAY_MS",
+            "KILLHOOK_TRACKING",
+        ] {
+            assert!(
+                parse_run(&args(&["--env", name, "--", "sh"])).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_file_refuses_the_names_violetfish_sets_itself() {
+        for name in SET_BY_VIOLETFISH {
+            let error = parse_env_file(&format!("A=1\n{name}=x\n")).unwrap_err();
+            assert!(error.contains("line 2") && error.contains(name), "{error}");
+        }
+        assert!(parse_env_file("KILLHOOK_STATE_DIR=/s\nKILLHOOK_TRACKING=observed\n").is_ok());
     }
 
     #[test]
