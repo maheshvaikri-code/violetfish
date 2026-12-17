@@ -1,6 +1,6 @@
 # VioletFish / KillHook blueprint
 
-This is the architecture for the first three builds: scope and stop, breakers and names, and the benchmark. It implements a subset of the KillHook spec v0.1 and of `spec/draft-krishnamoorthy-killhook-00.txt`. Where it departs from either, `docs/DECISIONS.md` says so.
+This is the architecture for the first three builds: scope and stop, breakers and names, and the benchmark. It implements a subset of the KillHook spec v0.1 and of [`draft/draft-krishnamoorthy-killhook-00.txt`](https://github.com/killhook/killhook/blob/main/draft/draft-krishnamoorthy-killhook-00.txt) at [killhook/killhook](https://github.com/killhook/killhook). Where it departs from either, `docs/DECISIONS.md` says so.
 
 Items marked **verify** are design assumptions that a spike or test must confirm before they are relied on.
 
@@ -106,7 +106,7 @@ sequenceDiagram
 
 ## 5. Data model
 
-Records follow `spec/killhook.schema.json`. The first builds use a subset.
+Records follow [`schema/killhook.schema.json`](https://github.com/killhook/killhook/blob/main/schema/killhook.schema.json) at killhook/killhook. The first builds use a subset.
 
 | Record | M1 | M2 |
 | --- | --- | --- |
@@ -224,7 +224,7 @@ Cargo.toml                    workspace
 crates/killhook-proto/        records, levels, states, name syntax (no I/O)
 crates/killhookd/             daemon: socket, registry, state, supervisor, backends, proxy
 crates/violetfish/            CLI binary `violetfish` (alias `vf`)
-spec/                         schema and IETF draft
+spec/                         what the code lacks against the draft (the draft is at killhook/killhook)
 docs/                         CLI, test plan, threat model, decisions
 tests/agents/                 fake agents used by the tests and the benchmark
 ```
