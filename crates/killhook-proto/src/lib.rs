@@ -1,8 +1,8 @@
 //! KillHook protocol types shared by the daemon and the CLI.
 //!
 //! This crate does no I/O. Record shapes follow the KillHook record format at
-//! killhook/killhook commit 6124386. `spec/killhook.schema.json` is a later
-//! revision; `spec/README.md` lists what the code does not yet produce. The
+//! killhook/killhook commit 6124386. The schema there has moved on;
+//! `spec/README.md` lists what the code does not yet produce. The
 //! record structs themselves are added with the items that first need them.
 
 /// Protocol version carried in the `v` member of every record.

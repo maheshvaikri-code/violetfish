@@ -39,14 +39,14 @@ All three must pass before a change is proposed.
 | `crates/killhook-proto` | Protocol types and name syntax. No I/O, no async |
 | `crates/killhookd` | The daemon |
 | `crates/violetfish` | The CLI |
-| `spec/` | Schema and IETF draft. Treat as the source of truth for record shapes |
+| `spec/` | What the code does not yet do against the specification. The schema and IETF draft are at [killhook/killhook](https://github.com/killhook/killhook): read them there, at its latest commit, and treat them as the source of truth for record shapes |
 | `tests/agents/` | Fake agents for tests |
 
 ## Conventions
 
 - Rust 2021 edition, stable toolchain.
 - Errors carry enough context to act on. No `unwrap` outside tests.
-- Record field names match `spec/killhook.schema.json` exactly.
+- Record field names match [`schema/killhook.schema.json`](https://github.com/killhook/killhook/blob/main/schema/killhook.schema.json) at killhook/killhook exactly.
 - Platform-specific code lives behind a module boundary, one module per platform or backend.
 - Public behaviour is described in `docs/CLI.md` in the same change that adds it.
 
