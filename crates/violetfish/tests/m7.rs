@@ -151,15 +151,6 @@ fn an_agent_does_not_outlive_a_supervisor_killed_with_sigkill() {
         .and_then(|run| run.record["supervisor_pid"].as_i64())
         .expect("the run records its supervisor") as i32;
 
-    // On macOS the anchor knows only the processes on the list the
-    // supervisor last sent it, every 50 ms (docs/STATUS.md, known gap "macOS:
-    // processes started in the last polling interval"). Status reads the
-    // processes live, so without a wait the supervisor can die before the
-    // anchor has any list. Four intervals let the list arrive, so the test
-    // asserts what is claimed. This does not close the gap.
-    #[cfg(target_os = "macos")]
-    sleep(Duration::from_millis(4 * 50));
-
     // The supervisor dies without any chance to clean up.
     assert!(kill("-KILL", supervisor), "could not kill the supervisor");
 
@@ -217,6 +208,92 @@ fn an_agent_does_not_outlive_a_supervisor_killed_with_sigkill() {
         .map(|record| record["type"].as_str().unwrap_or("").to_string())
         .collect::<Vec<_>>();
     assert_eq!(by_rule, ["order", "report"], "{audit}");
+}
+
+/// Item R: a process the supervisor never listed is found by the anchor too.
+/// The supervisor is stopped, so it can send the anchor no further list;
+/// the agent then starts a process in a new session, which leaves the tree;
+/// then the supervisor is killed. The anchor must find that process by the
+/// run's marker at the moment it acts. Its report must also list nothing as
+/// residual that is not a process of the run.
+#[test]
+fn r1_a_process_born_after_the_last_list_does_not_outlive_a_lost_supervisor() {
+    let mut env = Env::new("late");
+    let work = env.root.join("work");
+    // Perl starts the session on both systems; the process writes its id
+    // only once it is in the new session.
+    fs::write(
+        work.join("late.sh"),
+        "sleep 301 &\n\
+         while [ ! -e go ]; do sleep 0.05; done\n\
+         perl -e 'use POSIX; exit if fork; POSIX::setsid(); \
+         open my $f, q(>), q(late.tmp) or die; print $f $$; close $f; \
+         rename q(late.tmp), q(late.pid); exec q(sleep), 304'\n\
+         sleep 303\n",
+    )
+    .unwrap();
+    let child = env
+        .vf()
+        .args(["killhook", "run", "--name", "late", "--", "sh", "late.sh"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    env.started.push(child);
+    let name = wait_until("the agent's processes", Duration::from_secs(10), || {
+        let run = env.status()["runs"].as_array()?.first()?.clone();
+        (run["pids"].as_array()?.len() >= 2).then(|| run["name"].as_str().unwrap().to_string())
+    });
+    let supervisor = client::list_runs(&env.paths())
+        .unwrap()
+        .into_iter()
+        .find(|run| run.name == name)
+        .and_then(|run| run.record["supervisor_pid"].as_i64())
+        .expect("the run records its supervisor") as i32;
+
+    // From here the supervisor sends the anchor nothing.
+    assert!(kill("-STOP", supervisor), "could not stop the supervisor");
+    fs::write(work.join("go"), "").unwrap();
+    let late: i32 = wait_until("the late process", Duration::from_secs(10), || {
+        fs::read_to_string(work.join("late.pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    });
+    assert!(kill("-KILL", supervisor), "could not kill the supervisor");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while alive(late) && Instant::now() < deadline {
+        sleep(Duration::from_millis(100));
+    }
+    let survived = alive(late);
+    if survived {
+        // Cleaned up, so a failure leaves nothing behind.
+        kill("-KILL", late);
+    }
+    assert!(
+        !survived,
+        "a process started after the supervisor's last list outlived it"
+    );
+
+    // The loss is on record, and nothing is residual: every process the
+    // anchor counted was one of the run's and was stopped.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let report = loop {
+        let audit = fs::read_to_string(env.root.join("state/audit.jsonl")).unwrap_or_default();
+        let report = audit
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|record| record["type"] == "report" && record["result"] == "severed");
+        if report.is_some() || Instant::now() >= deadline {
+            break report;
+        }
+        sleep(Duration::from_millis(100));
+    };
+    let report = report.expect("no report of the loss");
+    assert_eq!(report["residual"], Value::Array(Vec::new()), "{report}");
 }
 
 /// S1: the report of a lost supervisor, written by the anchor, carries an

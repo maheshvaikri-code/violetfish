@@ -12,9 +12,11 @@
 //!
 //! On Linux both processes hold the subreaper role. The supervisor's comes
 //! first, so orphans go to it while it lives; they fall to the anchor only
-//! when the supervisor is gone. Elsewhere the anchor relies on the tracked
-//! list, and kills a process only if its start time still matches, so a
-//! reused process id is never killed.
+//! when the supervisor is gone. Elsewhere the anchor uses the tracked list,
+//! and kills a listed process only if its start time still matches, so a
+//! reused process id is never killed; and, at the moment it acts, it finds
+//! every process whose environment holds the run's marker, which finds a
+//! process started after the last list (D-71).
 //!
 //! The supervisor is not restarted: a new one could not recover the agent's
 //! processes.
@@ -348,15 +350,35 @@ fn run_beneath(mut command: Command, run: &Run) -> io::Result<i32> {
     Ok(5)
 }
 
-/// The processes still to be stopped: everything beneath this process
-/// (on Linux, where they come to it), and every tracked process whose start
-/// time still matches.
-fn remaining(members: &BTreeMap<i32, String>) -> Vec<Proc> {
+/// The processes still to be stopped (D-71): every tracked process whose
+/// start time still matches, and
+///
+/// * on Linux, everything beneath this process, where the run's processes
+///   come when the supervisor is gone, because this process holds the
+///   subreaper role;
+/// * elsewhere, every process whose environment holds this run's marker,
+///   found at the moment the anchor acts, so that a process started after
+///   the supervisor's last list is found too. Orphans go to the system
+///   there, so what is beneath this process is only its own helpers, such
+///   as the `ps` that read the table, and is never counted.
+///
+/// The marker is matched in the environment only, never in arguments, and
+/// never on this process or its parents.
+fn remaining(members: &BTreeMap<i32, String>, run_id: &str) -> Vec<Proc> {
     let me = std::process::id() as i32;
-    let mut found: Vec<Proc> = procs::descendants_in(&procs::snapshot(), me)
-        .into_iter()
-        .filter(Proc::is_live)
-        .collect();
+    let table = procs::snapshot();
+    let mut found: Vec<Proc> = if cfg!(target_os = "linux") {
+        procs::descendants_in(&table, me)
+            .into_iter()
+            .filter(Proc::is_live)
+            .collect()
+    } else {
+        let above = procs::ancestors_in(&table, me);
+        procs::marked_in_environment(&table, crate::track::MARKER, run_id)
+            .into_iter()
+            .filter(|proc| proc.pid != me && proc.ppid != me && !above.contains(&proc.pid))
+            .collect()
+    };
     if !members.is_empty() {
         for (proc, start) in procs::snapshot_with_start() {
             let tracked = members.get(&proc.pid) == Some(&start);
@@ -425,7 +447,7 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
         if !stop {
             break Vec::new();
         }
-        let live = remaining(members);
+        let live = remaining(members, run.run_id);
         if live.is_empty() || Instant::now() >= deadline {
             break live;
         }
