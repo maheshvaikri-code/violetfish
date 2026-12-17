@@ -182,6 +182,101 @@ pub fn env_value(pid: i32, key: &str) -> Option<String> {
         .find_map(|word| word.strip_prefix(&prefix).map(str::to_string))
 }
 
+/// Picks the environment out of what `sysctl(KERN_PROCARGS2)` gives on
+/// macOS: the argument count, the executable's path, padding, the
+/// arguments, then the environment, which ends at an empty string.
+pub fn parse_procargs2(buffer: &[u8]) -> Option<Vec<String>> {
+    let argc = i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?);
+    let mut rest = &buffer[4..];
+    // The executable's path, then the padding after it.
+    rest = &rest[rest.iter().position(|byte| *byte == 0)?..];
+    rest = &rest[rest.iter().position(|byte| *byte != 0)?..];
+    for _ in 0..argc {
+        rest = &rest[rest.iter().position(|byte| *byte == 0)? + 1..];
+    }
+    Some(
+        rest.split(|byte| *byte == 0)
+            .take_while(|entry| !entry.is_empty())
+            .map(|entry| String::from_utf8_lossy(entry).into_owned())
+            .collect(),
+    )
+}
+
+/// The environment `pid` was started with, apart from its arguments. Only
+/// the user's own processes can be read.
+#[cfg(target_os = "linux")]
+pub fn environment(pid: i32) -> Option<Vec<String>> {
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    Some(
+        environ
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| String::from_utf8_lossy(entry).into_owned())
+            .collect(),
+    )
+}
+
+/// The environment `pid` was started with, apart from its arguments. Only
+/// the user's own processes can be read.
+#[cfg(target_os = "macos")]
+pub fn environment(pid: i32) -> Option<Vec<String>> {
+    let mut argmax: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let mut name = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    // SAFETY: the name has two entries, and the output is one integer of
+    // the size given.
+    let read = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            2,
+            (&mut argmax as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; usize::try_from(argmax).ok()?];
+    let mut size = buffer.len();
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    // SAFETY: the name has three entries, and the output buffer has the
+    // size given, which the call lowers to what it wrote.
+    let read = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    buffer.truncate(size);
+    parse_procargs2(&buffer)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn environment(_pid: i32) -> Option<Vec<String>> {
+    None
+}
+
+/// The live processes in `table` whose environment, not their arguments,
+/// holds `KEY=value` exactly. Only the user's own processes can be read.
+pub fn marked_in_environment(table: &[Proc], key: &str, value: &str) -> Vec<Proc> {
+    let entry = format!("{key}={value}");
+    table
+        .iter()
+        .filter(|proc| proc.is_live())
+        .filter(|proc| environment(proc.pid).is_some_and(|env| env.contains(&entry)))
+        .copied()
+        .collect()
+}
+
 /// The chain of parents above `pid`, nearest first, read without taking the
 /// whole process table where the system allows it: on Linux from the stat
 /// file of each process in the chain.
@@ -361,6 +456,53 @@ mod tests {
         assert_eq!(env_value(child.id() as i32, "KH_ENV_ABSENT"), None);
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn procargs2_gives_the_environment_and_not_the_arguments() {
+        let mut buffer = 2i32.to_ne_bytes().to_vec();
+        buffer.extend_from_slice(b"/bin/sleep\0\0\0\0sleep\0K=argument\0K=v\0HOME=/h\0\0apple=x\0");
+        assert_eq!(parse_procargs2(&buffer).unwrap(), ["K=v", "HOME=/h"]);
+        // Cut short anywhere, it gives nothing rather than a wrong list.
+        assert!(parse_procargs2(&buffer[..3]).is_none());
+        assert!(parse_procargs2(&buffer[..12]).is_none());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn a_marker_is_found_in_the_environment_and_never_in_the_arguments() {
+        let value = format!("r{}", std::process::id());
+        let entry = format!("PROCS_TEST_MARK={value}");
+        let mut marked = std::process::Command::new("sleep")
+            .arg("30")
+            .env("PROCS_TEST_MARK", &value)
+            .spawn()
+            .unwrap();
+        // Only names the marker among its arguments.
+        let mut named = std::process::Command::new("sh")
+            .args(["-c", "sleep 30; true", &entry])
+            .env_remove("PROCS_TEST_MARK")
+            .spawn()
+            .unwrap();
+        let ours = [marked.id() as i32, named.id() as i32];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let found = loop {
+            let table: Vec<Proc> = snapshot()
+                .into_iter()
+                .filter(|proc| ours.contains(&proc.pid))
+                .collect();
+            let found = marked_in_environment(&table, "PROCS_TEST_MARK", &value);
+            if !found.is_empty() || std::time::Instant::now() >= deadline {
+                break found;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        for child in [&mut marked, &mut named] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let pids: Vec<i32> = found.iter().map(|proc| proc.pid).collect();
+        assert_eq!(pids, [ours[0]]);
     }
 
     #[test]
