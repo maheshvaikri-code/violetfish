@@ -56,6 +56,7 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | IN-15a | Any order | Exactly one report line appended to the audit log |
 | IN-15b | Hold and reset a run twenty times, by an operator (`m2.rs`) and by the budget breaker (`m3.rs`), while four threads read its state from the run's record | Every thread that sees the run held finds the hold's report already in the audit log (D-61) |
 | S1 | Hold, reset and kill a run (`m2.rs`); a loop breaker's hold (`m3.rs`); a supervisor killed with SIGKILL (`m7.rs`); in each tracking mode | Every report has an `id` of its own, at most 128 characters, unlike any other record's in the audit log; `report --json` prints it. A unit test in `names.rs` draws 1,000 ids: each is `rpt-` and 32 hexadecimal digits, and all differ |
+| S2 | Hold, reset and kill a run (`m2.rs`); a loop breaker's hold (`m3.rs`); a supervisor killed with SIGKILL (`m7.rs`); in each tracking mode | Every report item has `basis` `direct`, and `window_ms` 2000 for a hold and 5000 for a kill, the anchor's included |
 | IN-15c | Kill two runs, one order each; `report <first id>`, `report` with no id, `report` with an id that has no report | The first order's report only; the second's; exit status 1 naming the id, nothing on standard output |
 | IN-33a | Run `children.sh` (two named children), kill the run name | Every process of both children is gone; one report, for the run |
 | IN-33b | Kill one child's name | That child's processes are gone; the other child and the run are untouched; the report names the child |

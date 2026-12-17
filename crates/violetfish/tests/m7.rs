@@ -278,6 +278,66 @@ fn s1_a_lost_supervisors_report_carries_an_id_of_its_own() {
     assert!(!id.is_empty() && id.len() <= 128, "{id}");
     assert_ne!(report["id"], order["id"]);
 }
+
+/// S2: the anchor reports each process it stopped as observed directly,
+/// with its kill window.
+#[test]
+fn s2_a_lost_supervisors_report_gives_each_items_basis_and_window() {
+    let mut env = Env::new("lostbasis");
+    let child = env
+        .vf()
+        .args([
+            "killhook",
+            "run",
+            "--name",
+            "lostbasis",
+            "--",
+            "sleep",
+            "305",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    env.started.push(child);
+    let (name, pids) = wait_until("the agent's process", Duration::from_secs(10), || {
+        let run = env.status()["runs"].as_array()?.first()?.clone();
+        let pids: Vec<i32> = run["pids"]
+            .as_array()?
+            .iter()
+            .filter_map(|pid| pid.as_i64().map(|pid| pid as i32))
+            .collect();
+        (!pids.is_empty()).then(|| (run["name"].as_str().unwrap().to_string(), pids))
+    });
+    let supervisor = client::list_runs(&env.paths())
+        .unwrap()
+        .into_iter()
+        .find(|run| run.name == name)
+        .and_then(|run| run.record["supervisor_pid"].as_i64())
+        .expect("the run records its supervisor") as i32;
+    assert!(kill("-KILL", supervisor), "could not kill the supervisor");
+
+    let report = wait_until("the report of the loss", Duration::from_secs(10), || {
+        let audit = fs::read_to_string(env.root.join("state/audit.jsonl")).ok()?;
+        audit
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|r| r["type"] == "report" && r["result"] == "severed")
+    });
+    // This test is about the record; the agent's fate is the SIGKILL test's.
+    for pid in &pids {
+        if alive(*pid) {
+            kill("-KILL", *pid);
+        }
+    }
+    let items = report["items"].as_array().unwrap();
+    assert!(!items.is_empty(), "{report}");
+    for item in items {
+        assert_eq!(item["basis"], "direct", "{report}");
+        assert_eq!(item["window_ms"], 5000, "{report}");
+    }
+}
 // ---- `vf killhook run` stays above the supervisor: nothing else changes ----
 
 /// Starts `vf killhook run` in a process group of its own, as a shell would

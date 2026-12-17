@@ -442,6 +442,8 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
         reap();
     };
     reap();
+    // Each item is the anchor's own observation, "direct" (draft Section
+    // 7.2), made within its kill window.
     let item = |pid: i32, stage: &str| {
         json!({
             "item": "location",
@@ -449,6 +451,8 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
             "kind": "process",
             "stage": stage,
             "at": now_rfc3339(),
+            "basis": "direct",
+            "window_ms": KILL_WINDOW.as_millis() as u64,
         })
     };
     let mut items: Vec<Value> = stopped
@@ -467,7 +471,20 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
             "name": run.name,
             "issued_by": { "type": "rule", "id": RULE },
             "items": items,
-            "residual": left.iter().map(|p| item(p.pid, "residual")).collect::<Vec<_>>(),
+            // As before item S2; their shape is S3's (the schema wants
+            // `last_state` and `why`, and neither `stage` nor `basis`).
+            "residual": left
+                .iter()
+                .map(|p| {
+                    json!({
+                        "item": "location",
+                        "ref": format!("pid:{}", p.pid),
+                        "kind": "process",
+                        "stage": "residual",
+                        "at": now_rfc3339(),
+                    })
+                })
+                .collect::<Vec<_>>(),
             // Never "killed": without the supervisor nothing can confirm it.
             "result": "severed",
             "reported_by": format!(

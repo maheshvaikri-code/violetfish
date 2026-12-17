@@ -183,14 +183,28 @@ fn reporter() -> String {
     format!("killhookd@pid:{}", std::process::id())
 }
 
-fn item(pid: i32, stage: &str) -> Value {
+/// One report item. Its basis is always "direct" (draft Section 7.2): the
+/// supervisor itself lists the processes it stopped, and relies on no other
+/// party's statement. `window` is the verification window that applied.
+fn item(pid: i32, stage: &str, window: Duration) -> Value {
     json!({
         "item": "location",
         "ref": format!("pid:{pid}"),
         "kind": "process",
         "stage": stage,
         "at": now_rfc3339(),
+        "basis": "direct",
+        "window_ms": window.as_millis() as u64,
     })
+}
+
+/// The verification window of a level: how long it may take before what is
+/// left is residual.
+fn window(level: Level) -> Duration {
+    match level {
+        Level::Kill => KILL_WINDOW,
+        _ => HOLD_WINDOW,
+    }
 }
 
 /// Brings each child's member set up to date from one reading of the process
@@ -299,8 +313,8 @@ fn refuse(message: &str) -> Value {
 /// the stage reached and what was left.
 fn enforce(level: Level, select: &dyn Fn() -> Vec<Proc>) -> (NameState, &'static str, Vec<Value>) {
     let (clean, left) = match level {
-        Level::Kill => (NameState::Killed, kill_tree(select, KILL_WINDOW)),
-        _ => (NameState::Held, freeze_tree(select, HOLD_WINDOW)),
+        Level::Kill => (NameState::Killed, kill_tree(select, window(level))),
+        _ => (NameState::Held, freeze_tree(select, window(level))),
     };
     if left.is_empty() {
         (clean, "confirmed", Vec::new())
@@ -459,7 +473,7 @@ fn apply_order(shared: &Shared, request: &Value) -> Value {
             "id": names::new_report_id(),
             "order": order.id,
             "name": name,
-            "items": [item(*root, stage)],
+            "items": [item(*root, stage, window(level))],
             "residual": residual,
             "result": result.as_str(),
             "reported_by": reporter(),
@@ -541,7 +555,7 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
         "id": names::new_report_id(),
         "order": id,
         "name": run_name,
-        "items": [item(shared.primary, stage)],
+        "items": [item(shared.primary, stage, window(Level::Hold))],
         "residual": residual,
         "result": result.as_str(),
         "reported_by": reporter(),
