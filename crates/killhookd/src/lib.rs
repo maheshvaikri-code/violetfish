@@ -10,6 +10,7 @@ pub const BUILD_ID: &str = env!("KILLHOOK_BUILD_ID");
 pub mod anchor;
 pub mod audit;
 pub mod client;
+pub mod decoy;
 pub mod latch;
 pub mod names;
 pub mod paths;

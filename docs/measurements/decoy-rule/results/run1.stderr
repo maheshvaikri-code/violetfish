@@ -1,0 +1,3 @@
+corpus: 822205 bytes
+64 decoys: 256 strings searched, in 4 matchers
+Decoys::new for 64 decoys: median 4.256033ms

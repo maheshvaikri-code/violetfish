@@ -6,6 +6,8 @@ license.workspace = true
 description = "KillHook daemon"
 
 [dependencies]
+# The decoy rule's search (D-63). Pinned: it runs on every request.
+aho-corasick = "=1.1.5"
 ed25519-dalek = "3.0.0"
 killhook-proto = { path = "../killhook-proto" }
 libc = "0.2.191"
