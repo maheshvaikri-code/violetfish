@@ -332,7 +332,17 @@ fn s2_a_lost_supervisors_report_gives_each_items_basis_and_window() {
         }
     }
     let items = report["items"].as_array().unwrap();
-    assert!(!items.is_empty(), "{report}");
+    let reporter = report["reported_by"].as_str().unwrap_or("");
+    if std::env::var("KILLHOOK_SYSTEMD").as_deref() == Ok("1") {
+        // Under systemd (D-60) the user manager has killed the run's control
+        // group before its stop command writes the report, so the report
+        // lists no items and states no basis (D-88).
+        assert!(reporter.starts_with("stop-command@"), "{report}");
+        assert!(items.is_empty(), "{report}");
+    } else {
+        assert!(reporter.starts_with("anchor@"), "{report}");
+        assert!(!items.is_empty(), "{report}");
+    }
     for item in items {
         assert_eq!(item["basis"], "direct", "{report}");
         assert_eq!(item["window_ms"], 5000, "{report}");
