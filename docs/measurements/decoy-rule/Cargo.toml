@@ -1,0 +1,18 @@
+[package]
+name = "p-rule-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# The decoy rule as built, the code the proxy runs on every request.
+killhookd = { path = "../../../crates/killhookd" }
+serde_json = "=1.0.154"
+# Only to build the image body, as in ../decoy-scan.
+base64 = "0.23"
+
+[profile.release]
+debug = false
+
+# Not part of the VioletFish workspace.
+[workspace]

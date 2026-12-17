@@ -36,7 +36,7 @@ Usage:
                           [--allow-ro <path>]... [--allow-rw <path>]...
                           [--observed] [--allow-unix-sockets]
                           [--allow-port <n>]... [--allow-all-ports]
-                          [--key-env <NAME>]...
+                          [--key-env <NAME>]... [--decoys <file>]
                           [--proxy] [--budget <n>calls|<n>tok|<amount>usd]
                           [--prices <file>] [--loop-limit <n>|off]
                           [--upstream <name>=<url>]...
@@ -100,6 +100,8 @@ struct RunArgs {
     allow_all_ports: bool,
     /// Variables whose values the proxy holds instead of the agent.
     key_env: Vec<String>,
+    /// The operator's file of decoy strings, if the decoy rule is on.
+    decoys: Option<PathBuf>,
     /// Arguments for the supervisor's model proxy. Empty means no proxy.
     proxy_args: Vec<String>,
     command: Vec<String>,
@@ -162,6 +164,13 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                     return Err(format!("--key-env {value} is given twice"));
                 }
                 parsed.key_env.push(value);
+                proxy = true;
+            }
+            "--decoys" => {
+                if parsed.decoys.is_some() {
+                    return Err("--decoys is given twice".to_string());
+                }
+                parsed.decoys = Some(PathBuf::from(value));
                 proxy = true;
             }
             "--allow-port" => parsed
@@ -245,6 +254,10 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             parsed
                 .proxy_args
                 .extend(["--key-env".to_string(), name.clone()]);
+        }
+        // The strings go in the supervisor's environment, not here.
+        if parsed.decoys.is_some() {
+            parsed.proxy_args.push("--decoys".to_string());
         }
     }
     Ok(parsed)
@@ -538,6 +551,42 @@ fn run(args: &[String]) -> Result<u8, Failure> {
             killhookd::proxy::placeholder(name, parsed.key_env.len()),
         );
         env.insert(killhookd::proxy::held_variable(name), key.clone());
+    }
+    // Decoys go to the supervisor as a held key does, in its environment.
+    // The rule is refused where it would see nothing, or where the agent
+    // could read the list (D-65, D-66, D-67, D-68).
+    if let Some(list) = &parsed.decoys {
+        if parsed.key_env.is_empty() {
+            return Err(failed(
+                "--decoys needs --key-env: without a held key the agent can call the provider directly, where the rule sees nothing",
+            ));
+        }
+        let Some((scope, _)) = &file_scope else {
+            return Err(failed("--decoys needs a contained run"));
+        };
+        let path = list
+            .canonicalize()
+            .map_err(|e| failed(format!("decoy file {}: {e}", list.display())))?;
+        if let Some(allowed) = scope.exposes(&path) {
+            return Err(failed(format!(
+                "refused: the decoy file {} is under {}, which the agent may read. Keep it outside the workspace and every path the agent is allowed",
+                path.display(),
+                allowed.display()
+            )));
+        }
+        let metadata = std::fs::metadata(&path)
+            .map_err(|e| failed(format!("decoy file {}: {e}", path.display())))?;
+        if std::os::unix::fs::MetadataExt::nlink(&metadata) > 1 {
+            return Err(failed(format!(
+                "refused: the decoy file {} has more than one name, and another could be where the agent may read it. Keep a single copy",
+                path.display()
+            )));
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| failed(format!("decoy file {}: {e}", path.display())))?;
+        let decoys = killhookd::decoy::parse(&text)
+            .map_err(|e| failed(format!("decoy file {}: {e}", path.display())))?;
+        env.insert(killhookd::decoy::VARIABLE.to_string(), decoys.join("\n"));
     }
     // What a process of the run needs to register a child agent.
     env.insert("KILLHOOK_NAME".to_string(), name.clone());
@@ -1332,6 +1381,28 @@ mod tests {
         }
         assert!(parse_run(&args(&["--key-env", "K", "--key-env", "K", "--", "sh"])).is_err());
         assert!(parse_run(&args(&["--key-env", "K", "--observed", "--", "sh"])).is_err());
+    }
+
+    #[test]
+    fn decoys_parse_and_turn_the_proxy_on_without_naming_the_file_to_the_supervisor() {
+        let parsed = parse_run(&args(&[
+            "--key-env",
+            "K",
+            "--decoys",
+            "/somewhere/list",
+            "--",
+            "sh",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.decoys, Some(PathBuf::from("/somewhere/list")));
+        // The strings go to the supervisor in its environment; its command
+        // line says only that the rule is on.
+        assert_eq!(
+            parsed.proxy_args,
+            ["--proxy", "--loop-limit", "3", "--key-env", "K", "--decoys"]
+        );
+        assert!(parse_run(&args(&["--decoys", "--", "sh"])).is_err());
+        assert!(parse_run(&args(&["--decoys", "a", "--decoys", "b", "--", "sh"])).is_err());
     }
 
     #[test]
