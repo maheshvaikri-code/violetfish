@@ -16,8 +16,8 @@ Starts `<command>` under `killhookd` and prints the run's name.
 | --- | --- | --- |
 | `--name <label>` | Agent label used in the run's name | Base name of the command |
 | `--workspace <dir>` | The folder the agent may see and write | Current directory |
-| `--env <NAME>` | Pass this variable from the caller. Repeatable | None |
-| `--env-file <file>` | Pass the variables in this file | None |
+| `--env <NAME>` | Pass this variable from the caller. Repeatable. Not a variable VioletFish sets itself (see below) | None |
+| `--env-file <file>` | Pass the variables in this file. Not a variable VioletFish sets itself | None |
 | `--allow-ro <path>` | Let the agent read and execute this path. Repeatable | None |
 | `--allow-rw <path>` | Let the agent read and write this path. Repeatable | None |
 | `--observed` | Run without file scope or signal scope. Printed as a warning and recorded in reports | Off |
@@ -68,6 +68,8 @@ What each process of a run holds in its environment, on Linux in the default mod
 | The agent, and every process it starts | The supervisor's, without `KILLHOOK_ANCHOR_FD`, any `KILLHOOK_HELD_KEY_` variable or `KILLHOOK_HELD_DECOYS`; with the run marker `KILLHOOK_RUN_ID`, the proxy's addresses when it is on (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `KILLHOOK_PROXY_URL` and one `KILLHOOK_PROXY_<NAME>` for each added upstream), and `KILLHOOK_REGISTER` in a contained run |
 
 The variables given with `--env` and `--env-file` are therefore in the supervisor's environment as well as the agent's. They are the agent's own, so this gives no process access to anything it could not already read in the agent's environment.
+
+`run` refuses to pass on a variable VioletFish sets itself: `KILLHOOK_RUN_ID`, `KILLHOOK_NAME`, `KILLHOOK_SOCK`, `KILLHOOK_ANCHOR_FD`, `KILLHOOK_ANCHOR_SOCKET`, `KILLHOOK_REGISTER`, and any name starting `KILLHOOK_HELD_` or `KILLHOOK_PROXY_` (D-70). `--env` with one exits with status 2; an `--env-file` line with one exits with status 1, naming the line. Above all the run marker: in the supervisor's environment it would make the supervisor look like a process of whichever run it names. Settings VioletFish only reads, such as `KILLHOOK_STATE_DIR`, may still be passed on.
 
 The key the proxy holds never appears in the agent's environment or in that of any process the agent starts: they have only the placeholder. IN-54a (`in54a_the_proxy_holds_the_key_and_the_agent_never_sees_it` in `crates/violetfish/tests/m3.rs`) checks this from outside the sandbox, in the environments the kernel holds for the agent and for a process it started, and checks that the agent cannot read its supervisor's environment. A contained agent cannot read the supervisor's memory either (probe P22). Programs running as you outside the run can read the supervisor's environment, key included, as they can read `vf`'s; your own account is outside the threat model (D-54).
 

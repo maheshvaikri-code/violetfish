@@ -309,6 +309,7 @@ The agent held its own API key, so it could call the provider directly and skip 
 - **Where the key is.** Only in the supervisor's environment and memory. A contained agent cannot read either: Landlock refuses `/proc/<supervisor>/environ`, `mem` and `maps`, and `process_vm_readv` (probe P22). Other programs running as the user outside the sandbox can read the supervisor's environment, like the operator key file; the user's own account is outside the threat model. The key is never written to the audit log, the run record or `status`, and its debug form prints `<held>`.
 - **The supervisor holds the agent's variables too** (item Q3, 12 December 2026). The variables given with `--env` and `--env-file` are in the supervisor's environment as well as the agent's, which a program running as the user outside the run can see. Recorded as documented behaviour, not a defect: they are the agent's own. `docs/CLI.md` lists what each process of a run holds, and warns that finding a run's processes by one of these variables also finds the supervisor.
 - **Tested** by `in54a` to `in54d` in `m3.rs`, all of which failed before the change, three unit tests in `proxy.rs`, one in the command, and probe P22.
+- **Names VioletFish sets are refused in `--env` and `--env-file`** (D-70, 15 December 2026; `docs/CLI.md`). Full check on Aroora, 17 December 2026 (Ubuntu 26.04.1, kernel 7.0.0-48-generic): fmt and clippy clean, 158 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, probes with `--with-sudo` 66 passed and 0 failed.
 
 Known limits:
 
