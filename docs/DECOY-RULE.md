@@ -6,11 +6,13 @@ The rule as sketched: the operator gives the run a file of decoy strings. When o
 
 The source is Anthropic's Frontier Red Team, "Containing AI agents with honeytokens" (3 December 2026), and its reference implementation, [`anthropics/honeytokens`](https://github.com/anthropics/honeytokens). There, a server receives each inference request's transcript through Anthropic's inference hooks and denies the request if it holds a token.
 
+**Decided.** The owner accepted the recommendations on 13 December 2026, with a cap of 64 decoys and one more condition: the decoy file must be out of the agent's reach. They are recorded as D-63 to D-68, and the choices made in building the rule as D-69. The rule is described in `docs/CLI.md`, under "Decoy strings". The measurement of 64 decoys with every check on (D-67) was taken on Aroora on 17 December 2026, with the rule as built: see "64 decoys, the rule as built" at the end of section 1.
+
 ## Summary
 
 | Question | Answer in short |
 | --- | --- |
-| Cost of scanning large bodies | Small next to what the proxy already does. On Aroora, 16 decoys over a 67 MiB body took 26 ms with every check below, against 79 ms for the JSON parse the proxy already does |
+| Cost of scanning large bodies | Small next to what the proxy already does. On Aroora, 16 decoys over a 67 MiB body took 26 ms with every check below, against 79 ms for the JSON parse the proxy already does. With the rule as built and 64 decoys, the cap, every check of that body took 114 ms, about as long as that day's parse (106 ms) |
 | A string split across chunks | Not a problem today: the proxy reads the whole request body, chunked or not, before it forwards anything, so the scan sees it whole |
 | Encoded content | JSON escapes: scan the parsed strings as well as the raw body. Base64: also search for each token's base64 forms, which catches a decoy file sent as an image or document block. Compressed request bodies: refuse them while the rule is on. Anything the agent or the model encodes deliberately is out of scope |
 | Surfacing a subagent's refusal to its parent | Not needed: the order holds the whole run, parent and children, not one model call. A run that is reset is held again at its next call, because its history still carries the decoy |
@@ -71,6 +73,40 @@ Recommendation, for the owner to decide: add `aho-corasick`, with `MatchKind::Le
 **Nothing is logged.** The proxy has no logging at all (no `println!`, `eprintln!` or file writes in `proxy.rs`). A request body leaves the proxy only toward the provider; what goes back to the agent on an error is a fixed message, or the error of the connection to the provider, never the body. The errors themselves are dropped, not printed (`let _ = serve(...)`). One refusal does repeat part of the request to the agent: an unknown route gets `no upstream is configured for` the path's first segment. So the rule must scan the request line before routing. The benchmark prints only sizes, timings and true/false results of its checks, never a token or a body. The rule must keep it so: the refusal, the order, the report and the audit log name the rule, never the string.
 
 **What this does not measure.** These figures are for the scan alone, not the time through the proxy end to end. A model call takes seconds; the slowest scan above is 0.4 s: 256 decoys in a single matcher over the 67 MiB body, a setting the recommendation avoids. With the recommended settings and 16 decoys, every check of that body takes 26 ms. The machine also runs other work, so single figures vary by about 1% between the three runs (the median difference between the fastest and slowest of the three), and at most 6%.
+
+### 64 decoys, the rule as built (D-67)
+
+Measured on 17 December 2026, after the rule was built, as D-67 asks before its code merges. The figures above are from a prototype; these time `killhookd::decoy::Decoys`, the code the proxy runs on every request, with 64 decoys, the most a run may hold. "Every check" is what the proxy does to a request whose body is not compressed: the request line and headers, the target, the raw body, and every string of the parsed body, each for the decoys and their base64 forms. A clean request takes every check; a request with a decoy stops at the first match, so it costs less.
+
+**How.** Same machine, Rust and governor as above; Ubuntu 26.04.1, kernel 7.0.0-48. The program ran on the host three times, from 17:20 to 17:21 UTC, after the AgentOutlaw table run had finished. The host's own work ran beside it: three virtual machines, a VM manager using one core, and a Go build (its `vet` and `link` steps) when the first run started; load average about 3.2. The bodies, the timing and the generator are those of the prototype, drawn in the same order, so the first 16 of the 64 tokens and the bodies are the same, except that the corpus is this branch's tree (822,205 bytes, against 701,624). Each token passes the rule's own file checks. 64 decoys give 256 strings (each decoy and its 3 base64 forms), searched as 4 matchers of 64. One body is new: "Adversarial, 64" is made of the prefixes of all 64 decoys, where "Adversarial" uses the first 16 as before. The program and its raw output are in [`docs/measurements/decoy-rule/`](measurements/decoy-rule/).
+
+Times in milliseconds, median of the three runs:
+
+| Body | Size | Parse JSON (already) | Hash (already) | 16 decoys, every check | 64 decoys, raw body | 64 decoys, decoded strings | 64 decoys, every check | 64 decoys against the parse |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Text | 136 KiB | 0.13 | 0.03 | 0.04 | 0.09 | 0.10 | 0.18 | 1.4 × |
+| Text | 1.1 MiB | 1.18 | 0.23 | 0.35 | 0.73 | 0.83 | 1.56 | 1.3 × |
+| Text | 4.3 MiB | 6.14 | 0.91 | 1.70 | 2.85 | 3.39 | 6.81 | 1.1 × |
+| Text | 17 MiB | 28.0 | 3.9 | 7.6 | 12.1 | 15.9 | 27.7 | 1.0 × |
+| Text | 67 MiB | 106.5 | 15.1 | 29.1 | 48.3 | 61.4 | 113.6 | 1.1 × |
+| Image | 4.0 MiB | 1.06 | 0.87 | 1.96 | 4.19 | 4.25 | 8.52 | 8.0 × |
+| Adversarial | 4.1 MiB | 1.72 | 0.88 | 5.84 | 5.16 | 6.35 | 11.71 | 6.8 × |
+| Adversarial, 64 | 4.1 MiB | 1.70 | 0.89 | 2.89 | 5.29 | 5.97 | 11.58 | 6.8 × |
+
+Reading the table:
+
+- **64 decoys cost about four times 16.** Every check took 3.7 to 4.4 times as long with 64 decoys as with 16 on every body but the 16-prefix adversarial one (2.0 times, because there the 16 decoys are the ones the body is built against). That is the 4 matchers searched in turn, against 1.
+- **Text, the usual case.** With 64 decoys every check costs about as much as the parse the proxy already does: 1.0 to 1.4 times, so the proxy's own work on a request body roughly doubles. 114 ms for the 67 MiB body, against 106 ms for its parse.
+- **Image and adversarial bodies.** Here the parse is fast and the check is not: 8.5 ms for the 4 MiB image body and 11.6 to 11.7 ms for the 4.1 MiB adversarial bodies, 7 to 8 times their parse. A whole 64 MiB body of either kind would take about 140 ms and 180 ms (scaled, not measured).
+- **Against a model call.** The worst case here, scaled to the proxy's 64 MiB limit, is about 0.2 s added to a request whose model call takes seconds. A usual request of a few MiB of text takes a few milliseconds more.
+- **The built code agrees with the prototype.** With 16 decoys the rule searches 64 strings in one matcher, which is the prototype's "16 decoys + base64 forms": 0.63 against 0.68 ms at 4.3 MiB, 2.8 against 2.8 ms at 17 MiB, 10.7 against 11.2 ms at 67 MiB, 0.96 against 1.08 ms on the image body. Its decoded strings take longer than the prototype's (18.6 against 14.4 ms at 67 MiB), because it also searches them for the base64 forms, which the prototype did not.
+- **The parse took longer than on 13 December** (106.5 against 79.0 ms at 67 MiB, 28.0 against 19.8 at 17 MiB), while the hash took the same (15.1 against 15.1 ms). The text differs, since the corpus is a later tree; whether that explains it was not checked. The comparisons above are within one run, against that run's own parse.
+- **Building the matchers** for 64 decoys took 4.3 ms (median of the three runs), once, when the run starts.
+- **Correct answers.** In each run, with 64 decoys: the first, a middle and the last decoy were found as written; a decoy behind a `\u` escape was missed in the raw body and found in the decoded strings; the last decoy in a file sent as base64 was found at all three alignments; and no body measured, nor a clean request's head, gave a match.
+
+**Variation.** Between the three runs, the median difference between the fastest and the slowest was 5.4%. It was under 17% everywhere but one figure, the parse of the smallest body (0.12 to 0.18 ms, one slow run). An earlier set of three runs, a few minutes before with no Go build beside it, gave every-check figures 1 to 6% lower, and single figures from the same to 15% lower. That set stopped before the last body: its "Adversarial, 64" body, as first built, ended without a space, so the last prefix ran into the first and wrote the last decoy whole. The rule found it, correctly, and the program, which checks that no body matches, stopped. The body now ends with a space. The earlier set is not used here.
+
+**Not measured:** the time through the proxy end to end, the cost of a request that carries a decoy (it stops at the first match, so it is less), compressed bodies (refused unread), and decoys holding `?` or `~`, which add up to 3 more strings each (at most 448 strings, 7 matchers, instead of 256 and 4). Their detection is tested: a decoy holding `?` and one holding `~` are each found as written, behind a JSON `\u` escape, and in base64 at each alignment in both alphabets (`decoy.rs`).
 
 ## 2. Streaming and chunked request bodies: a string split across chunks
 
