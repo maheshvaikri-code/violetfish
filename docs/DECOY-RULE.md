@@ -106,7 +106,7 @@ Reading the table:
 
 **Variation.** Between the three runs, the median difference between the fastest and the slowest was 5.4%. It was under 17% everywhere but one figure, the parse of the smallest body (0.12 to 0.18 ms, one slow run). An earlier set of three runs, a few minutes before with no Go build beside it, gave every-check figures 1 to 6% lower, and single figures from the same to 15% lower. That set stopped before the last body: its "Adversarial, 64" body, as first built, ended without a space, so the last prefix ran into the first and wrote the last decoy whole. The rule found it, correctly, and the program, which checks that no body matches, stopped. The body now ends with a space. The earlier set is not used here.
 
-**Not measured:** the time through the proxy end to end, the cost of a request that carries a decoy (it stops at the first match, so it is less), compressed bodies (refused unread), and decoys holding `?` or `~`, which add up to 3 more strings each (at most 448 strings, 7 matchers, instead of 256 and 4).
+**Not measured:** the time through the proxy end to end, the cost of a request that carries a decoy (it stops at the first match, so it is less), compressed bodies (refused unread), and decoys holding `?` or `~`, which add up to 3 more strings each (at most 448 strings, 7 matchers, instead of 256 and 4). Their detection is tested: a decoy holding `?` and one holding `~` are each found as written, behind a JSON `\u` escape, and in base64 at each alignment in both alphabets (`decoy.rs`).
 
 ## 2. Streaming and chunked request bodies: a string split across chunks
 

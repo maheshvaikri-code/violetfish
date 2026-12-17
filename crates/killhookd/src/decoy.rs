@@ -351,6 +351,63 @@ mod tests {
     }
 
     #[test]
+    fn a_decoy_with_question_mark_or_tilde_is_found_written_escaped_and_in_base64() {
+        // `?` (0x3f) and `~` (0x7e) give base64 characters that differ
+        // between the two alphabets. One every four characters puts them at
+        // every position in a group of three.
+        for (decoy, special) in [
+            ("k3?Vq9?Zt7?Lm2?Rx5?Pw", '?'),
+            ("k3~Vq9~Zt7~Lm2~Rx5~Pw", '~'),
+        ] {
+            let decoys = Decoys::new(&parse(decoy).unwrap()).unwrap();
+
+            // As written.
+            assert!(
+                decoys.found(format!("x {decoy} y").as_bytes()),
+                "{special}: as written"
+            );
+
+            // Behind a JSON escape: each `?` or `~` written as `?` or
+            // `~`. Missed raw, found in the parsed strings.
+            let escaped = decoy.replace(special, &format!("\\u{:04x}", special as u32));
+            let raw = format!(r#"{{"messages":[{{"content":"{escaped}"}}]}}"#);
+            assert!(!decoys.found(raw.as_bytes()), "{special}: found raw: {raw}");
+            assert!(
+                decoys.found_in_json(&serde_json::from_str(&raw).unwrap()),
+                "{special}: behind a JSON escape"
+            );
+
+            // In base64 at each alignment, in both alphabets. The bytes in
+            // front encode without `+` or `/`, so the characters that differ
+            // between the alphabets come from the decoy.
+            for k in 0..3 {
+                let mut file = b"\x00\xff\x10".repeat(11)[..k + 30].to_vec();
+                file.extend_from_slice(decoy.as_bytes());
+                file.extend_from_slice(b"\x01\x02\x03\x04");
+                let standard = encode(&file);
+                let url_safe = standard.replace('+', "-").replace('/', "_");
+                assert_ne!(standard, url_safe, "{special}: alignment {k}");
+                for (alphabet, text) in [("standard", &standard), ("URL-safe", &url_safe)] {
+                    assert!(!text.contains(decoy));
+                    assert!(
+                        decoys.found(text.as_bytes()),
+                        "{special}: alignment {k}, {alphabet} alphabet: {text}"
+                    );
+                }
+                // Standard base64 with `/` written `\/`, as some JSON
+                // encoders write it.
+                if standard.contains('/') {
+                    let body = format!(r#"{{"data":"{}"}}"#, standard.replace('/', "\\/"));
+                    assert!(
+                        decoys.found_in_json(&serde_json::from_str(&body).unwrap()),
+                        "{special}: alignment {k}, `/` escaped"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_decoy_is_found_as_written_and_in_base64_and_nowhere_else() {
         let decoys = decoys();
         assert_eq!(decoys.len(), 2);
