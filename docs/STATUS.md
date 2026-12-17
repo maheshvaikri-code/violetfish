@@ -92,7 +92,8 @@ Known weaknesses, before any Mac has run it:
 - Budget: checked before each call against what has been spent so far. In calls it is exact. In tokens or dollars the call that crosses the cap completes, and the next one is refused, because a call's cost is known only from its answer (D-34). A model call is a `POST`. Any other request, such as a client's `HEAD` to check the connection, is forwarded uncounted, and refused only while the run is held (D-62). A `POST` that the provider does not bill, such as token counting, still counts.
 - Dollars need a price table you supply. None is built in, since prices change. A model with no price is refused and the run is not held.
 - Loop: a repeat counts only if the same request already succeeded, so retries after an error do not trip it (D-35).
-- A trip is a hold like any other: an order (issued by rule `budget` or `loop`), a report, a latch. `reset` lets the agent continue; a run over budget is held again at its next call.
+- A trip is a hold like any other: an order (issued by rule `budget`, `loop` or `decoy`), a report, a latch. `reset` lets the agent continue; a run over budget is held again at its next call.
+- Decoy strings: with `--decoys`, a request that carries one is refused and the run is held (item P, below).
 - **Tested against the real providers' TLS, 3 December 2026 (IN-30 done).** From a contained run on Ubuntu 26.04 with `--proxy` and no key, `curl "$ANTHROPIC_BASE_URL/v1/models"` and `curl "$OPENAI_BASE_URL/models"` both returned `401`: the request reached `api.anthropic.com` and `api.openai.com` over TLS and the provider's answer came back. `vf killhook status` during a longer run showed both calls counted. The first successful, metered calls to a real provider were made on 4 December 2026 by a real agent with a real key (item M, below). The automated tests still use a stub over plain HTTP. An earlier manual call from a different machine failed with "unknown issuer" because that network re-signs TLS traffic; the proxy has no option for a custom certificate authority.
 - Tested with one real agent, Claude Code 2.1.336 signed in with an API key (item M, below): its model calls went through the proxy, but it also opened connections of its own straight to the provider and to a logging service. Codex, Cursor and sign-in with a subscription are untested (IN-24).
 
@@ -273,6 +274,25 @@ On the GitHub runners, in observed mode (the macOS-style tracking), the operator
 - **Behaviour change.** In observed mode a process carrying this run's marker is treated as inside even before the tracker has seen it. The tracker already counted such processes as members, so this adds no trust the run did not already give the marker. In subreaper mode the marker alone never makes a caller inside.
 - **macOS.** Reading a caller's marker there still starts `ps` once per connection, but no longer under a lock, so connections do not queue behind each other or the operator's. Not run on a Mac.
 
+## Decoy strings, 13 December 2026 (item P, D-63 to D-69)
+
+A decoy is a string the agent should never see, planted where only a misbehaving agent would look. The answers to item P's questions, with measurements, are in `docs/DECOY-RULE.md`; the owner's decisions on them are D-63 to D-68.
+
+- **Change.** `run --decoys <file>` reads the operator's decoys and hands them to the supervisor in its environment, as a held key is handed over. The proxy screens every request before routing it: the request line (also with percent escapes undone), the headers, the body as sent, every string of a JSON body after its escapes are undone, and each decoy's base64 forms in all of these. A match refuses the request with 403 and a message that names the rule `decoy`, never the string, and holds the run by an order issued by rule `decoy`. A compressed request body is refused, without a hold, because it cannot be read.
+- **Refused at start-up:** without `--key-env` (D-65); a decoy file the agent may read, or one with more than one name (D-68, D-69); a decoy shorter than 16 or longer than 256 characters, with a character outside the allowed set, or with fewer than 10 distinct characters; more than 64 decoys (D-66, D-67). Each with exit status 1, naming the reason and, for a bad string, its line.
+- **A reset does not clear it,** by design: the agent's conversation still holds the decoy, so its next model call is held again. Until that call the run's processes run again, so a tool the agent had already started can act. `docs/CLI.md` says so under `reset`.
+- **Where the strings are.** In the supervisor's environment and memory only, protected as the held key is (D-54, probe P22). Never in the audit log, the run record, a report or `status`, which shows only the number of decoys.
+- **Dependency.** `aho-corasick` 1.1.5, pinned (D-63).
+- **Tested** by Decoy 1 to Decoy 6 in `m3.rs` and the decoy unit tests in `decoy.rs` and `proxy.rs`, all of which failed before the change. The unit tests ran on Linux (WSL, kernel 6.6). The integration tests need a contained run, which that kernel cannot give: they run in CI. **On Aroora**, on 17 December 2026 after the AgentOutlaw table run had finished: fmt and clippy clean, `cargo test --workspace` five times in each tracking mode (185 passed, none failed, each time), the selfcheck (12 ok) and the probes with `--with-sudo` (66 passed, none failed).
+- **Measured with 64 decoys** (D-67), the rule as built, in `docs/DECOY-RULE.md`: every check of a clean request costs about as much as the JSON parse the proxy already does on text bodies (114 ms against 106 ms for a 67 MiB body), and 7 to 8 times the parse on image and adversarial bodies, whose parse is fast (8.5 to 11.7 ms for 4 MiB). Not measured end to end through the proxy.
+
+Known limits:
+
+- **Only what passes through the proxy is seen.** A decoy sent on another connection, such as one straight to a provider or to a logging service (Claude Code made both in item M), is not seen. The held key only ensures that a model call sent that way is not authorised.
+- **Exact strings only,** in the encodings listed. A decoy the agent or the model transforms on purpose (split, reversed, re-encoded, translated, hashed) is not caught. Base64 inside base64, and data compressed before it was encoded, are not covered.
+- **Linux and contained runs only,** because `--key-env` is.
+- **Not tested with a real agent.**
+
 ## The proxy holds the provider key, 3 December 2026 (D-54)
 
 The agent held its own API key, so it could call the provider directly and skip the budget and the loop breaker.
@@ -363,7 +383,7 @@ IN-34a (an unsigned order is refused) failed once on macOS in CI, on 9 December 
 
 ## Dependencies
 
-The proxy added `ureq` with `rustls` for the outbound TLS connection, which brings in `ring` and needs a C compiler to build. Everything else is still `libc`, `serde_json`, `landlock` and `ed25519-dalek`.
+The proxy added `ureq` with `rustls` for the outbound TLS connection, which brings in `ring` and needs a C compiler to build. The decoy rule added `aho-corasick` (D-63), which uses `memchr`, already in the tree through `serde_json`. Everything else is still `libc`, `serde_json`, `landlock` and `ed25519-dalek`.
 
 ## Measured so far
 

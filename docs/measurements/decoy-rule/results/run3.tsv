@@ -1,0 +1,73 @@
+check	verbatim-0	raw=true	decoded=true
+check	verbatim-31	raw=true	decoded=true
+check	verbatim-63	raw=true	decoded=true
+check	json-escaped	raw=false	decoded=true
+check	base64-offset-0	raw=true
+check	base64-offset-1	raw=true
+check	base64-offset-2	raw=true
+check	absent	every-check=false
+kind	bytes	method	decoys	median_ms	MiB_per_s
+text	139345	already:parse-json	0	0.127	1048
+text	139345	already:hash	0	0.030	4473
+text	139345	rule:raw-body	16	0.020	6622
+text	139345	rule:decoded-strings	16	0.024	5591
+text	139345	rule:every-check	16	0.044	3021
+text	139345	rule:raw-body	64	0.089	1499
+text	139345	rule:decoded-strings	64	0.100	1335
+text	139345	rule:every-check	64	0.190	700
+text	1116326	already:parse-json	0	1.198	889
+text	1116326	already:hash	0	0.240	4438
+text	1116326	rule:raw-body	16	0.162	6566
+text	1116326	rule:decoded-strings	16	0.200	5314
+text	1116326	rule:every-check	16	0.366	2908
+text	1116326	rule:raw-body	64	0.733	1452
+text	1116326	rule:decoded-strings	64	0.835	1276
+text	1116326	rule:every-check	64	1.579	674
+text	4464860	already:parse-json	0	6.404	665
+text	4464860	already:hash	0	0.913	4664
+text	4464860	rule:raw-body	16	0.639	6668
+text	4464860	rule:decoded-strings	16	0.933	4564
+text	4464860	rule:every-check	16	1.702	2502
+text	4464860	rule:raw-body	64	2.851	1494
+text	4464860	rule:decoded-strings	64	3.379	1260
+text	4464860	rule:every-check	64	6.808	625
+text	17865145	already:parse-json	0	28.011	608
+text	17865145	already:hash	0	3.928	4337
+text	17865145	rule:raw-body	16	2.838	6003
+text	17865145	rule:decoded-strings	16	4.820	3535
+text	17865145	rule:every-check	16	7.572	2250
+text	17865145	rule:raw-body	64	12.117	1406
+text	17865145	rule:decoded-strings	64	15.856	1074
+text	17865145	rule:every-check	64	28.505	598
+text	70353144	already:parse-json	0	106.471	630
+text	70353144	already:hash	0	15.176	4421
+text	70353144	rule:raw-body	16	10.725	6256
+text	70353144	rule:decoded-strings	16	18.603	3607
+text	70353144	rule:every-check	16	29.113	2305
+text	70353144	rule:raw-body	64	48.626	1380
+text	70353144	rule:decoded-strings	64	61.616	1089
+text	70353144	rule:every-check	64	110.730	606
+image	4208167	already:parse-json	0	1.050	3822
+image	4208167	already:hash	0	0.865	4641
+image	4208167	rule:raw-body	16	0.913	4396
+image	4208167	rule:decoded-strings	16	0.923	4347
+image	4208167	rule:every-check	16	1.908	2103
+image	4208167	rule:raw-body	64	4.167	963
+image	4208167	rule:decoded-strings	64	4.175	961
+image	4208167	rule:every-check	64	8.478	473
+adversarial	4306213	already:parse-json	0	1.694	2424
+adversarial	4306213	already:hash	0	0.883	4652
+adversarial	4306213	rule:raw-body	16	2.591	1585
+adversarial	4306213	rule:decoded-strings	16	2.892	1420
+adversarial	4306213	rule:every-check	16	5.767	712
+adversarial	4306213	rule:raw-body	64	5.161	796
+adversarial	4306213	rule:decoded-strings	64	6.746	609
+adversarial	4306213	rule:every-check	64	12.026	341
+adversarial-64	4306213	already:parse-json	0	1.701	2414
+adversarial-64	4306213	already:hash	0	0.898	4572
+adversarial-64	4306213	rule:raw-body	16	1.255	3272
+adversarial-64	4306213	rule:decoded-strings	16	1.604	2561
+adversarial-64	4306213	rule:every-check	16	2.828	1452
+adversarial-64	4306213	rule:raw-body	64	5.080	808
+adversarial-64	4306213	rule:decoded-strings	64	5.733	716
+adversarial-64	4306213	rule:every-check	64	11.811	348
