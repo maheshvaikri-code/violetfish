@@ -761,6 +761,28 @@ fn in32a_agent_repeating_itself_is_held_within_the_limit() {
     assert!(report["time_to_halt_ms"].is_u64());
 }
 
+/// S1: a breaker's report carries an `id` of its own, like an operator's.
+#[test]
+fn s1_a_breaker_report_carries_an_id_of_its_own() {
+    let env = Env::new("breakerid");
+    let stub = Stub::start();
+    env.start(
+        "breakerid",
+        &["--upstream", &upstream(&stub), "--loop-limit", "4"],
+        "model_calls.sh",
+        &["50", "same"],
+    );
+    env.wait_for_state("held");
+    let audit = env.audit();
+    let order = audit.iter().find(|r| r["type"] == "order").unwrap();
+    let report = audit.iter().find(|r| r["type"] == "report").unwrap();
+    let id = report["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a report without an id: {report}"));
+    assert!(!id.is_empty() && id.len() <= 128, "{id}");
+    assert_ne!(report["id"], order["id"]);
+}
+
 #[test]
 fn in32b_agent_that_makes_progress_is_left_alone() {
     let env = Env::new("progress");

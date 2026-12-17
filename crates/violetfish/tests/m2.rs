@@ -621,6 +621,47 @@ fn in34g_every_issued_record_is_logged_with_a_signature_that_verifies() {
     }
 }
 
+/// S1: every report carries an `id` of its own, as the draft's report record
+/// requires, unique among the records the Warden wrote.
+#[test]
+fn s1_every_report_carries_an_id_of_its_own() {
+    let env = Env::new("reportid");
+    let (name, _) = waiting_run(&env, "reportid");
+    for (verb, reason) in [("hold", "a"), ("reset", "b"), ("kill", "c")] {
+        let output = env.killhook(&[verb, &name, "--reason", reason]);
+        assert!(output.status.success(), "{output:?}");
+    }
+    env.wait_exit("the kill");
+
+    let audit = env.audit();
+    let reports = env.reports();
+    assert_eq!(
+        reports.len(),
+        2,
+        "a report for the hold and one for the kill"
+    );
+    let mut seen: Vec<&str> = Vec::new();
+    for report in &reports {
+        let id = report["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a report without an id: {report}"));
+        assert!(!id.is_empty() && id.len() <= 128, "{id}");
+        assert!(!seen.contains(&id), "two reports share the id {id}");
+        assert_eq!(
+            audit.iter().filter(|r| r["id"] == id).count(),
+            1,
+            "the id {id} is also another record's"
+        );
+        seen.push(id);
+    }
+    // `report --json` gives the record as it was written, its id included.
+    let order = reports[1]["order"].as_str().unwrap();
+    let output = env.killhook(&["report", order, "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(printed["id"], reports[1]["id"]);
+}
+
 #[test]
 fn keys_commands_enrol_and_revoke() {
     let env = Env::new("keys");

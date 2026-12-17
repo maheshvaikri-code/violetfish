@@ -456,6 +456,7 @@ fn apply_order(shared: &Shared, request: &Value) -> Value {
         let mut report = json!({
             "type": "report",
             "v": PROTOCOL_VERSION,
+            "id": names::new_report_id(),
             "order": order.id,
             "name": name,
             "items": [item(*root, stage)],
@@ -537,6 +538,7 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
     let mut report = json!({
         "type": "report",
         "v": PROTOCOL_VERSION,
+        "id": names::new_report_id(),
         "order": id,
         "name": run_name,
         "items": [item(shared.primary, stage)],

@@ -147,6 +147,14 @@ Expect the same pattern for anything installed under your home directory, and fo
 | Agents spread over several machines | One supervisor covers one run on one machine. Parts of an agent elsewhere are not tracked | Not in 0.1 |
 | The model proxy speaks only two interfaces | Anthropic's and OpenAI's. An agent using another provider's interface is not metered, and gets no held key | Later |
 
+## Every report has an id of its own, 17 December 2026 (item S1, D-87)
+
+The draft's report record requires an `id`, unique at the Warden that wrote it. Reports carried only the `order` they report on (item Q1).
+
+- **Change.** Every report now has an `id`: `rpt-` and 128 random bits in hexadecimal, drawn by the process that writes the report, the supervisor or the anchor (D-87). `report --json` prints it; the text form does not.
+- **Tested** by three new tests, one for each writer of reports: an operator's hold and kill (`m2.rs`), a loop breaker's hold (`m3.rs`), and a supervisor killed with SIGKILL, whose report the anchor writes (`m7.rs`). On Aroora (Ubuntu 26.04.1, kernel 7.0.0-48-generic) on 17 December 2026, all three failed before the change in both tracking modes ("a report without an id") and passed after. A unit test checks the form, and that 1,000 ids all differ. Full check on Aroora the same day: fmt and clippy clean, 159 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, probes with `--with-sudo` 66 passed and 0 failed.
+- **Not done here.** Report items still lack `basis` and `window_ms` (item S2), and no test yet validates reports against the upstream schema (S3). The anchor's report also carries an `issued_by` member, which the schema's report does not allow; S3 is where that is found and fixed. The systemd stop command writes its report through the anchor's code and was not tested separately. Not tested on macOS except by CI.
+
 ## One real agent under KillHook, 4 December 2026 (item M, IN-23, IN-24)
 
 Claude Code 2.1.336 with the model `claude-opus-5-5`, signed in with an API key held by the proxy (`--key-env`), on one disposable VM (Ubuntu 26.04, kernel 7.0, 4 CPUs, 8 GB), build `18c5c583e211`. Every run was contained with the defaults; no `--allow-*` option was used. The record, the harness and every figure are in `results/2026-12-claude-code/` (`summary.md` is generated from the trial records).
