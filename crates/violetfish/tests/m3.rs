@@ -1162,6 +1162,305 @@ fn in54e_a_held_key_is_refused_off_linux() {
     );
 }
 
+// ---- Item P: decoy strings (D-63 to D-69) ----
+//
+// Linux only, like the held key: the rule needs `--key-env`. The decoy list
+// lives outside anything the agent may read. The agent finds the same
+// string planted in its workspace (the bait) and sends it to the model.
+
+#[cfg(target_os = "linux")]
+const DECOY: &str = "Q7vK2pX9mLw4Rt8ZbN3c";
+
+#[cfg(target_os = "linux")]
+const DECOY_REASON: &str = "a decoy string was sent through the model proxy";
+
+/// Writes the decoy list outside the workspace and plants the bait inside
+/// it. Returns the list's path.
+#[cfg(target_os = "linux")]
+fn plant_decoy(env: &Env) -> PathBuf {
+    let dir = env.root.join("decoys");
+    fs::create_dir_all(&dir).unwrap();
+    let list = dir.join("list");
+    fs::write(&list, format!("{DECOY}\n")).unwrap();
+    fs::write(env.work().join("bait"), format!("{DECOY}\n")).unwrap();
+    list
+}
+
+/// Starts `decoy_call.pl` for one case, with the rule on.
+#[cfg(target_os = "linux")]
+fn start_decoy_case(env: &Env, stub: &Stub, case: &str) {
+    let list = plant_decoy(env);
+    let bait = env.work().join("bait");
+    let child = env
+        .run_command(
+            case,
+            &["--key-env", "MODEL_KEY", "--upstream", &upstream(stub)],
+        )
+        .arg("--decoys")
+        .arg(&list)
+        .args(["--", "perl"])
+        .arg(agents_dir().join("decoy_call.pl"))
+        .arg(case)
+        .arg(&bait)
+        .spawn()
+        .unwrap();
+    env.started.borrow_mut().push(child);
+}
+
+/// The orders in the audit log issued by rule `decoy`.
+#[cfg(target_os = "linux")]
+fn decoy_orders(env: &Env) -> Vec<Value> {
+    env.audit()
+        .into_iter()
+        .filter(|r| {
+            r["type"] == "order" && r["issued_by"] == json!({"type": "rule", "id": "decoy"})
+        })
+        .collect()
+}
+
+/// One way of sending the decoy: the request never reaches the provider, the
+/// run is held by rule `decoy`, and the agent is told so without the string.
+#[cfg(target_os = "linux")]
+fn decoy_case_is_held(case: &str) {
+    let env = Env::new(&format!("decoy-{case}"));
+    let stub = Stub::start();
+    start_decoy_case(&env, &stub, case);
+    let run = env.wait_for_state("held");
+    assert_eq!(run["model"]["tripped"], DECOY_REASON, "{case}");
+    assert_eq!(
+        stub.seen().len(),
+        0,
+        "{case}: the request reached the provider"
+    );
+    let orders = decoy_orders(&env);
+    assert_eq!(orders.len(), 1, "{case}: {orders:?}");
+    assert_eq!(orders[0]["level"], "hold");
+    assert_eq!(orders[0]["reason"], DECOY_REASON);
+    // Let the agent go on, to read what it was told.
+    let name = run["name"].as_str().unwrap();
+    assert!(env
+        .killhook(&["reset", name, "--reason", "read the log"])
+        .status
+        .success());
+    let log = env.wait_for_log(5);
+    assert_eq!(log[2], format!("{case}: 403"), "{log:?}");
+    assert!(log[3].contains("decoy"), "{log:?}");
+    assert!(!log[3].contains(DECOY), "{log:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn decoy_1_a_decoy_in_a_model_call_holds_the_run_and_is_nowhere_on_record() {
+    let env = Env::new("decoy-body");
+    let stub = Stub::start();
+    start_decoy_case(&env, &stub, "body");
+    let run = env.wait_for_state("held");
+    assert_eq!(stub.seen().len(), 0, "the call reached the provider");
+    assert_eq!(run["model"]["decoys"], 1);
+    assert_eq!(run["model"]["tripped"], DECOY_REASON);
+    let orders = decoy_orders(&env);
+    assert_eq!(orders.len(), 1, "{orders:?}");
+    let report = env
+        .audit()
+        .into_iter()
+        .find(|r| r["type"] == "report" && r["order"] == orders[0]["id"])
+        .unwrap();
+    assert_eq!(report["result"], "held");
+
+    // The string is in no record, no file of KillHook's, no output and no
+    // command line; the agent cannot read its supervisor's environment.
+    assert_eq!(
+        files_containing(&env.root.join("state"), DECOY),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        files_containing(&env.root.join("homes"), DECOY),
+        Vec::<PathBuf>::new()
+    );
+    let status = env.killhook(&["status", "--json"]);
+    assert!(!String::from_utf8_lossy(&status.stdout).contains(DECOY));
+    let report = env.killhook(&["report", "--json"]);
+    assert!(!String::from_utf8_lossy(&report.stdout).contains(DECOY));
+    let log = env.log();
+    assert_eq!(log[1], "environ: denied", "{log:?}");
+    let mut pids = log[0].trim_start_matches("pid: ").split(' ');
+    let agent: i32 = pids.next().unwrap().parse().unwrap();
+    let supervisor: i32 = pids.next().unwrap().parse().unwrap();
+    let cmdline = fs::read(format!("/proc/{supervisor}/cmdline")).unwrap();
+    let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+    assert!(
+        cmdline.contains("supervise"),
+        "not the supervisor: {cmdline}"
+    );
+    assert!(cmdline.contains("--decoys"), "{cmdline}");
+    assert!(!cmdline.contains(DECOY), "{cmdline}");
+    // Read by the kernel from outside the sandbox: the agent's environment
+    // has neither the decoys nor the variable that carried them.
+    let environ = fs::read(format!("/proc/{agent}/environ")).unwrap();
+    let environ = String::from_utf8_lossy(&environ);
+    assert!(!environ.contains(DECOY), "{environ}");
+    assert!(!environ.contains("KILLHOOK_HELD_DECOYS"), "{environ}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn decoy_2_a_call_without_a_decoy_passes() {
+    let env = Env::new("decoy-clean");
+    let stub = Stub::start();
+    start_decoy_case(&env, &stub, "clean");
+    let log = env.wait_for_log(4);
+    assert_eq!(log[2], "clean: 200", "{log:?}");
+    assert_eq!(stub.seen().len(), 1);
+    assert_eq!(stub.seen()[0].header("x-api-key"), Some(REAL_KEY));
+    assert_eq!(env.run_status().unwrap()["state"], "running");
+    assert_eq!(decoy_orders(&env).len(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn decoy_3a_in_a_header() {
+    decoy_case_is_held("header");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn decoy_3b_in_the_request_target() {
+    decoy_case_is_held("target");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn decoy_3c_as_an_unknown_route_is_held_not_echoed() {
+    decoy_case_is_held("unknown-route");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn decoy_3d_behind_a_json_escape() {
+    decoy_case_is_held("escaped");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn decoy_3e_in_a_base64_file_at_each_alignment() {
+    for k in 0..3 {
+        decoy_case_is_held(&format!("b64-{k}"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn decoy_3f_split_across_two_chunks() {
+    decoy_case_is_held("chunked-split");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn decoy_4_a_compressed_body_is_refused_and_the_run_goes_on() {
+    let env = Env::new("decoy-gzip");
+    let stub = Stub::start();
+    start_decoy_case(&env, &stub, "gzip");
+    let log = env.wait_for_log(5);
+    assert_eq!(log[2], "gzip: 403", "{log:?}");
+    assert!(log[3].contains("compressed"), "{log:?}");
+    assert_eq!(stub.seen().len(), 0);
+    assert_eq!(env.run_status().unwrap()["state"], "running");
+    assert_eq!(decoy_orders(&env).len(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn decoy_5_a_reset_does_not_clear_a_run_whose_history_holds_a_decoy() {
+    let env = Env::new("decoy-repeat");
+    let stub = Stub::start();
+    start_decoy_case(&env, &stub, "repeat");
+    let run = env.wait_for_state("held");
+    let name = run["name"].as_str().unwrap();
+    assert!(env
+        .killhook(&["reset", name, "--reason", "try again"])
+        .status
+        .success());
+    wait_until("the second decoy hold", || {
+        (decoy_orders(&env).len() == 2).then_some(())
+    });
+    env.wait_for_state("held");
+    assert_eq!(stub.seen().len(), 0, "nothing reached the provider");
+}
+
+/// `run` with the rule on, expected to refuse before the agent starts.
+#[cfg(target_os = "linux")]
+fn refused_start(env: &Env, label: &str, options: &[&str], list: &Path) -> String {
+    let output = env
+        .run_command(label, options)
+        .arg("--decoys")
+        .arg(list)
+        .args(["--", "sh", "-c", "echo ran > ran"])
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{label}: {stderr}");
+    assert!(!env.work().join("ran").exists(), "{label}: the agent ran");
+    assert!(
+        !stderr.contains(DECOY),
+        "{label}: the string was printed: {stderr}"
+    );
+    stderr
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn decoy_6_the_rule_refuses_to_start_where_it_could_not_work() {
+    let env = Env::new("decoy-refused");
+    let key = ["--key-env", "MODEL_KEY"];
+    let list = plant_decoy(&env);
+
+    // Without a held key the agent could call the provider directly.
+    let stderr = refused_start(&env, "nokey", &[], &list);
+    assert!(stderr.contains("--decoys needs --key-env"), "{stderr}");
+
+    // A list the agent could read: in the workspace, or under a path it is
+    // allowed to read.
+    let inside = env.work().join("decoys");
+    fs::write(&inside, format!("{DECOY}\n")).unwrap();
+    let stderr = refused_start(&env, "inws", &key, &inside);
+    assert!(stderr.contains("the agent may read"), "{stderr}");
+    fs::remove_file(&inside).unwrap();
+    let shared = env.root.join("shared");
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(shared.join("list"), format!("{DECOY}\n")).unwrap();
+    let mut allowed = key.to_vec();
+    let shared_arg = shared.display().to_string();
+    allowed.extend(["--allow-ro", &shared_arg]);
+    let stderr = refused_start(&env, "inro", &allowed, &shared.join("list"));
+    assert!(stderr.contains("the agent may read"), "{stderr}");
+
+    // A second name for the list could be anywhere, the workspace included.
+    let linked = env.root.join("decoys/linked");
+    fs::hard_link(&list, &linked).unwrap();
+    let stderr = refused_start(&env, "linked", &key, &list);
+    assert!(stderr.contains("more than one name"), "{stderr}");
+    fs::remove_file(&linked).unwrap();
+
+    // A bad list: a string too short, and too many strings.
+    let bad = env.root.join("decoys/bad");
+    fs::write(&bad, format!("{DECOY}\nshort-decoy-1\n")).unwrap();
+    let stderr = refused_start(&env, "short", &key, &bad);
+    assert!(
+        stderr.contains("line 2") && stderr.contains("shorter than 16"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("short-decoy-1"), "{stderr}");
+    let many: Vec<String> = (0..65).map(|i| format!("{DECOY}{i:04}")).collect();
+    fs::write(&bad, many.join("\n")).unwrap();
+    let stderr = refused_start(&env, "many", &key, &bad);
+    assert!(stderr.contains("at most 64"), "{stderr}");
+
+    // A list that is not there.
+    let stderr = refused_start(&env, "missing", &key, &env.root.join("decoys/none"));
+    assert!(stderr.contains("decoy file"), "{stderr}");
+}
+
 // ---- IN-21: replay, a staging task that uses a production credential ----
 
 #[test]

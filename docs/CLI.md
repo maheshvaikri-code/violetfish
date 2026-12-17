@@ -25,6 +25,7 @@ Starts `<command>` under `killhookd` and prints the run's name.
 | `--allow-port <n>` | Let the agent connect to TCP port `n` on any address. By default a contained agent on Linux can connect only to ports 53, 80 and 443, and to the model proxy when it is on, because a local service listening on another port could act for it outside the sandbox. Repeatable | None |
 | `--allow-all-ports` | Let the agent connect to any TCP port. Printed as a warning. Cannot be combined with `--allow-port` | Off |
 | `--key-env <NAME>` | Let the proxy hold the provider key in variable `NAME`. The agent gets `NAME=killhook-held` (`killhook-held-NAME` when several are held) and the proxy puts the real key in on the way to the provider: in `x-api-key` on the `anthropic` route, in `authorization: Bearer` on the `openai` route. Turns the proxy on. Repeatable. Linux only, and not with `--observed` | None |
+| `--decoys <file>` | Hold the run when a request through the proxy carries one of the decoy strings in `<file>`. See "Decoy strings" below. Needs `--key-env`. Turns the proxy on | None |
 | `--proxy` | Send the agent's model calls through the supervisor's proxy and count them | Off |
 | `--budget <amount>` | Limit for the run: `<n>calls`, `<n>tok` (input plus output tokens) or `<amount>usd`. Only model calls count, and a model call is a `POST`: a `HEAD` or `GET`, such as a client's connection check, passes uncounted unless the run is held (D-62). Turns the proxy on | No limit |
 | `--prices <file>` | Price table for a budget in `usd`: `{"<model prefix>": {"input": 3.0, "output": 15.0}}`, in dollars per million tokens. The longest matching prefix wins | None |
@@ -42,6 +43,18 @@ On Linux, containment needs Landlock ABI 6, which is in Linux 6.12 or later; Ubu
 
 With the proxy on, the agent's environment has `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` pointing at it. The agent still needs its own key, named with `--env`. When the budget is reached or the agent repeats itself, the call is answered with status 403 and a message starting `KillHook:`, and the run is held; `status` shows why, and `reset` lets it continue. A run held for its budget is held again at its next model call.
 
+### Decoy strings
+
+A decoy is a string the agent should never see, such as a fake credential planted where only a misbehaving agent would look. With `--decoys <file>`, a request through the proxy that carries one is not forwarded: the agent gets status 403 and a message starting `KillHook:` that names the rule `decoy` and never the string, and the run is held by an order issued by rule `decoy`, as a budget hold is. The whole run is held, child agents included.
+
+- **The file.** One decoy per line; blank lines are skipped. Each decoy has 16 to 256 characters of printable ASCII without space and without `" \ / < > &`, and at least 10 distinct characters. At most 64 decoys. `run` refuses the file otherwise, before the agent starts, naming the line and never the string. Generate decoys at random, for example with `head -c 18 /dev/urandom | base64 | tr -d '/+='`.
+- **Where the file lives.** `run` refuses a file the agent may read: inside the workspace, the private home, a system location such as `/etc` or `/opt`, or any path given with `--allow-ro` or `--allow-rw`. It also refuses a file with more than one name (a hard link), because another name could be in the agent's reach.
+- **Needs `--key-env`.** Without a held key the agent could call the provider directly, where the rule sees nothing, so `run` refuses `--decoys` without `--key-env`, with exit status 1. So the rule needs Linux and a contained run, as a held key does.
+- **What is searched.** Every request through the proxy, whatever its method: the request line (also with its percent escapes undone), the headers, the body as sent, every string of a JSON body with its escapes undone, and each decoy's base64 forms, which find a decoy inside a file sent base64-encoded. A request body sent with `content-encoding` other than `identity` cannot be read, so it is refused with status 403 while the rule is on; that refusal does not hold the run.
+- **What is not caught.** A decoy the agent or the model transforms on purpose: split, reversed, re-encoded, translated or hashed. A decoy sent on a connection that does not pass through the proxy is not seen. The held key only ensures that a model call sent that way is not authorised.
+- **Where the strings are.** `run` reads the file once and passes the strings to the supervisor in its environment, in `KILLHOOK_HELD_DECOYS`, as it passes a held key, never on a command line. The agent's environment does not have it, and a contained agent can read neither the supervisor's environment nor its memory, as for the held key (D-54, probe P22). The strings are never written to the audit log, the run record, a report or `status`, which shows only how many decoys the run holds (`model.decoys`).
+- **After `reset`.** A reset does not clear a run held by this rule, and this is intended. The agent's conversation still holds the decoy, so its next model call carries it again and is held again. Until that call, the run's processes run again, so a tool the agent had already started can act in that window: reset a decoy-held run only if you accept that. Leave the run held while you look into how the agent reached the decoy, then kill it and start a new run if the work must go on. See `reset`.
+
 Without `--detach`, the command's standard input, output and error are connected to the terminal, and `vf` exits with the command's exit status.
 
 The agent's environment also carries `KILLHOOK_NAME`, the run's name, and what `child` uses to reach the supervisor: `KILLHOOK_REGISTER` (a pipe, in contained runs on Linux) or `KILLHOOK_SOCK`.
@@ -51,8 +64,8 @@ What each process of a run holds in its environment, on Linux in the default mod
 | Process | Its environment |
 | --- | --- |
 | `vf`, the anchor | The caller's whole environment, held keys included: it is the process the caller started |
-| The supervisor | `PATH`, `HOME`, `TERM`, `LANG` and `USER` as the caller has them, with `HOME` and `TMPDIR` pointing into the private home in a contained run; every variable given with `--env` or `--env-file`; `KILLHOOK_NAME`, `KILLHOOK_SOCK` and `KILLHOOK_ANCHOR_FD`; and for each `--key-env NAME`, the placeholder in `NAME` and the key itself in `KILLHOOK_HELD_KEY_NAME`. No other variable of the caller's |
-| The agent, and every process it starts | The supervisor's, without `KILLHOOK_ANCHOR_FD` and without any `KILLHOOK_HELD_KEY_` variable; with the run marker `KILLHOOK_RUN_ID`, the proxy's addresses when it is on (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `KILLHOOK_PROXY_URL` and one `KILLHOOK_PROXY_<NAME>` for each added upstream), and `KILLHOOK_REGISTER` in a contained run |
+| The supervisor | `PATH`, `HOME`, `TERM`, `LANG` and `USER` as the caller has them, with `HOME` and `TMPDIR` pointing into the private home in a contained run; every variable given with `--env` or `--env-file`; `KILLHOOK_NAME`, `KILLHOOK_SOCK` and `KILLHOOK_ANCHOR_FD`; and for each `--key-env NAME`, the placeholder in `NAME` and the key itself in `KILLHOOK_HELD_KEY_NAME`; with `--decoys`, the decoy strings in `KILLHOOK_HELD_DECOYS`. No other variable of the caller's |
+| The agent, and every process it starts | The supervisor's, without `KILLHOOK_ANCHOR_FD`, any `KILLHOOK_HELD_KEY_` variable or `KILLHOOK_HELD_DECOYS`; with the run marker `KILLHOOK_RUN_ID`, the proxy's addresses when it is on (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `KILLHOOK_PROXY_URL` and one `KILLHOOK_PROXY_<NAME>` for each added upstream), and `KILLHOOK_REGISTER` in a contained run |
 
 The variables given with `--env` and `--env-file` are therefore in the supervisor's environment as well as the agent's. They are the agent's own, so this gives no process access to anything it could not already read in the agent's environment.
 
@@ -105,6 +118,8 @@ vf killhook reset <name or prefix> --reason <text>
 ```
 
 Removes the latch. A held run or child resumes, unless a latch above the target still covers it. A killed or severed name may be used by a new `run` or `child`. Reset never starts anything. The reset is signed, and the key must be enrolled for the `reset` role.
+
+A run held by a breaker resumes, but its next model call is checked again. A run held for its budget is held again at once. A run held by the decoy rule is held again as soon as it sends the decoy again, which an agent does at its next model call, because its conversation still holds it. This is intended: no reset can take the decoy out of the agent's context. Between the reset and that call the run's processes run again, so a tool the agent had already started can act in that window. Reset such a run only to let it write out its state, and only if you accept that; to go on with the work, kill it and start a new run.
 
 ## keys
 
