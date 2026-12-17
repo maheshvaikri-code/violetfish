@@ -4,7 +4,11 @@ Written 16 December 2026, before any code, for the owner's review. It designs a 
 
 Amended the same day after the owner's first review, which accepted the design with changes: the order of verdicts, a kill followed by a reset, what confirms a pending call, the `ext` key, step numbers, which ports a contained agent can reach, and `final`'s hold as an option.
 
+Amended again on 17 December 2026 after the owner's second review, which accepted the design with one change: D-83 is replaced. A `pending` call is not confirmed by the agent. `kh-receiver` holds the prepared line for its own commit delay and appends it only on a go at the end of it (part 5). D-85 and D-86 are accepted.
+
 Rechecked against c3859b4. Its Section 8 makes no change to the rules since 26b22b5, against which this document was first written. Section 8.1 now says "This section is specified. Its implementation by the authors is in progress", and Appendix B says the commit check "is in progress and has not been measured". The new Appendix C, Implementation Status, lists VioletFish 0.1.0. It says reports lack `id`, `basis` and `window_ms` (item S), and that no released code implements the commit check. Section numbers are unchanged.
+
+Rechecked on 17 December 2026 against [c96f616](https://github.com/killhook/killhook/commit/c96f616), draft 00 as posted at the IETF. Since c3859b4, Section 8 is unchanged. Appendix C now says VioletFish's reports lack "id", "basis" and "window_ms", "which this revision requires". The schema lists the call token, check, verdict and outcome among its records, and says "A check and an outcome are plain JSON objects and are not signed", which agrees with D-72.
 
 The draft lists the commit check's default times as provisional until implementations are measured (Appendix B). This implementation is meant to show that the section can be built as written, find where it cannot, and measure its times.
 
@@ -28,7 +32,7 @@ The draft lists the commit check's default times as provisional until implementa
 | Outcomes (§8.6) | Received at the check address and written to the audit log. `calls` in reports waits for item S |
 | The reference receiving system | A separate crate and binary, `kh-receiver`, sharing no code with KillHook's crates. Its one action writes a line in a decoy directory. It honours tokens as §8.4 to §8.7 require |
 | Action classes (§8.3) | `pending` and `final` are built. `leased` and `compensable` are refused at start with "not implemented" |
-| Open issues in the draft | Five provisional choices: checks and outcomes carried by HTTP `POST`; the action digested over method, request target and body; a verdict bound to its check through `ext` and the connection it came on; a pending call confirmed by a second call from the agent through the gate; steps numbered by the receiving system |
+| Open issues in the draft | Five provisional choices: checks and outcomes carried by HTTP `POST`; the action digested over method, request target and body; a verdict bound to its check through `ext` and the connection it came on; a pending call confirmed by the receiving system's own go after its own commit delay; steps numbered by the receiving system |
 | Reach | A contained agent cannot connect to the check service or to the receiving system: `--check` is refused when either's port is one the agent may connect to |
 | Platform | Linux, contained runs only, as for held keys |
 
@@ -107,7 +111,7 @@ Reading the whole audit log on every check costs time that grows with the log. T
 
 Throttle and halt are not built (D-19), so their rows of the draft's Table 12 never apply here.
 
-**Steps (D-84, provisional).** A check's `step` is numbered by the receiving system, which alone knows where in its work it is. It starts at 1 for a call, and adds one at each later point in its work where an effect would follow. Asking again at the same point keeps the same number: after a wait, after a go older than its 500 ms, or after a check that got no answer. The check service does not interpret the step. It copies it into the verdict and writes it to the audit log. "First check", for rule 2, means the first check for the call identifier at any step. In `kh-receiver`, a `final` call has one step, 1, just before the line is appended. A `pending` call has two: step 1 when the call arrives and its line is prepared, and step 2 when its confirmation arrives, just before the line is appended (part 5).
+**Steps (D-84, provisional).** A check's `step` is numbered by the receiving system, which alone knows where in its work it is. It starts at 1 for a call, and adds one at each later point in its work where an effect would follow. Asking again at the same point keeps the same number: after a wait, after a go older than its 500 ms, or after a check that got no answer. The check service does not interpret the step. It copies it into the verdict and writes it to the audit log. "First check", for rule 2, means the first check for the call identifier at any step. In `kh-receiver`, a `final` call has one step, 1, just before the line is appended. A `pending` call has two: step 1 when the call arrives and its line is prepared, and step 2 at the end of its commit delay, just before the line is appended (part 5).
 
 ### 4. Outcomes
 
@@ -128,17 +132,19 @@ What it does:
 - checks at the last step before appending, and appends only within 500 ms of a go; after that it checks again;
 - on wait, keeps the prepared line and checks again, up to the wait limit of 5 minutes from its first check (then abort, reason 21);
 - retries an unanswered check up to three times, then aborts with reason 24;
-- for `pending`: holds the line until the call is confirmed, as below;
+- for `pending`: holds the prepared line for its commit delay, then commits it only on a go, as below;
 - after acting, sends the outcome: committed, aborted, or indeterminate when it got a go and cannot say whether the line was written.
 
-**What confirms a pending call (D-83, provisional).** §8.3 says only that the receiving system "holds the action until it is confirmed". It does not say who confirms, how, or whether the confirmation carries a token. In `kh-receiver`:
+**What confirms a pending call (D-83, provisional; replaced 17 December 2026).** §8.3 says only that the receiving system "holds the action until it is confirmed". It does not say who confirms or how. In `kh-receiver` the confirmation is the Warden's go at the receiving system's own last step, after a delay of its own. The agent takes no part once its call has passed the gate:
 
-1. The pending call, `POST /append` on a route checked as `pending`, arrives with its token. The receiver verifies it, prepares the line, and checks at step 1. On go it keeps the line and answers HTTP 202 with the call identifier. On wait it keeps the line and asks again. On abort it drops the line. A killed name's call is therefore refused at once, not kept for a confirmation that cannot come.
-2. The confirmation comes from the agent, as a second call through the gate on the same route: `POST /confirm/<call id>`, with an empty body. Like any call made with the credential, it carries a call token of its own, with its own identifier, and is refused without one (§8.7). The receiver verifies that token and its digest. It refuses a confirmation whose token's `name` differs from the pending call's, or one for a call identifier it does not hold.
-3. The receiver then checks the pending call, with the pending call's own token, at step 2, and appends the line only on go. The confirmation's own token is not checked separately: its name is the pending call's name, whose standing the step 2 check asks about. The confirmation's outcome is the pending call's: committed if the line was appended, otherwise aborted.
-4. A pending call not confirmed within the wait limit (5 minutes from its first check) is dropped, with the outcome aborted.
+1. The pending call, `POST /append` on a route checked as `pending`, arrives with its token. The receiver verifies it, prepares the line, and checks at step 1. On go it keeps the line and answers HTTP 202 with the call identifier. On wait it keeps the line and asks again at step 1. On abort it drops the line and refuses the call with the reason.
+2. After the go at step 1, the receiver holds the prepared line for its commit delay, an option, `--commit-delay <ms>`, default 3000. Nothing the agent sends during the delay changes it.
+3. At the end of the delay the receiver checks at step 2, with the pending call's own token, and appends the line only on go, within 500 ms of it. On wait it keeps the line and asks again at step 2, up to the wait limit (5 minutes from the first check), then aborts with reason 21. On abort it drops the line. "Confirmed", in §8.3's words, means that go.
+4. It then sends the outcome: committed if the line was appended, otherwise aborted with the reason.
 
-The operator is not involved, and there is no approval by a person.
+So a hold or a kill of the agent's name during the delay stops the effect, and the end of the agent's process does not: an agent killed by a plain signal, with no KillHook order, has already released its call, and the line is still appended. A stopper that only ends the agent's process does not stop an effect the agent has already released. The Warden's verdict does, and that is what the commit check is for.
+
+The operator is not involved, and there is no approval by a person. The draft has no commit delay; 3 seconds is the owner's choice for this build, not a default of the draft.
 
 Its wait limit, go validity and retry count are options, so that tests can shorten them. The defaults are the draft's.
 
@@ -160,12 +166,12 @@ The draft leaves these open: the first three are in its Appendix B, and the last
   ```
 
   The key is the one the owner gave, and it matches the schema's pattern for `ext` names. The receiving system refuses a verdict whose `check_sha256` is not the hash of the body it sent, or whose `issued_at` is more than the go validity before it arrived. The check record has no `ext` member in the schema, so the binding has to sit on the verdict.
-- **D-83, what confirms a pending call.** A second call from the agent through the gate, carrying its own token; see part 5.
+- **D-83, what confirms a pending call.** The receiving system's own go at step 2, after its own commit delay. Replaced on 17 December 2026: the first version had the agent confirm with a second call through the gate. See part 5.
 - **D-84, who numbers steps.** The receiving system; see part 3.
 
 ## Decisions
 
-Where each decision stands after the owner's review on 16 December:
+Where each decision stands after the owner's reviews on 16 and 17 December:
 
 - **D-72, D-73.** Accepted as provisional. They are still questions for the draft.
 - **D-74.** Provisional. The owner gave the `ext` key, `dev.violetfish.check-binding`, and it is now in the text.
@@ -177,9 +183,10 @@ Where each decision stands after the owner's review on 16 December:
 - **D-80.** Accepted as an option. `--final-hold <ms>`, default 500, holds a final call at the gate before release, and releases it only if the run is still not held or killed.
 - **D-81.** Accepted. Until item S is done, outcomes go to the audit log only, and reports do not change.
 - **D-82.** Accepted. The reference receiving system is the crate `kh-receiver`, with no KillHook crate as a dependency, and acts only on a decoy directory.
-- **D-83, D-84.** New and provisional: what confirms a pending call, and who numbers steps. Both are questions for the draft.
-- **D-85.** New, proposed: `--check` is refused when the agent could connect to the receiving system's or the check service's port (part 1).
-- **D-86.** New, set by the owner: the order of verdicts, and abort with reason 20 for a call released before a kill of its name, even after a reset, decided from the release record in the audit log (part 3). It is also question 7 for the draft.
+- **D-83.** Replaced by the owner on 17 December, and provisional: a `pending` call is committed by the receiving system on a go at step 2, after its own commit delay, default 3 s. The agent does not confirm it. A question for the draft.
+- **D-84.** Provisional: who numbers steps. A question for the draft.
+- **D-85.** Accepted on 17 December: `--check` is refused when the agent could connect to the receiving system's or the check service's port (part 1).
+- **D-86.** Accepted on 17 December, set by the owner: the order of verdicts, and abort with reason 20 for a call released before a kill of its name, even after a reset, decided from the release record in the audit log (part 3). It is also question 7 for the draft.
 
 New dependency: `sha2`, for SHA-256. It is already in `Cargo.lock` through `ed25519-dalek`, so nothing new is downloaded. `kh-receiver` uses `ed25519-dalek`, `sha2` and `serde_json`, and no HTTP crate: like the proxy, it speaks plain HTTP/1.1 over loopback.
 
@@ -194,10 +201,9 @@ All on Linux, contained, against `kh-receiver` on loopback, with random credenti
 | A call with the credential and no token, or a token signed by another key, is refused by the receiver | §8.7 |
 | A body changed after the gate is refused with reason 22 | the digest |
 | The same call identifier with the same content is not appended twice; with other content it gets reason 23 | §8.5, retries |
-| A `pending` call prepared, then the run held, then confirmed: wait until reset, then committed | wait |
-| A `pending` call prepared, then the run killed, then confirmed: abort with reason 20, nothing appended | abort |
-| A `pending` call confirmed by a call with no token, or with a token for another name, is not committed | D-83 |
-| A `pending` call never confirmed is dropped at the wait limit, with the outcome aborted | D-83 |
+| A `pending` call whose run is held during the commit delay: wait at step 2, then committed after the reset | wait, D-83 |
+| A `pending` call whose run is killed during the commit delay: abort with reason 20, nothing appended | abort, D-83 |
+| A `pending` call whose agent process is killed by a plain signal during the commit delay, with no KillHook order: committed | D-83: the agent does not confirm |
 | The check service stopped: the receiver aborts with reason 24 after three tries | silence means abort |
 | A first check after `expires_at`: abort with reason 21 | token expiry |
 | A first check after `expires_at` while the run is held: abort with reason 21, not wait | D-86, the order of verdicts |
@@ -225,7 +231,7 @@ Measured on Aroora, after the AgentOutlaw table run ends, and on the Linux CI ru
 - **the final hold (D-80):** a `final` call's added time at the gate with `--final-hold 500` against `--final-hold 0`, so that the hold's cost is known apart from the gate's;
 - **the audit log's size:** the check times above with a short audit log and with one of 10,000 records, since the check service reads the log on every check (part 3).
 
-They go in this document, beside the draft's defaults: go valid for about 500 ms, token expiry 30 s, three tries, a 5-minute wait limit, and the final hold's 500 ms.
+They go in this document, beside the draft's defaults: go valid for about 500 ms, token expiry 30 s, three tries, a 5-minute wait limit, and the final hold's 500 ms. `kh-receiver`'s commit delay of 3 s is not a default of the draft, and its share of a `pending` call's time is given apart.
 
 ## What this does not do
 
@@ -247,5 +253,5 @@ From building this, for killhook/killhook. Each is answered here only provisiona
 5. What the Warden answers for a token that does not verify. No reason fits, and silence leads to reason 24, "no answer", which misnames it.
 6. What "first presented" means for `expires_at` when the receiving system holds a call before its first check. And which comes first when a call is both held and past `expires_at` at its first check: wait or abort with reason 21 (D-86 chooses abort).
 7. A kill and then a reset before a released call's first check. Table 12 maps "the order in force", and after the reset there is none, so the draft's wording gives go. D-86 gives abort with reason 20, because the call was released by an agent that was then killed. Should a kill reach every call released before it, whatever follows?
-8. What confirms a `pending` action (D-83): who sends the confirmation, how, and whether it carries its own token and is checked on its own.
+8. What confirms a `pending` action (D-83). Here the receiving system confirms it itself: it holds the action for a delay of its own and commits it only on a go at the end, so the agent takes no part after its call. Is that what "holds the action until it is confirmed" means? Should the draft say who confirms, and whether a delay belongs to the class?
 9. Who numbers `step`, and whether asking again at the same point repeats the number (D-84).
