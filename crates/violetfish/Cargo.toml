@@ -15,4 +15,8 @@ killhookd = { version = "0.1.0", path = "../killhookd" }
 serde_json = "1.0.154"
 
 [dev-dependencies]
+# Item S3: checks the records the tests write against the upstream KillHook
+# schema (JSON Schema 2020-12). Tests only; without HTTP or TLS, since the
+# schema is read from a file.
+jsonschema = { version = "0.66.1", default-features = false }
 libc = "0.2.191"

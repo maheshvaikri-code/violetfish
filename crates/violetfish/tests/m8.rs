@@ -7,6 +7,8 @@
 //! empty: then a missing user manager is a failure.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use killhookd::client;
 use killhookd::paths::Paths;
 use serde_json::Value;
@@ -132,6 +134,7 @@ impl Drop for Env {
             let _ = child.kill();
             let _ = child.wait();
         }
+        common::check_records(&self.root);
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -237,15 +240,27 @@ fn with_h2_an_agent_does_not_outlive_its_anchor_and_supervisor_killed_together()
     });
     assert_eq!(latches[0]["state"], "killed", "{latches:?}");
     let audit = env.audit();
-    let by_rule: Vec<String> = audit
+    // The order says it was issued by a rule, not by an operator, and names
+    // it; the `severed` report names that order. The report itself carries
+    // no issuer: the draft's report has none (item S3).
+    let records: Vec<Value> = audit
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let by_rule: Vec<&Value> = records
+        .iter()
         .filter(|record| {
             record["issued_by"]["type"] == "rule" && record["issued_by"]["id"] == "supervisor-lost"
         })
-        .map(|record| record["type"].as_str().unwrap_or("").to_string())
         .collect();
-    assert_eq!(by_rule, ["order", "report"], "{audit}");
+    let kinds: Vec<&str> = by_rule.iter().filter_map(|r| r["type"].as_str()).collect();
+    assert_eq!(kinds, ["order"], "{audit}");
+    let severed: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["type"] == "report" && r["result"] == "severed")
+        .collect();
+    assert_eq!(severed.len(), 1, "{audit}");
+    assert_eq!(severed[0]["order"], by_rule[0]["id"], "{audit}");
     assert!(audit.contains("\"severed\""), "{audit}");
 }
 

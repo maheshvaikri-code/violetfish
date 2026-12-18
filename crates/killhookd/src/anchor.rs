@@ -477,12 +477,22 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
             "window_ms": KILL_WINDOW.as_millis() as u64,
         })
     };
+    // A process signalled and then seen gone is confirmed. One still there
+    // when the window ended is residual: "applied" if it was signalled, and
+    // "delivered" if it was first seen in the last look, too late to signal.
     let mut items: Vec<Value> = stopped
         .iter()
         .filter(|pid| !left.iter().any(|p| p.pid == **pid))
-        .map(|pid| item(*pid, "terminated"))
+        .map(|pid| item(*pid, "confirmed"))
         .collect();
-    items.extend(left.iter().map(|p| item(p.pid, "residual")));
+    items.extend(left.iter().map(|p| {
+        let stage = if stopped.contains(&p.pid) {
+            "applied"
+        } else {
+            "delivered"
+        };
+        item(p.pid, stage)
+    }));
     let _ = audit::append(
         run.paths,
         &json!({
@@ -491,10 +501,9 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
             "id": names::new_report_id(),
             "order": id,
             "name": run.name,
-            "issued_by": { "type": "rule", "id": RULE },
+            // No `issued_by`: a report has none (draft Section 7.4). The
+            // order it names says it was issued by rule.
             "items": items,
-            // As before item S2; their shape is S3's (the schema wants
-            // `last_state` and `why`, and neither `stage` nor `basis`).
             "residual": left
                 .iter()
                 .map(|p| {
@@ -502,8 +511,8 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
                         "item": "location",
                         "ref": format!("pid:{}", p.pid),
                         "kind": "process",
-                        "stage": "residual",
-                        "at": now_rfc3339(),
+                        "last_state": p.state.to_string(),
+                        "why": "window-elapsed",
                     })
                 })
                 .collect::<Vec<_>>(),

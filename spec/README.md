@@ -12,25 +12,21 @@ that what it cites is never out of date. Change the specification there.
 ## Where the code stands
 
 Checked against killhook/killhook at
-[c3859b4](https://github.com/killhook/killhook/commit/c3859b4), 16 December
+[c96f616](https://github.com/killhook/killhook/commit/c96f616), 17 December
 2026. When the specification moves, check this list again.
 
-The code implements the record format of an earlier revision,
-[6124386](https://github.com/killhook/killhook/commit/6124386). The records it
-writes lack what later revisions added:
+Every order, report and reset the test suite writes validates against the
+schema at the upstream repository's latest commit; CI checks this on each
+push (item S3, D-89). What the records still lack is optional:
 
-- a report's `id`, now required;
-- `basis` and `window_ms` on each report item, now required;
-- `ext` on orders, reports and resets, which is optional;
-- `class` on a tool or credential grant, and `calls` on a report, both
-  optional.
-
-So the reports VioletFish writes today do not validate against the current
-schema. Implementing these fields is a separate item.
+- `ext` on orders, reports and resets;
+- `class` on a tool or credential grant, and `calls` on a report, which come
+  with the commit check.
 
 The commit check for released calls (Section 8 of the draft, with the call
 token, check, verdict and outcome records) is not implemented. The draft does
 not require it for the Hookable level, and says the authors' implementation
-is in progress. Reset is Section 9 of the current draft. The draft's new
-Appendix C, Implementation Status, lists VioletFish 0.1.0 and agrees with this
-list.
+is in progress. Reset is Section 9 of the current draft. The draft's
+Appendix C, Implementation Status, describes release 0.1.0, whose reports lack
+`id`, `basis` and `window_ms`. That is still true of 0.1.0 but not of the code
+on `main`; once a release includes item S, the appendix can drop it.

@@ -5,6 +5,8 @@
 //! contacted, and TLS to a provider is not exercised here.
 #![cfg(unix)]
 
+mod common;
+
 use killhookd::client;
 use killhookd::paths::Paths;
 use serde_json::{json, Value};
@@ -286,6 +288,7 @@ impl Drop for Env {
                 sleep(Duration::from_millis(20));
             }
         }
+        common::check_records(&self.root);
         let _ = fs::remove_dir_all(&self.root);
     }
 }

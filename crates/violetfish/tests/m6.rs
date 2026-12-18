@@ -5,6 +5,8 @@
 //! tested by `m4.rs`, which runs everywhere.
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -61,6 +63,7 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        common::check_records(&self.root);
         let _ = fs::remove_dir_all(&self.root);
     }
 }

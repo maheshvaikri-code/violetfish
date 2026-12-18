@@ -4,6 +4,8 @@
 //! Process state is read from /proc on Linux and from `ps` elsewhere.
 #![cfg(unix)]
 
+mod common;
+
 use killhookd::client;
 use killhookd::paths::Paths;
 use killhookd::sign::{self, Identity, Role};
@@ -247,6 +249,7 @@ impl Drop for Env {
             String::from_utf8_lossy(&kill.stdout).trim(),
             String::from_utf8_lossy(&kill.stderr).trim()
         ));
+        common::check_records(&self.root);
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -950,4 +953,82 @@ fn silent_connections_from_the_agent_do_not_delay_a_kill() {
         started.elapsed()
     );
     env.wait_exit("the kill");
+}
+
+/// Item S3: the schema check rejects what the draft does not allow, so a
+/// suite that passes it has been checked. Without `KILLHOOK_SCHEMA` it is
+/// skipped, and the test binary prints a notice saying so.
+#[test]
+fn s3_the_schema_check_rejects_a_record_the_draft_does_not_allow() {
+    if !common::schema_given() {
+        return;
+    }
+    // The draft's own examples (Appendix A.1 to A.3) pass.
+    let order = json!({
+        "type": "order", "v": "0.1", "id": "o-1", "target": "anl://alex/coder",
+        "level": "kill", "reason": "same tool call repeated 12 times",
+        "issued_by": { "type": "rule", "id": "loop-1" },
+        "issued_at": "2026-11-30T18:00:00Z", "expires_at": "2026-11-30T18:05:00Z",
+        "epoch": 7, "require": "confirmed"
+    });
+    let report = json!({
+        "type": "report", "v": "0.1", "id": "rep-1", "order": "o-1",
+        "name": "anl://alex/coder/r-7f3a",
+        "items": [
+            { "item": "location", "ref": "pgid:4412", "kind": "process",
+              "stage": "confirmed", "at": "2026-11-30T18:00:01Z",
+              "basis": "direct", "window_ms": 10000 },
+            { "item": "grant", "ref": "g-9", "kind": "remote",
+              "stage": "delivered", "at": "2026-11-30T18:00:01Z",
+              "basis": "direct", "window_ms": 10000 }
+        ],
+        "residual": [
+            { "item": "grant", "ref": "g-9", "kind": "remote",
+              "last_state": "running", "why": "no-cancel" }
+        ],
+        "result": "severed", "reported_by": "killhookd@laptop",
+        "reported_at": "2026-11-30T18:01:01Z"
+    });
+    let reset = json!({
+        "type": "reset", "v": "0.1", "id": "x-1", "target": "anl://alex/coder",
+        "reason": "root cause fixed", "issued_by": { "type": "operator", "id": "key-1" },
+        "issued_at": "2026-11-30T19:30:00Z", "expires_at": "2026-11-30T19:35:00Z",
+        "epoch": 8
+    });
+    for record in [&order, &report, &reset] {
+        assert_eq!(common::problems(record), Vec::<String>::new(), "{record}");
+    }
+
+    // Each of these is refused.
+    let mut refused = Vec::new();
+    let mut with_issuer = report.clone();
+    with_issuer["issued_by"] = json!({ "type": "rule", "id": "supervisor-lost" });
+    refused.push(("a report naming who issued it", with_issuer));
+    let mut without_id = report.clone();
+    without_id.as_object_mut().unwrap().remove("id");
+    refused.push(("a report without an id", without_id));
+    let mut unknown_stage = report.clone();
+    unknown_stage["items"][0]["stage"] = json!("terminated");
+    refused.push(("an item at a stage the draft does not have", unknown_stage));
+    let mut without_basis = report.clone();
+    without_basis["items"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("basis");
+    refused.push(("an item without its basis", without_basis));
+    let mut without_why = report.clone();
+    without_why["residual"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("why");
+    refused.push(("a residual entry without its reason", without_why));
+    let mut bad_time = order.clone();
+    bad_time["issued_at"] = json!("yesterday");
+    refused.push(("an order whose time is not a date-time", bad_time));
+    let mut bad_target = reset.clone();
+    bad_target["target"] = json!("coder");
+    refused.push(("a reset whose target is not a name", bad_target));
+    for (what, record) in &refused {
+        assert!(!common::problems(record).is_empty(), "{what} was allowed");
+    }
 }
