@@ -5,7 +5,7 @@ name: repeat
 # per mode). Started by hand, never on push:
 #
 #   gh workflow run repeat.yml --ref <branch> \
-#     -f test=m7 -f names="<test name> <test name>" -f runs=200
+#     -f test=m7 -f names="<test name> <test name>" -f runs=200 -f limit=60
 #
 # The branch given with --ref must hold this file.
 
@@ -24,6 +24,10 @@ on:
         description: "Runs in each mode"
         required: true
         default: "200"
+      limit:
+        description: "Seconds one run may take before it is stopped and counted as failed"
+        required: true
+        default: "60"
 
 permissions:
   contents: read
@@ -56,6 +60,8 @@ jobs:
       TEST: ${{ inputs.test }}
       NAMES: ${{ inputs.names }}
       RUNS: ${{ inputs.runs }}
+      LIMIT: ${{ inputs.limit }}
+      LC_ALL: C
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -76,6 +82,8 @@ jobs:
           [ -f "crates/violetfish/tests/$TEST.rs" ] || { echo "test: no crates/violetfish/tests/$TEST.rs"; exit 2; }
           case "$RUNS" in ''|*[!0-9]*) echo "runs: not a number: $RUNS"; exit 2;; esac
           [ "$RUNS" -ge 1 ] && [ "$RUNS" -le 1000 ] || { echo "runs: 1 to 1000"; exit 2; }
+          case "$LIMIT" in ''|*[!0-9]*) echo "limit: not a number: $LIMIT"; exit 2;; esac
+          [ "$LIMIT" -ge 1 ] && [ "$LIMIT" -le 3600 ] || { echo "limit: 1 to 3600 seconds"; exit 2; }
           for name in $NAMES; do
             case "$name" in *[!A-Za-z0-9_:]*) echo "names: not a test name: $name"; exit 2;; esac
           done
@@ -85,32 +93,80 @@ jobs:
       - name: Count the tests the names select
         run: |
           # shellcheck disable=SC2086 # names split on spaces, checked above
-          selected=$(cargo test -q -p violetfish --test "$TEST" -- --exact $NAMES --list 2>/dev/null | grep -c ': test$' || true)
+          cargo test -q -p violetfish --test "$TEST" -- --exact $NAMES --list 2>/dev/null | sed -n 's/: test$//p' | sort > selected.txt || true
+          selected=$(wc -l < selected.txt | tr -d ' ')
           given=$(echo $NAMES | wc -w)
           [ "$selected" -ge 1 ] || { echo "names: no test in $TEST matches: $NAMES"; exit 2; }
           [ "$given" -eq 0 ] || [ "$selected" -eq "$given" ] || { echo "names: $given given, $selected match a test in $TEST"; exit 2; }
           echo "$selected tests selected"
           echo "SELECTED=$selected" >> "$GITHUB_ENV"
+      # One line per run as it ends: its number, result, time, and the
+      # processes left over. A run past the limit is stopped and counted as
+      # failed, with the tests that had not finished, so a hang is reported
+      # by name instead of taking the whole job down.
       - name: Run ${{ inputs.runs }} times
         run: |
           mode="${{ matrix.os }} tracking=${KILLHOOK_TRACKING:-default} systemd=${KILLHOOK_SYSTEMD:-0}"
           mkdir -p failed
+          now() { perl -MTime::HiRes=time -e 'printf "%.1f\n", time'; }
+          # A process of this user alive now and not before the first run was
+          # left over by the runs. ps itself, a child of this shell, is left out.
+          me=$(id -u)
+          ps -U "$me" -o pid= > before.txt 2>/dev/null
+          : > durations.txt
           failed=0
+          last_left=0
           for i in $(seq 1 "$RUNS"); do
-            # shellcheck disable=SC2086 # names split on spaces, checked above
-            if cargo test -q -p violetfish --test "$TEST" -- --exact $NAMES > run.log 2>&1; then
+            rm -f run.status
+            start=$(now)
+            deadline=$(perl -e "print $start + $LIMIT")
+            # In a process group of its own, so that a stopped run is stopped
+            # whole. TEST and NAMES reach the inner shell from the environment.
+            # shellcheck disable=SC2016 # expanded by the inner shell
+            perl -e 'setpgrp(0, 0); exec @ARGV or die "exec: $!"' bash -c \
+              'cargo test -p violetfish --test "$TEST" -- --exact $NAMES > run.log 2>&1; echo $? > run.status' &
+            pid=$!
+            timed_out=""
+            stopped=""
+            while kill -0 "$pid" 2>/dev/null; do
+              if perl -MTime::HiRes=time -e "exit(time < $deadline)"; then
+                timed_out=1
+                stopped=$(now)
+                kill -TERM -- "-$pid" 2>/dev/null || true
+                sleep 5
+                kill -KILL -- "-$pid" 2>/dev/null || true
+                break
+              fi
+              sleep 0.2
+            done
+            wait "$pid" 2>/dev/null || true
+            took=$(perl -e "printf '%.1f', ${stopped:-$(now)} - $start")
+            echo "$took" >> durations.txt
+            ps -U "$me" -o pid= -o ppid= -o command= > ps.txt 2>/dev/null
+            awk -v me="$$" 'NR == FNR { before[$1]; next } !($1 in before) && $2 != me' before.txt ps.txt > left.txt
+            left=$(wc -l < left.txt | tr -d ' ')
+            # Name the leftovers whenever their number changes.
+            [ "$left" = "$last_left" ] || { echo "left over after run $i:"; head -10 left.txt; }
+            last_left=$left
+            passed=$(sed -n 's/^test result: [A-Za-z]*\. \([0-9]*\) passed.*/\1/p' run.log)
+            if [ -n "$timed_out" ]; then
+              unfinished=$(sed -n 's/^test \(.*\) \.\.\. .*/\1/p' run.log | sort | comm -23 selected.txt - | paste -s -d ' ' -)
+              echo "run $i of $RUNS: STOPPED at the ${LIMIT} s limit, after $took s; not finished: ${unfinished:-none}; $left processes left over"
+            elif [ "$(cat run.status 2>/dev/null)" = 0 ] && [ "$passed" = "$SELECTED" ]; then
               # A run counts only if every selected test ran and passed.
-              passed=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' run.log)
-              [ "$passed" = "$SELECTED" ] && continue
-              echo "run $i of $RUNS: ${passed:-no} tests passed, $SELECTED selected"
+              echo "run $i of $RUNS: passed in $took s; $left processes left over"
+              continue
             else
-              echo "run $i of $RUNS failed:"
+              echo "run $i of $RUNS: FAILED in $took s, ${passed:-no} of $SELECTED tests passed; $left processes left over"
               grep -E "panicked|FAILED|assert" run.log | head -20
             fi
             failed=$((failed + 1))
             mv run.log "failed/run-$i.log"
+            cp left.txt "failed/run-$i-left-over.txt"
           done
-          echo "$mode: $failed of $RUNS runs failed (${TEST}: ${NAMES:-every test})" | tee -a "$GITHUB_STEP_SUMMARY"
+          times=$(sort -n durations.txt | awk '{ t[NR] = $1 } END { printf "fastest %s s, median %s s, slowest %s s", t[1], t[int((NR + 1) / 2)], t[NR] }')
+          echo "$mode: $failed of $RUNS runs failed (${TEST}: ${NAMES:-every test}); $times; $left processes left over at the end" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$left" -gt 0 ]; then echo "Left over at the end:"; head -30 left.txt; cp left.txt failed/left-over-at-end.txt; fi
           [ "$failed" -eq 0 ]
       - name: Keep the logs of failed runs
         if: failure()
