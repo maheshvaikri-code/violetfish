@@ -662,6 +662,35 @@ fn s1_every_report_carries_an_id_of_its_own() {
     assert_eq!(printed["id"], reports[1]["id"]);
 }
 
+/// S2: every report item says how it was observed and the verification
+/// window that applied (draft Section 7.2): "direct", since the supervisor
+/// itself finds the run's processes, and the hold's or the kill's window.
+#[test]
+fn s2_report_items_carry_their_basis_and_window() {
+    let env = Env::new("basis");
+    let (name, _) = waiting_run(&env, "basis");
+    for (verb, reason) in [("hold", "a"), ("reset", "b"), ("kill", "c")] {
+        let output = env.killhook(&[verb, &name, "--reason", reason]);
+        assert!(output.status.success(), "{output:?}");
+    }
+    env.wait_exit("the kill");
+
+    let reports = env.reports();
+    assert_eq!(
+        reports.len(),
+        2,
+        "a report for the hold and one for the kill"
+    );
+    for (report, window_ms) in reports.iter().zip([2000, 5000]) {
+        let items = report["items"].as_array().unwrap();
+        assert!(!items.is_empty(), "{report}");
+        for item in items {
+            assert_eq!(item["basis"], "direct", "{report}");
+            assert_eq!(item["window_ms"], window_ms, "{report}");
+        }
+    }
+}
+
 #[test]
 fn keys_commands_enrol_and_revoke() {
     let env = Env::new("keys");
