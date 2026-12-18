@@ -1,6 +1,6 @@
 # Command reference (target for 0.1)
 
-The binary is `violetfish`. `vf` is an optional alias offered at install time. Both accept the same arguments.
+The binary is `violetfish`. `vf` is an optional short name, a link to it that you make yourself (see Install in `README.md`). Both accept the same arguments.
 
 All KillHook operations are under the `killhook` subcommand.
 

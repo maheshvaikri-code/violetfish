@@ -11,6 +11,64 @@ Agent kill switch, powered by KillHook. Stop any AI agent, and prove it stopped.
 
 **Status: pre-release. Tested on Linux only; macOS support is written but has never been run on a Mac.** Contained runs (file and signal scope), hold, kill, reset, the latch, environment scrubbing, signed orders, named child agents, the model proxy with budget cap and loop breaker, and reports work and are tested with fake agents and a stub provider. One real coding agent, Claude Code, has been run through it on one machine against a real model provider, with hold and kill tested on it; Codex and Cursor have not. **Containment is not complete:** a contained agent on Linux can connect over TCP only to ports 53, 80, 443 and those you allow, but UDP is not controlled, local services on allowed ports stay reachable, and macOS has no network rule at all. **The decoy rule sees only the proxy:** a decoy string sent on a connection that does not pass through the model proxy, such as one straight to a provider or to a logging service, is not seen; holding the provider key only ensures that a model call sent that way is not authorised. The decoy rule is Linux-only, as holding the key is. See `docs/STATUS.md` before relying on anything.
 
+**Needs Linux 6.12 or later** for a contained run, the default. Check with `uname -r`. Ubuntu 24.04's stock 6.8 kernel is too old; see [Requirements](#requirements).
+
+## Requirements
+
+A contained run on Linux needs Landlock ABI 6, which is in **Linux 6.12 or later**. Ubuntu 24.04's 6.8 kernel is too old. On an older kernel `vf killhook run` refuses before the agent starts, with exit status 1:
+
+```
+violetfish: this kernel cannot enforce file scope: <the reason Landlock gives>
+To run without file scope, pass --observed.
+```
+
+`--observed` runs on any kernel, without file scope or signal scope. Check the kernel with `uname -r`.
+
+## Install
+
+There are no prebuilt binaries yet: build from source. You need git, a recent stable Rust (from [rustup.rs](https://rustup.rs)) and a C compiler (on Debian or Ubuntu, `sudo apt install build-essential`).
+
+```
+git clone https://github.com/maheshvaikri-code/violetfish
+cd violetfish
+cargo install --path crates/violetfish --locked
+ln -s violetfish ~/.cargo/bin/vf    # optional: the short name used below
+```
+
+This puts `violetfish` in `~/.cargo/bin`, which rustup adds to your `PATH`. The supervisor is built in: there is nothing else to install and no service to start.
+
+To work on VioletFish itself, `cargo build` and `cargo test`.
+
+## Five-minute start
+
+This runs a harmless stand-in for an agent, a loop that prints the time, and stops it. Use two terminals. In the first, from a scratch folder:
+
+```
+mkdir -p ~/vf-demo && cd ~/vf-demo
+vf killhook run --name demo -- sh -c 'while true; do date +%T; sleep 1; done'
+```
+
+It prints the run's name, such as `anl://alex/demo/r-1b6d7e34`, then the time every second. In the second terminal:
+
+```
+vf killhook status                                       # the run, contained, and its processes
+vf killhook hold  anl://$USER/demo --reason "pause it"   # the times stop
+vf killhook reset anl://$USER/demo --reason "carry on"   # they resume
+vf killhook kill  anl://$USER/demo --reason "done"       # the first terminal returns
+vf killhook report                                       # what the kill stopped, and how fast
+```
+
+The first `hold` creates your operator key and enrols it on this machine. `anl://$USER/demo` names every run labelled `demo`; if your user name has capital letters or characters other than letters, digits, `.`, `_` and `-`, copy the name `status` prints instead. After the kill the name is latched: `vf killhook run --name demo ...` is refused until you `reset` it.
+
+The agent was contained: it could write only its folder and a private home of its own, and read those and system locations. To see it:
+
+```
+vf killhook run --name try -- ls ~                                         # Permission denied
+vf killhook run --name try -- sh -c 'echo hi > note.txt && cat note.txt'   # its own folder: hi
+```
+
+To run a real agent, put its command after `--`, and see `docs/CLI.md` for what to allow it: `--env` for the variables it needs, `--allow-ro` for tools under your home, and the model proxy with a budget.
+
 ## What it will do in 0.1
 
 ```
@@ -55,24 +113,6 @@ To be filled in per backend before release 0.1. Until then, assume none.
 | `AGENTS.md` | Instructions for coding agents working in this repository |
 | `BACKLOG.csv` | The work items in machine-readable form |
 | `spec/` | What the code does not yet do against the specification. The record schema and the IETF draft live at [killhook/killhook](https://github.com/killhook/killhook) |
-
-## Requirements
-
-A contained run on Linux needs Landlock ABI 6, which is in **Linux 6.12 or later**. Ubuntu 24.04's 6.8 kernel is too old. On an older kernel `vf killhook run` refuses before the agent starts, with exit status 1:
-
-```
-violetfish: this kernel cannot enforce file scope: <the reason Landlock gives>
-To run without file scope, pass --observed.
-```
-
-`--observed` runs on any kernel, without file scope or signal scope. Check the kernel with `uname -r`.
-
-## Build
-
-```
-cargo build
-cargo test
-```
 
 ## Citing
 
