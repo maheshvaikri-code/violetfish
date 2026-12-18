@@ -6,6 +6,8 @@
 //! rule covers. The services are listeners inside the test.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -97,6 +99,7 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        common::check_records(&self.root);
         let _ = fs::remove_dir_all(&self.root);
     }
 }

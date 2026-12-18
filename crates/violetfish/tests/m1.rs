@@ -4,6 +4,8 @@
 //! Process state is read from /proc on Linux and from `ps` elsewhere.
 #![cfg(unix)]
 
+mod common;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -158,6 +160,7 @@ impl Drop for Env {
             "--reason",
             "test cleanup",
         ]);
+        common::check_records(&self.root);
         let _ = fs::remove_dir_all(&self.root);
     }
 }

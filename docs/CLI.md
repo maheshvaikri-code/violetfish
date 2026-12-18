@@ -171,7 +171,7 @@ Prints the reports of the order named: one for each name the order acted on. Wit
 
 ## Output
 
-Human-readable by default. `--json` prints records in the shapes defined in [`schema/killhook.schema.json`](https://github.com/killhook/killhook/blob/main/schema/killhook.schema.json) at killhook/killhook, without the fields that `spec/README.md` lists as not yet produced.
+Human-readable by default. `--json` prints records in the shapes defined in [`schema/killhook.schema.json`](https://github.com/killhook/killhook/blob/main/schema/killhook.schema.json) at killhook/killhook, without the optional members that `spec/README.md` lists as not yet produced. The test suite checks every order, report and reset it writes against that schema (D-89).
 
 ## Exit status
 

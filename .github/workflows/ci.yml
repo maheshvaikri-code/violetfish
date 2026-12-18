@@ -33,6 +33,17 @@ jobs:
       KILLHOOK_REQUIRE_SYSTEMD: ${{ matrix.systemd }}
     steps:
       - uses: actions/checkout@v4
+      # Item S3: every order, report and reset the tests write is checked
+      # against the KillHook schema, read from upstream at its latest commit.
+      # No copy is kept in this repository.
+      - uses: actions/checkout@v4
+        with:
+          repository: killhook/killhook
+          path: upstream-killhook
+      - name: Use the upstream KillHook schema
+        run: |
+          git -C upstream-killhook log -1 --format='KillHook schema from killhook/killhook at %h (%cs)'
+          echo "KILLHOOK_SCHEMA=$GITHUB_WORKSPACE/upstream-killhook/schema/killhook.schema.json" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

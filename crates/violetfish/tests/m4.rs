@@ -4,6 +4,8 @@
 //! while a run is starting.
 #![cfg(unix)]
 
+mod common;
+
 use killhookd::client;
 use killhookd::paths::Paths;
 use killhookd::sign;
@@ -141,6 +143,7 @@ impl Drop for Env {
                 sleep(Duration::from_millis(20));
             }
         }
+        common::check_records(&self.root);
         let _ = fs::remove_dir_all(&self.root);
     }
 }

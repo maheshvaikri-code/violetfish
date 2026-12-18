@@ -2,6 +2,8 @@
 //! and the name is latched so nothing starts again under it unseen.
 #![cfg(unix)]
 
+mod common;
+
 use killhookd::client;
 use killhookd::paths::Paths;
 use serde_json::Value;
@@ -71,6 +73,7 @@ impl Drop for Env {
             let _ = child.kill();
             let _ = child.wait();
         }
+        common::check_records(&self.root);
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -197,17 +200,27 @@ fn an_agent_does_not_outlive_a_supervisor_killed_with_sigkill() {
         audit.lines().any(|line| line.contains("\"severed\"")),
         "no report of the loss: {audit}"
     );
-    // The order and the report say they were issued by a rule, not by an
-    // operator, and name it.
-    let by_rule = audit
+    // The order says it was issued by a rule, not by an operator, and names
+    // it; the `severed` report names that order. The report itself carries
+    // no issuer: the draft's report has none (item S3).
+    let records: Vec<Value> = audit
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let by_rule: Vec<&Value> = records
+        .iter()
         .filter(|record| {
             record["issued_by"]["type"] == "rule" && record["issued_by"]["id"] == "supervisor-lost"
         })
-        .map(|record| record["type"].as_str().unwrap_or("").to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(by_rule, ["order", "report"], "{audit}");
+        .collect();
+    let kinds: Vec<&str> = by_rule.iter().filter_map(|r| r["type"].as_str()).collect();
+    assert_eq!(kinds, ["order"], "{audit}");
+    let severed: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["type"] == "report" && r["result"] == "severed")
+        .collect();
+    assert_eq!(severed.len(), 1, "{audit}");
+    assert_eq!(severed[0]["order"], by_rule[0]["id"], "{audit}");
 }
 
 /// Item R: a process the supervisor never listed is found by the anchor too.
