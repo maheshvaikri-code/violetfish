@@ -783,6 +783,29 @@ fn s1_a_breaker_report_carries_an_id_of_its_own() {
     assert_ne!(report["id"], order["id"]);
 }
 
+/// S2: a breaker's hold reports its items as observed directly, with the
+/// hold's window.
+#[test]
+fn s2_a_breaker_reports_its_items_basis_and_window() {
+    let env = Env::new("breakerbasis");
+    let stub = Stub::start();
+    env.start(
+        "breakerbasis",
+        &["--upstream", &upstream(&stub), "--loop-limit", "4"],
+        "model_calls.sh",
+        &["50", "same"],
+    );
+    env.wait_for_state("held");
+    let audit = env.audit();
+    let report = audit.iter().find(|r| r["type"] == "report").unwrap();
+    let items = report["items"].as_array().unwrap();
+    assert!(!items.is_empty(), "{report}");
+    for item in items {
+        assert_eq!(item["basis"], "direct", "{report}");
+        assert_eq!(item["window_ms"], 2000, "{report}");
+    }
+}
+
 #[test]
 fn in32b_agent_that_makes_progress_is_left_alone() {
     let env = Env::new("progress");
