@@ -484,6 +484,7 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
         &json!({
             "type": "report",
             "v": PROTOCOL_VERSION,
+            "id": names::new_report_id(),
             "order": id,
             "name": run.name,
             "issued_by": { "type": "rule", "id": RULE },
