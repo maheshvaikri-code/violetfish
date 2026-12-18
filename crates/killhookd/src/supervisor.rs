@@ -332,6 +332,8 @@ fn enforce(level: Level, select: &dyn Fn() -> Vec<Proc>) -> (NameState, &'static
 /// receiver makes: signature, signer's role, shape, and epoch.
 struct Accepted {
     id: String,
+    /// The key that signed it.
+    kid: String,
     target: String,
     payload: Value,
 }
@@ -341,12 +343,159 @@ fn accept(shared: &Shared, request: &Value, kind: &str, role: Role) -> Result<Ac
         .get("jws")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("unsigned: a {kind} must arrive as a signed JWS"))?;
+    // The signature, the key and its role are checked first. Until they
+    // hold, nothing in the record is read, so a record not signed by an
+    // enrolled key learns nothing about which members are allowed, and its
+    // refusal is not logged as if its id and issuer were known (D-90).
     let verified = sign::verify(&shared.paths, jws, role)?;
-    let payload = verified.payload;
+    let id = verified.payload.get("id").cloned().unwrap_or(Value::Null);
+    let kid = verified.kid;
+    check(shared, kind, role, &kid, verified.payload)
+        .map_err(|reason| log_refusal(shared, kind, &id, &kid, reason))
+}
+
+/// Writes the refusal of a signed record to the audit log, with the
+/// record's id, the key that signed it and the reason, and returns the
+/// reason (D-90).
+fn log_refusal(shared: &Shared, kind: &str, id: &Value, kid: &str, reason: String) -> String {
+    let _ = audit::append(
+        &shared.paths,
+        &json!({
+            "type": "refused",
+            "kind": kind,
+            "record": id,
+            "signer": kid,
+            "reason": reason,
+            "at": now_rfc3339(),
+        }),
+    );
+    reason
+}
+
+/// Refuses a signed record that the supervisor will not act on, and logs it.
+fn refuse_record(shared: &Shared, kind: &str, record: &Accepted, reason: &str) -> Value {
+    refuse(&log_refusal(
+        shared,
+        kind,
+        &json!(record.id),
+        &record.kid,
+        reason.to_string(),
+    ))
+}
+
+/// The members draft 00 defines for an order (Section 6.1) and a reset
+/// (Section 9), and for the issuer object in either (Section 5).
+const ORDER_MEMBERS: [&str; 13] = [
+    "type",
+    "v",
+    "id",
+    "target",
+    "level",
+    "reason",
+    "issued_by",
+    "issued_at",
+    "expires_at",
+    "epoch",
+    "deadline",
+    "require",
+    "ext",
+];
+const RESET_MEMBERS: [&str; 10] = [
+    "type",
+    "v",
+    "id",
+    "target",
+    "reason",
+    "issued_by",
+    "issued_at",
+    "expires_at",
+    "epoch",
+    "ext",
+];
+const ISSUER_MEMBERS: [&str; 2] = ["type", "id"];
+
+/// Refuses a record with a member the draft does not define for its type
+/// and version (Section 5). `ext` must be an object whose members are named
+/// by reversed domain names; what they hold is never read, so nothing in
+/// `ext` changes what a record does (D-90).
+fn defined_members(payload: &Value, kind: &str) -> Result<(), String> {
+    let allowed: &[&str] = if kind == "order" {
+        &ORDER_MEMBERS
+    } else {
+        &RESET_MEMBERS
+    };
+    let record = payload
+        .as_object()
+        .ok_or_else(|| format!("{kind} is not a JSON object"))?;
+    if let Some(name) = record.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(format!(
+            "{kind} has a member the draft does not define: {}",
+            shown(name)
+        ));
+    }
+    if let Some(issuer) = record.get("issued_by").and_then(Value::as_object) {
+        if let Some(name) = issuer
+            .keys()
+            .find(|k| !ISSUER_MEMBERS.contains(&k.as_str()))
+        {
+            return Err(format!(
+                "{kind}'s issued_by has a member the draft does not define: {}",
+                shown(name)
+            ));
+        }
+    }
+    if let Some(ext) = record.get("ext") {
+        let ext = ext
+            .as_object()
+            .ok_or_else(|| format!("{kind}'s ext is not an object"))?;
+        if let Some(name) = ext.keys().find(|k| !is_ext_name(k)) {
+            return Err(format!(
+                "{kind}'s ext has a member not named by a reversed domain name: {}",
+                shown(name)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A name of a member of `ext`, as the schema's pattern
+/// `^[a-z0-9-]+(\.[a-z0-9-]+)+$` gives it: two or more labels of lower-case
+/// letters, digits and hyphens, joined by dots.
+fn is_ext_name(name: &str) -> bool {
+    let labels: Vec<&str> = name.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// A member name for a message: quoted, escaped, and cut at 64 characters.
+fn shown(name: &str) -> String {
+    let cut: String = name.chars().take(64).collect();
+    if cut.len() < name.len() {
+        format!("{cut:?}...")
+    } else {
+        format!("{cut:?}")
+    }
+}
+
+/// The checks on a signed record's content, in order: type and version,
+/// the members it may have, then what each member says.
+fn check(
+    shared: &Shared,
+    kind: &str,
+    role: Role,
+    kid: &str,
+    payload: Value,
+) -> Result<Accepted, String> {
     let text = |key: &str| payload.get(key).and_then(Value::as_str);
     if text("type") != Some(kind) || text("v") != Some(PROTOCOL_VERSION) {
         return Err(format!("not a {kind} of a supported version"));
     }
+    defined_members(&payload, kind)?;
     let (Some(id), Some(target), Some(reason)) = (text("id"), text("target"), text("reason"))
     else {
         return Err(format!("{kind} is missing a required member"));
@@ -382,7 +531,7 @@ fn accept(shared: &Shared, request: &Value, kind: &str, role: Role) -> Result<Ac
     sign::accept_record(
         &shared.paths,
         &sign::Stamp {
-            kid: &verified.kid,
+            kid,
             id,
             role,
             epoch,
@@ -397,6 +546,7 @@ fn accept(shared: &Shared, request: &Value, kind: &str, role: Role) -> Result<Ac
     }
     Ok(Accepted {
         id: id.to_string(),
+        kid: kid.to_string(),
         target: target.to_string(),
         payload,
     })
@@ -429,8 +579,10 @@ fn apply_order(shared: &Shared, request: &Value) -> Value {
     };
     let level = match order.payload["level"].as_str().and_then(Level::parse) {
         Some(level @ (Level::Kill | Level::Hold)) => level,
-        Some(_) => return refuse("this level is not implemented yet"),
-        None => return refuse("unknown level"),
+        Some(_) => {
+            return refuse_record(shared, "order", &order, "this level is not implemented yet")
+        }
+        None => return refuse_record(shared, "order", &order, "unknown level"),
     };
     let issued_ms = order.payload["issued_at"].as_str().and_then(parse_rfc3339);
     let run_name = shared.spec.name.as_str();
@@ -460,7 +612,12 @@ fn apply_order(shared: &Shared, request: &Value) -> Value {
             outcomes.push((name, root, outcome));
         }
     } else {
-        return refuse("order target does not cover this run");
+        return refuse_record(
+            shared,
+            "order",
+            &order,
+            "order target does not cover this run",
+        );
     }
 
     // The reports go on record before the new states show, so that whoever
@@ -636,7 +793,12 @@ fn apply_reset(shared: &Shared, request: &Value) -> Value {
             }
         }
     } else {
-        return refuse("reset target does not cover this run");
+        return refuse_record(
+            shared,
+            "reset",
+            &reset,
+            "reset target does not cover this run",
+        );
     }
     drop(children);
     drop(state);
@@ -1512,4 +1674,78 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
         register_dir,
     };
     Ok((paths, spec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ext_names_follow_the_schema_pattern() {
+        for good in ["dev.killhook.example", "org.example-2", "a.b", "0.9-x.y"] {
+            assert!(is_ext_name(good), "{good}");
+        }
+        for bad in [
+            "example",
+            "",
+            ".",
+            "a.",
+            ".a",
+            "a..b",
+            "Dev.example",
+            "dev_x.example",
+            "dev.example ",
+            "dev.exämple",
+        ] {
+            assert!(!is_ext_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_members_the_draft_defines_are_allowed() {
+        let order = json!({
+            "type": "order", "v": "0.1", "id": "o-1", "target": "anl://a/b",
+            "level": "kill", "reason": "r", "issued_by": { "type": "operator", "id": "k" },
+            "issued_at": "t", "expires_at": "t", "epoch": 1, "require": "confirmed",
+            "deadline": "t", "ext": { "dev.killhook.example": { "level": "run" } },
+        });
+        assert_eq!(defined_members(&order, "order"), Ok(()));
+        // The same members, less those only an order has, make a reset.
+        let mut reset = order.clone();
+        for member in ["level", "require", "deadline"] {
+            reset.as_object_mut().unwrap().remove(member);
+        }
+        assert_eq!(defined_members(&reset, "reset"), Ok(()));
+        // Members are read in name order, so the first one named is `deadline`.
+        let error = defined_members(&order, "reset").unwrap_err();
+        assert!(error.contains("\"deadline\""), "{error}");
+
+        let mut extra = order.clone();
+        extra["Colour"] = json!(1);
+        let error = defined_members(&extra, "order").unwrap_err();
+        assert!(error.contains("does not define: \"Colour\""), "{error}");
+        let mut issuer = order.clone();
+        issuer["issued_by"]["name"] = json!("x");
+        let error = defined_members(&issuer, "order").unwrap_err();
+        assert!(
+            error.contains("issued_by") && error.contains("\"name\""),
+            "{error}"
+        );
+        for ext in [json!("x"), json!(["dev.x"]), json!(null), json!(1)] {
+            let mut bad = order.clone();
+            bad["ext"] = ext;
+            let error = defined_members(&bad, "order").unwrap_err();
+            assert!(error.contains("ext is not an object"), "{error}");
+        }
+        assert!(defined_members(&json!([1]), "order").is_err());
+    }
+
+    #[test]
+    fn a_long_member_name_is_cut_in_the_message() {
+        let long = "x".repeat(1000);
+        let message = shown(&long);
+        assert!(message.len() < 80, "{message}");
+        assert!(message.ends_with("..."), "{message}");
+        assert_eq!(shown("a\"b"), "\"a\\\"b\"");
+    }
 }
