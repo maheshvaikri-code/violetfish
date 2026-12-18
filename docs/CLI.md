@@ -103,7 +103,7 @@ Lists runs with name, state, containment, start time, and model calls, tokens an
 vf killhook hold <name or prefix> --reason <text>
 ```
 
-Freezes every run beneath the target, or the child agent the target names. The name is latched as `held`. The order is signed with the operator key; the first use creates that key. If a running agent's supervisor refuses the order or does not answer, the command says the order was NOT applied and exits with status 5; the latch is still set.
+Freezes every run beneath the target, or the child agent the target names. The name is latched as `held`. The order is signed with the operator key; the first use creates that key. If a running agent's supervisor refuses the order or does not answer, the command says the order was NOT applied, with the supervisor's reason, and exits with status 5; the latch is still set.
 
 ## kill
 
@@ -119,7 +119,7 @@ Ends every process of every run beneath the target, or of the child agent the ta
 vf killhook reset <name or prefix> --reason <text>
 ```
 
-Removes the latch. A held run or child resumes, unless a latch above the target still covers it. A killed or severed name may be used by a new `run` or `child`. Reset never starts anything. The reset is signed, and the key must be enrolled for the `reset` role.
+Removes the latch. A held run or child resumes, unless a latch above the target still covers it. If a running agent's supervisor refuses the reset, the command prints its reason and exits with status 1; that agent is unchanged, and the latch is still removed (D-90). A killed or severed name may be used by a new `run` or `child`. Reset never starts anything. The reset is signed, and the key must be enrolled for the `reset` role.
 
 A run held by a breaker resumes, but its next model call is checked again. A run held for its budget is held again at once. A run held by the decoy rule is held again as soon as it sends the decoy again, which an agent does at its next model call, because its conversation still holds it. This is intended: no reset can take the decoy out of the agent's context. Between the reset and that call the run's processes run again, so a tool the agent had already started can act in that window. Reset such a run only to let it write out its state, and only if you accept that; to go on with the work, kill it and start a new run.
 
@@ -144,6 +144,8 @@ Orders and resets are signed. A supervisor acts on one only if the signing key i
 | `revoke` | Stops accepting a key |
 
 Keys live under the state directory, which a contained agent cannot reach.
+
+A supervisor acts on an order or reset only if it has the members the draft defines for it and no others; `ext` is allowed, if it is an object whose member names are reversed domain names, and what it holds is ignored. It checks this after the signature, the key and its role. When it refuses a record that has passed those, it writes a `refused` entry to the audit log with the record's `id`, the signing key (`signer`) and the reason (D-90).
 
 ## Environment
 
@@ -178,7 +180,7 @@ Human-readable by default. `--json` prints records in the shapes defined in [`sc
 | Code | Meaning |
 | --- | --- |
 | 0 | Success. For `kill`: every item confirmed |
-| 1 | Operation failed |
+| 1 | Operation failed. For `reset`: also when a running agent's supervisor refused it |
 | 2 | Usage error |
 | 3 | Refused: the name or an ancestor is latched |
 | 4 | The daemon could not be reached or started |

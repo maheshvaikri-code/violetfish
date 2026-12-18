@@ -12,7 +12,7 @@ that what it cites is never out of date. Change the specification there.
 ## Where the code stands
 
 Checked against killhook/killhook at
-[c96f616](https://github.com/killhook/killhook/commit/c96f616), 17 December
+[c96f616](https://github.com/killhook/killhook/commit/c96f616), 18 December
 2026. When the specification moves, check this list again.
 
 Every order, report and reset the test suite writes validates against the
@@ -22,6 +22,11 @@ push (item S3, D-89). What the records still lack is optional:
 - `ext` on orders, reports and resets;
 - `class` on a tool or credential grant, and `calls` on a report, which come
   with the commit check.
+
+Orders and resets a supervisor receives may carry `ext`: it must be an object
+whose member names are reversed domain names, and what it holds is ignored. A
+record with any other member not defined for it is refused, as Section 5
+requires (item S4, D-90).
 
 The commit check for released calls (Section 8 of the draft, with the call
 token, check, verdict and outcome records) is not implemented. The draft does

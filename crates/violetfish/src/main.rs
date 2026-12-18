@@ -956,6 +956,8 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
     // Each supervisor resumes what the reset covers, unless a latch above
     // the target still covers it.
     let request = json!({ "op": "reset", "jws": jws });
+    // Runs whose supervisor refused the reset: they are unchanged.
+    let mut refused = 0;
     for run in runs_for(&paths, &target)? {
         match client::request(&run, &request, REPLY_TIMEOUT) {
             Ok(reply) if reply["ok"] == json!(true) => {
@@ -963,11 +965,14 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
                     println!("{} resumed", name.as_str().unwrap_or("?"));
                 }
             }
-            Ok(reply) => eprintln!(
-                "{}: reset refused: {}",
-                run.name,
-                reply["error"].as_str().unwrap_or("unknown error")
-            ),
+            Ok(reply) => {
+                refused += 1;
+                eprintln!(
+                    "{}: reset refused: {}",
+                    run.name,
+                    reply["error"].as_str().unwrap_or("unknown error")
+                );
+            }
             Err(e) => eprintln!("{}: supervisor did not answer: {e}", run.name),
         }
     }
@@ -983,6 +988,11 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
             above.name,
             above.state.as_str()
         );
+    }
+    // A refusal is never silent: the command fails (D-90).
+    if refused > 0 {
+        eprintln!("violetfish: {refused} running agent(s) refused the reset and are unchanged");
+        return Ok(EXIT_FAILED);
     }
     Ok(0)
 }

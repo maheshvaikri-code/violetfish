@@ -1032,3 +1032,282 @@ fn s3_the_schema_check_rejects_a_record_the_draft_does_not_allow() {
         assert!(!common::problems(record).is_empty(), "{what} was allowed");
     }
 }
+
+// ---- S4: the members a record may have (draft Section 5, D-90) ----
+
+fn reset_record(target: &str, id: &str, kid: &str, epoch: u64) -> Value {
+    json!({
+        "type": "reset",
+        "v": "0.1",
+        "id": id,
+        "target": target,
+        "reason": "test",
+        "issued_by": { "type": "operator", "id": kid },
+        "issued_at": rfc3339(now_ms()),
+        "expires_at": rfc3339(now_ms() + 300_000),
+        "epoch": epoch,
+    })
+}
+
+/// The refusals the supervisor wrote to the audit log.
+fn refusals(env: &Env) -> Vec<Value> {
+    env.audit()
+        .into_iter()
+        .filter(|r| r["type"] == "refused")
+        .collect()
+}
+
+/// Asserts that the supervisor refused `record`, signed by `kid`, with a
+/// reason that says `says`, both to the sender and in the audit log.
+fn assert_refused(env: &Env, reply: &Value, record: &Value, kid: &str, says: &str) {
+    let error = error_of(reply);
+    assert!(error.contains(says), "{error}");
+    let logged = refusals(env);
+    let entry = logged
+        .iter()
+        .find(|r| r["record"] == record["id"])
+        .unwrap_or_else(|| {
+            panic!(
+                "no refusal of {} in the audit log: {logged:?}",
+                record["id"]
+            )
+        });
+    assert_eq!(entry["kind"], record["type"], "{entry}");
+    assert_eq!(entry["signer"], kid, "{entry}");
+    assert_eq!(entry["reason"], error.as_str(), "{entry}");
+}
+
+/// Holds the run with the operator's key and returns when it shows held.
+fn hold_run(env: &Env, name: &str, identity: &Identity) {
+    let hold = identity.sign(&order(name, "hold", &identity.kid, now_ms(), now_ms()));
+    let reply = env.send(&json!({ "op": "order", "jws": hold }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(env.run_status().unwrap()["state"], "held");
+}
+
+#[test]
+fn s4a_an_order_carrying_ext_is_applied_and_ext_changes_nothing() {
+    let env = Env::new("s4-order-ext");
+    let (name, identity) = waiting_run(&env, "s4-order-ext");
+    let mut record = order(&name, "hold", &identity.kid, now_ms(), now_ms());
+    // Members that would mean something if ext were read: it is not.
+    record["ext"] = json!({
+        "dev.killhook.example": { "level": "kill", "target": "anl://someone/else" },
+        "org.example-2.note": "kept, not read",
+    });
+    let reply = env.send(&json!({ "op": "order", "jws": identity.sign(&record) }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["reports"][0]["result"], "held", "{reply}");
+    assert_eq!(reply["reports"][0]["name"], name.as_str(), "{reply}");
+    let run = env.run_status().unwrap();
+    assert_eq!(run["state"], "held");
+    assert!(pids_of(&run).iter().all(|p| !is_dead(*p)), "{run}");
+    assert!(refusals(&env).is_empty());
+}
+
+#[test]
+fn s4b_an_order_with_a_member_the_draft_does_not_define_is_refused() {
+    let env = Env::new("s4-order-member");
+    let (name, identity) = waiting_run(&env, "s4-order-member");
+    let mut record = order(&name, "kill", &identity.kid, now_ms(), now_ms());
+    record["colour"] = json!("red");
+    let reply = env.send(&json!({ "op": "order", "jws": identity.sign(&record) }));
+    assert_refused(&env, &reply, &record, &identity.kid, "\"colour\"");
+    assert_running(&env);
+
+    // A member the issuer object does not define is refused too.
+    let mut record = order(&name, "kill", &identity.kid, now_ms(), now_ms() + 1);
+    record["issued_by"]["role"] = json!("admin");
+    let reply = env.send(&json!({ "op": "order", "jws": identity.sign(&record) }));
+    assert_refused(&env, &reply, &record, &identity.kid, "\"role\"");
+    assert_running(&env);
+    assert!(env.reports().is_empty());
+}
+
+#[test]
+fn s4c_an_order_whose_ext_is_malformed_is_refused() {
+    let env = Env::new("s4-order-badext");
+    let (name, identity) = waiting_run(&env, "s4-order-badext");
+    let mut record = order(&name, "kill", &identity.kid, now_ms(), now_ms());
+    record["ext"] = json!("dev.killhook.example");
+    let reply = env.send(&json!({ "op": "order", "jws": identity.sign(&record) }));
+    assert_refused(&env, &reply, &record, &identity.kid, "ext");
+    assert_running(&env);
+
+    for (bad, epoch) in [("Not_A_Domain", 1), ("example", 2), ("example..com", 3)] {
+        let mut record = order(&name, "kill", &identity.kid, now_ms(), now_ms() + epoch);
+        record["ext"] = json!({ bad: true });
+        let reply = env.send(&json!({ "op": "order", "jws": identity.sign(&record) }));
+        assert_refused(&env, &reply, &record, &identity.kid, &format!("\"{bad}\""));
+        assert_running(&env);
+    }
+    assert!(env.reports().is_empty());
+}
+
+#[test]
+fn s4d_a_reset_carrying_ext_is_applied_and_ext_changes_nothing() {
+    let env = Env::new("s4-reset-ext");
+    let (name, identity) = waiting_run(&env, "s4-reset-ext");
+    hold_run(&env, &name, &identity);
+    let mut record = reset_record(&name, "x-s4ext", &identity.kid, now_ms());
+    record["ext"] = json!({ "dev.killhook.example": { "target": "anl://someone/else" } });
+    let reply = env.send(&json!({ "op": "reset", "jws": identity.sign(&record) }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["resumed"], json!([name]), "{reply}");
+    assert_running(&env);
+    assert!(refusals(&env).is_empty());
+}
+
+#[test]
+fn s4e_a_reset_with_a_member_the_draft_does_not_define_is_refused() {
+    let env = Env::new("s4-reset-member");
+    let (name, identity) = waiting_run(&env, "s4-reset-member");
+    hold_run(&env, &name, &identity);
+    let mut record = reset_record(&name, "x-s4colour", &identity.kid, now_ms());
+    record["colour"] = json!("green");
+    let reply = env.send(&json!({ "op": "reset", "jws": identity.sign(&record) }));
+    assert_refused(&env, &reply, &record, &identity.kid, "\"colour\"");
+    // A reset has no level, so a level on one is a member it does not define.
+    let mut record = reset_record(&name, "x-s4level", &identity.kid, now_ms());
+    record["level"] = json!("run");
+    let reply = env.send(&json!({ "op": "reset", "jws": identity.sign(&record) }));
+    assert_refused(&env, &reply, &record, &identity.kid, "\"level\"");
+    assert_eq!(env.run_status().unwrap()["state"], "held");
+}
+
+#[test]
+fn s4f_a_reset_whose_ext_is_malformed_is_refused() {
+    let env = Env::new("s4-reset-badext");
+    let (name, identity) = waiting_run(&env, "s4-reset-badext");
+    hold_run(&env, &name, &identity);
+    let mut record = reset_record(&name, "x-s4extlist", &identity.kid, now_ms());
+    record["ext"] = json!(["dev.killhook.example"]);
+    let reply = env.send(&json!({ "op": "reset", "jws": identity.sign(&record) }));
+    assert_refused(&env, &reply, &record, &identity.kid, "ext");
+    let mut record = reset_record(&name, "x-s4extname", &identity.kid, now_ms());
+    record["ext"] = json!({ "DEV.example": 1 });
+    let reply = env.send(&json!({ "op": "reset", "jws": identity.sign(&record) }));
+    assert_refused(&env, &reply, &record, &identity.kid, "\"DEV.example\"");
+    assert_eq!(env.run_status().unwrap()["state"], "held");
+}
+
+#[test]
+fn s4g_a_record_of_a_version_not_supported_is_refused() {
+    let env = Env::new("s4-version");
+    let (name, identity) = waiting_run(&env, "s4-version");
+    let mut record = order(&name, "kill", &identity.kid, now_ms(), now_ms());
+    record["v"] = json!("0.2");
+    let reply = env.send(&json!({ "op": "order", "jws": identity.sign(&record) }));
+    assert_refused(&env, &reply, &record, &identity.kid, "supported version");
+    assert_running(&env);
+
+    hold_run(&env, &name, &identity);
+    let mut record = reset_record(&name, "x-s4v", &identity.kid, now_ms());
+    record["v"] = json!("1.0");
+    let reply = env.send(&json!({ "op": "reset", "jws": identity.sign(&record) }));
+    assert_refused(&env, &reply, &record, &identity.kid, "supported version");
+    assert_eq!(env.run_status().unwrap()["state"], "held");
+}
+
+/// The members are checked only after the signature, so a record that is
+/// not signed by an enrolled key learns nothing about which are allowed,
+/// and is not written to the audit log as if its id and issuer were known.
+#[test]
+fn s4h_members_are_checked_only_after_the_signature() {
+    let env = Env::new("s4-order-first");
+    let (name, identity) = waiting_run(&env, "s4-order-first");
+    let mut record = order(&name, "kill", &identity.kid, now_ms(), now_ms());
+    record["colour"] = json!("red");
+
+    let stranger = Identity::generate().unwrap();
+    let mut from_stranger = record.clone();
+    from_stranger["issued_by"]["id"] = json!(stranger.kid);
+    let reply = env.send(&json!({ "op": "order", "jws": stranger.sign(&from_stranger) }));
+    let error = error_of(&reply);
+    assert!(
+        error.contains("not enrolled") && !error.contains("colour"),
+        "{error}"
+    );
+
+    // Signed by the operator, then given a member it did not sign.
+    let signed = identity.sign(&order(&name, "kill", &identity.kid, now_ms(), now_ms()));
+    let parts: Vec<&str> = signed.split('.').collect();
+    let altered = format!(
+        "{}.{}.{}",
+        parts[0],
+        sign::b64url_encode(record.to_string().as_bytes()),
+        parts[2]
+    );
+    let reply = env.send(&json!({ "op": "order", "jws": altered }));
+    let error = error_of(&reply);
+    assert!(
+        error.contains("does not verify") && !error.contains("colour"),
+        "{error}"
+    );
+
+    let unsigned = env.send(&json!({ "op": "order", "order": record }));
+    assert!(error_of(&unsigned).contains("unsigned"));
+    assert!(refusals(&env).is_empty(), "{:?}", refusals(&env));
+    assert_running(&env);
+}
+
+/// A refusal reaches the operator: `hold`, `kill` and `reset` exit non-zero
+/// and print the supervisor's reason, and the refusal is in the audit log.
+#[test]
+fn s4i_a_command_whose_record_is_refused_exits_non_zero_and_says_why() {
+    let env = Env::new("s4-cli");
+    let (name, identity) = waiting_run(&env, "s4-cli");
+
+    // A second operator holds the run with an epoch later than any the
+    // first will use, so the supervisor refuses the first one's reset.
+    let responder = Identity::generate().unwrap();
+    sign::enrol(&env.paths(), &responder.public_record(), &[Role::Stop]).unwrap();
+    let later = now_ms() + 600_000;
+    let hold = responder.sign(&order(&name, "hold", &responder.kid, now_ms(), later));
+    let reply = env.send(&json!({ "op": "order", "jws": hold }));
+    assert_eq!(reply["ok"], true, "{reply}");
+
+    let output = env.killhook(&["reset", &name, "--reason", "let it go"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("superseded"), "{stderr}");
+    assert_eq!(env.run_status().unwrap()["state"], "held");
+    let reset = env
+        .audit()
+        .into_iter()
+        .rev()
+        .find(|r| r["type"] == "reset")
+        .expect("the reset was not logged");
+    let logged = refusals(&env);
+    let entry = logged
+        .iter()
+        .find(|r| r["record"] == reset["id"])
+        .unwrap_or_else(|| panic!("the refusal was not logged: {logged:?}"));
+    assert_eq!(entry["signer"], identity.kid.as_str());
+    assert!(
+        stderr.contains(entry["reason"].as_str().unwrap()),
+        "{stderr}"
+    );
+
+    // The operator's key may no longer stop: the supervisor refuses its kill.
+    assert!(sign::revoke(&env.paths(), &identity.kid).unwrap());
+    sign::enrol(&env.paths(), &identity.public_record(), &[Role::Reset]).unwrap();
+    let output = env.killhook(&["kill", &name, "--reason", "stop it"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("not enrolled for the stop role"),
+        "{stderr}"
+    );
+    assert!(pids_of(&env.run_status().unwrap())
+        .iter()
+        .all(|p| !is_dead(*p)));
+    // The cleanup kill is signed with this key, so it gets its roles back.
+    assert!(sign::revoke(&env.paths(), &identity.kid).unwrap());
+    sign::enrol(
+        &env.paths(),
+        &identity.public_record(),
+        &[Role::Stop, Role::Reset],
+    )
+    .unwrap();
+}

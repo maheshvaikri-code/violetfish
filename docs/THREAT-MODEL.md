@@ -29,7 +29,7 @@ The agent is assumed able to run arbitrary code as the sandboxed user.
 | Ignoring a stop | Kill and freeze applied from outside the process tree | Supervisor |
 | Detached children surviving | Location-wide kill and enumeration | Supervisor and backend |
 | Restarting after a kill | Latched name, persisted outside the sandbox | State store |
-| Forged, altered or replayed orders | Ed25519 signature by an enrolled key, expiry, epoch | Supervisor |
+| Forged, altered or replayed orders | Ed25519 signature by an enrolled key, expiry, epoch. Only the members the draft defines are accepted, checked after the signature, so an unsigned record cannot learn which are allowed; `ext` is never read. Refusals of signed records are written to the audit log (D-90) | Supervisor |
 | A responder letting an agent continue without authority | `stop` and `reset` are separate roles, enrolled per key | Supervisor |
 | Unlatching itself | Socket, state and keys unreachable from the sandbox; reset needs a key enrolled for `reset` | Backend and supervisor |
 | Keeping the supervisor too busy to take an order | One thread per connection; connections from inside the run are capped and time-limited | Supervisor |
