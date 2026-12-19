@@ -56,7 +56,7 @@ One `killhookd` supervisor process per run (decision D-21).
 
 - The first `hold`, `kill` or `reset` creates an operator key under the state directory and enrols it on this machine for both roles. `vf keys show` prints the public part to enrol elsewhere.
 - Roles are `stop` (hold and kill) and `reset`. They are enrolled per key, so a responder can be allowed to stop agents without being allowed to let them continue.
-- A supervisor checks, in order: signature, the signer's role, the record's type and version, the members it has, the record's shape, expiry, epoch, target. The first failure refuses the record. Only the members the draft defines are accepted, and `ext` if it is an object with reversed-domain names; what `ext` holds is never read (D-90). A refusal after the signature check is written to the audit log with the record's id, the signing key and the reason, and `hold`, `kill` and `reset` print the reason and exit non-zero.
+- A supervisor checks, in order: signature, the signer's role, the record's type and version, the members it has, the record's shape, expiry, epoch, target. The first failure refuses the record. Only the members the draft defines are accepted, and `ext` if it is an object with reversed-domain names; what `ext` holds is never read (D-90). The issuer type, target, level, required stage and issue time are checked before the record is accepted (D-91). A refusal after the signature check is written to the audit log with the record's id, the signing key and the reason, and `hold`, `kill` and `reset` print the reason and exit non-zero.
 - Replay: a supervisor refuses a record it has already acted on. Accepted records are kept on disk until they expire, and an order is refused if a later reset of the same name from the same key has been accepted, and the reverse. Orders issued at the same moment are all accepted, in any order. A captured hold cannot be sent again after a later reset.
 - The JWS algorithm identifier is `Ed25519`, the name RFC 9864 registers. The older `EdDSA` and unsigned tokens are refused (D-29).
 - Every issued record is written to the audit log followed by a line holding its signature, so the log can be checked later against the enrolled keys.
@@ -183,6 +183,30 @@ Section 5 of draft 00 lets a record carry `ext`, whose members a receiver ignore
 - **Already held.** A record whose `v` is not `0.1` was already refused, but the refusal was not logged. Members were already read only after the signature check.
 - **Tested** by nine new tests in `m2.rs`, and unit tests in `supervisor.rs` of the member lists, the `ext` name pattern, and a long member name cut in the message. On Aroora (Ubuntu 26.04.1, kernel 7.0.0-48-generic) on 18 December 2026, six of the nine failed before the change: an order and a reset with an undefined member, each with a malformed `ext`, the version refusal (not logged), and `reset` refused by a supervisor (exit status 0). Three passed before it: an order and a reset with `ext` were applied as if it were absent, and members were already checked only after the signature. After the change, the full check, with the schema from killhook/killhook at `c96f616`: fmt and clippy clean, 212 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, and `m7.rs` and `m8.rs` with `KILLHOOK_SYSTEMD=1` passed in each of 3 rounds. Probes with `--with-sudo`: 66 passed and 0 failed. A first probe run failed P05 twice because of a run left behind by an earlier, failed attempt at one of the new tests. That run was under another state directory, and its supervisor answered the probe. With that run stopped, all 66 passed on the same tree.
 - **Not done here.** Refusals before the signature check (unsigned, a key not enrolled or without the role, a signature that does not verify, an issuer that is not the signing key) are answered to the sender but not logged, as before. `reset` still exits 0 when a supervisor does not answer. Member values are not checked against the schema, only member names: an `unknown level`, for example, is refused as before, by the existing checks. Records VioletFish writes carry no `ext`. Not tested on macOS except by CI.
+
+## What a record's members say is checked, 18 December 2026 (item T, D-91)
+
+S4 checked which members an order or reset has. This checks what some of them say.
+
+- **Change.** Before a record is accepted, a supervisor refuses:
+  - an issuer type the draft does not define, and a reset whose issuer is not an `operator` (Section 9);
+  - a target that is not a valid name or prefix, with a message that says so. Before, it said the target did not cover the run;
+  - an order whose `level` is not `kill` or `hold`, or whose `require` is not one of the four stages;
+  - an `issued_at` that is not an RFC 3339 time.
+- **Found and fixed.** An order with an unknown or unimplemented level used to be refused only after it had been accepted. Its id was recorded as used and its epoch raised the run's, so a later reset issued before it was refused as superseded. The level is now checked first, and a refused order leaves nothing behind (D-91).
+- **Unchanged, and documented here.**
+  - `id` must be 1 to 80 letters, digits, `-` and `_`. The schema allows any string of up to 128 characters, so some ids the draft allows are refused, as "record has an unusable identifier".
+  - `expires_at` has no upper limit: a record valid for years is accepted, and kept on disk until it expires.
+  - An `epoch` written `7.0` is refused. JSON Schema counts it as an integer; the code reads only integers.
+  - Repeated epochs are accepted, as the draft requires (Section 6.2).
+- **Tested** by four new tests in `m2.rs`. On Aroora (Ubuntu 26.04.1, kernel 7.0.0-48-generic) on 18 December 2026, all four failed before the change and passed after:
+  - an order with issuer type `robot` killed the run;
+  - an order with `issued_at` `yesterday` killed the run;
+  - an invalid target was refused as not covering the run;
+  - a reset after a refused `throttle` order was refused as superseded.
+
+  Full check the same day, with the schema from killhook/killhook at `c96f616`: fmt and clippy clean, 216 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, `m7.rs` and `m8.rs` with `KILLHOOK_SYSTEMD=1` passed in each of 3 rounds, and probes with `--with-sudo` 66 passed and 0 failed.
+- **Not tested.** `deadline` is not checked, since `halt` is refused anyway. Not tested on macOS except by CI.
 
 ## A supervisor that does not answer, 19 December 2026 (item U, D-92 to D-98)
 

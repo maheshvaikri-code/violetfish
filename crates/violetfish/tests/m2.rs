@@ -1312,6 +1312,127 @@ fn s4i_a_command_whose_record_is_refused_exits_non_zero_and_says_why() {
     .unwrap();
 }
 
+// ---- T: the values a record's members may take (D-91) ----
+
+#[test]
+fn t1_a_record_whose_issuer_type_is_not_allowed_is_refused() {
+    let env = Env::new("t-issuer");
+    let (name, identity) = waiting_run(&env, "t-issuer");
+    // An issuer type the draft does not have.
+    let mut record = order(&name, "kill", &identity.kid, now_ms(), now_ms());
+    record["issued_by"]["type"] = json!("robot");
+    let reply = env.send(&json!({ "op": "order", "jws": identity.sign(&record) }));
+    assert_refused(&env, &reply, &record, &identity.kid, "issuer type");
+    assert_running(&env);
+
+    // A reset must be issued by an operator (draft Section 9).
+    hold_run(&env, &name, &identity);
+    let mut record = reset_record(&name, "x-trule", &identity.kid, now_ms());
+    record["issued_by"]["type"] = json!("rule");
+    let reply = env.send(&json!({ "op": "reset", "jws": identity.sign(&record) }));
+    assert_refused(&env, &reply, &record, &identity.kid, "operator");
+    assert_eq!(env.run_status().unwrap()["state"], "held");
+}
+
+/// An order whose level is not applied is refused before it is accepted:
+/// its id stays unused and the run's epoch does not rise, so a later reset
+/// is not superseded by it.
+#[test]
+fn t2_an_order_whose_level_is_not_applied_leaves_no_trace() {
+    let env = Env::new("t-level");
+    let (name, identity) = waiting_run(&env, "t-level");
+    hold_run(&env, &name, &identity);
+    let later = now_ms() + 600_000;
+    for (level, says) in [("throttle", "not implemented"), ("pause", "unknown level")] {
+        let mut record = order(&name, level, &identity.kid, now_ms(), later);
+        record["id"] = json!(format!("o-t{level}"));
+        let reply = env.send(&json!({ "op": "order", "jws": identity.sign(&record) }));
+        assert_refused(&env, &reply, &record, &identity.kid, says);
+    }
+    // Its epoch is not the run's: a reset issued before it still applies.
+    let reset = reset_record(&name, "x-tlevel", &identity.kid, now_ms());
+    let reply = env.send(&json!({ "op": "reset", "jws": identity.sign(&reset) }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_running(&env);
+    // Its id is unused: an order with the same id is applied.
+    let mut hold = order(&name, "hold", &identity.kid, now_ms(), now_ms());
+    hold["id"] = json!("o-tthrottle");
+    let reply = env.send(&json!({ "op": "order", "jws": identity.sign(&hold) }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(env.run_status().unwrap()["state"], "held");
+}
+
+#[test]
+fn t3_issued_at_and_require_must_be_well_formed() {
+    let env = Env::new("t-fields");
+    let (name, identity) = waiting_run(&env, "t-fields");
+    let mut cases = Vec::new();
+    let mut bad_time = order(&name, "kill", &identity.kid, now_ms(), now_ms());
+    bad_time["issued_at"] = json!("yesterday");
+    cases.push((bad_time, "issued_at"));
+    let mut no_time = order(&name, "kill", &identity.kid, now_ms(), now_ms() + 1);
+    no_time.as_object_mut().unwrap().remove("issued_at");
+    cases.push((no_time, "issued_at"));
+    let mut bad_stage = order(&name, "kill", &identity.kid, now_ms(), now_ms() + 2);
+    bad_stage["require"] = json!("terminated");
+    cases.push((bad_stage, "require"));
+    let mut no_stage = order(&name, "kill", &identity.kid, now_ms(), now_ms() + 3);
+    no_stage.as_object_mut().unwrap().remove("require");
+    cases.push((no_stage, "require"));
+    for (record, says) in &cases {
+        let reply = env.send(&json!({ "op": "order", "jws": identity.sign(record) }));
+        assert_refused(&env, &reply, record, &identity.kid, says);
+        assert_running(&env);
+    }
+
+    hold_run(&env, &name, &identity);
+    let mut reset = reset_record(&name, "x-ttime", &identity.kid, now_ms());
+    reset["issued_at"] = json!("2026-13-01T00:00:00Z");
+    let reply = env.send(&json!({ "op": "reset", "jws": identity.sign(&reset) }));
+    assert_refused(&env, &reply, &reset, &identity.kid, "issued_at");
+    assert_eq!(env.run_status().unwrap()["state"], "held");
+}
+
+#[test]
+fn t4_an_invalid_target_is_refused_as_invalid() {
+    let env = Env::new("t-target");
+    let (name, identity) = waiting_run(&env, "t-target");
+    for (target, epoch) in [
+        ("coder", 0),
+        ("anl://Alex/coder", 1),
+        ("anl://alex//coder", 2),
+    ] {
+        let mut record = order(&name, "kill", &identity.kid, now_ms(), now_ms() + epoch);
+        record["target"] = json!(target);
+        let reply = env.send(&json!({ "op": "order", "jws": identity.sign(&record) }));
+        assert_refused(
+            &env,
+            &reply,
+            &record,
+            &identity.kid,
+            "not a valid name or prefix",
+        );
+        assert_running(&env);
+    }
+    // A valid name that does not cover the run still says so.
+    let record = order(
+        "anl://someone/else",
+        "kill",
+        &identity.kid,
+        now_ms(),
+        now_ms() + 3,
+    );
+    let reply = env.send(&json!({ "op": "order", "jws": identity.sign(&record) }));
+    assert_refused(
+        &env,
+        &reply,
+        &record,
+        &identity.kid,
+        "does not cover this run",
+    );
+    assert_running(&env);
+}
+
 // ---- U: a hold arriving after a kill (D-96) ----
 
 #[test]
