@@ -1,0 +1,21 @@
+part	case	samples	median_ms	p95_ms	max_ms
+checks	go	200	0.214	0.248	0.437
+checks	wait	200	0.226	0.276	0.332
+checks	abort	200	0.233	0.257	0.328
+log-index-build	100 records, 11769 bytes	3	0.000	0.000	0.000
+log-check-go	100 records	200	0.219	0.248	0.403
+log-index-build	10000 records, 1197024 bytes	3	7.000	7.000	7.000
+log-check-go	10000 records	200	0.229	0.271	0.426
+log-index-build	100000 records, 12070273 bytes	3	80.000	82.000	82.000
+log-check-go	100000 records	200	0.234	0.282	0.624
+orders	hold issued to first wait	200	0.000	1.000	2.000
+orders	kill issued to first abort	200	1.000	2.000	2.000
+gate	route not checked	200	0.318	0.403	0.581
+gate	checked pending	200	0.388	0.434	0.514
+gate	checked final, --final-hold 0	200	0.382	0.446	0.558
+gate	checked final, --final-hold 500 (default)	200	500.699	500.864	501.016
+window	trials	200
+window	committed	200
+window	aborted	0
+window	committed after the kill was issued	0
+window	go to the end of the call, committed	200	0.000	1.000	1.000

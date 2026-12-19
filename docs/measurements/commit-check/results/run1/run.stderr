@@ -1,0 +1,6 @@
+cc-measure: 200 samples; load 4.81 4.02 2.73 3/1204 881723
+cc-measure: checks took 0 s; load 4.81 4.02 2.73 4/1204 882325
+cc-measure: log took 2 s; load 4.81 4.02 2.73 3/1218 883093
+cc-measure: orders took 1431 s; load 1.56 1.38 1.38 2/1117 921815
+cc-measure: gate took 119 s; load 1.43 1.47 1.42 4/1129 924592
+cc-measure: window took 8 s; load 1.44 1.47 1.42 3/1115 929846

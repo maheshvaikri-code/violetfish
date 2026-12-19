@@ -300,17 +300,34 @@ All on Linux, contained, against `kh-receiver` on loopback, with random credenti
 
 ## Measurements (condition 6)
 
-Measured on Aroora and on the Linux CI runners. Each figure is over at least 200 calls and is given as median, 95th percentile and maximum:
+Measured on Aroora (12 cores, Linux 7.0) on 19 December 2026, with release builds of this tree. The program, how to run it and the raw output are in [`docs/measurements/commit-check/`](measurements/commit-check/). There were three runs, one after another, of 200 samples per figure; each range below runs from the lowest of the three to the highest. Times are in milliseconds, as median / 95th percentile / maximum. The Linux CI runners were not measured.
 
-- **go:** from the receiver sending a check to having the verdict, with no latch;
-- **wait:** the same, with the run held; and from the hold's order being issued to the first wait the receiver gets;
-- **abort:** the same, with the run killed; and from the kill's order being issued to the first abort the receiver gets;
-- **the go window (§12.8):** how often an order issued after a go still lets the effect be committed, and by how much it was late;
-- **the gate's added time:** a call through a checked route against the same call through an unchecked one;
-- **the final hold (D-80):** a `final` call's added time at the gate with `--final-hold 500` against `--final-hold 0`, so that the hold's cost is known apart from the gate's;
-- **the audit log's size:** the check times above with a short audit log, and with logs of 10,000 and of 100,000 records, so that the index (D-110) shows the check time does not grow with the log; and how long the check service takes to build its index from each when it starts.
+| What | Draft's default | Measured |
+| --- | --- | --- |
+| A check, go (no latch) | | 0.21–0.27 / 0.25–0.29 / 0.39–0.44 |
+| A check, wait (held) | | 0.22–0.26 / 0.28–0.29 / 0.31–0.33 |
+| A check, abort (killed) | | 0.23 / 0.25–0.30 / 0.31–0.33 |
+| A check, go, with an audit log of 100 records | | 0.22 / 0.25–0.29 / 0.36–0.40 |
+| The same, 10,000 records (1.2 MB) | | 0.22–0.23 / 0.27–0.30 / 0.43–0.57 |
+| The same, 100,000 records (12.1 MB) | | 0.23–0.24 / 0.27–0.28 / 0.45–0.62 |
+| Building the index at start: 100, 10,000, 100,000 records | | 0, 7–8, 76–82 (three starts per run, whole ms) |
+| From a hold's `issued_at` to the first wait | wait limit 5 min | 0 / 1 / 2–3 |
+| From a kill's `issued_at` to the first abort | | 1 / 2 / 2–5 |
+| A call through the proxy, route not checked | | 0.32–0.46 / 0.40–0.64 / 0.54–2.41 |
+| The same, checked, `pending` | token expiry 30 s | 0.39–0.56 / 0.43–0.83 / 0.51–1.39 |
+| The same, checked, `final`, `--final-hold 0` | | 0.38–0.54 / 0.45–0.76 / 0.56–1.09 |
+| The same, checked, `final`, `--final-hold 500` | final hold 500 ms | 500.70–500.75 / 500.86–500.97 / 501.02–502.37 |
+| The go window in use: from the go to the end of the call, at `kh-receiver` | go valid about 500 ms | 0 / 1 / 1 |
 
-They go in this document, beside the draft's defaults: go valid for about 500 ms, token expiry 30 s, three tries, a 5-minute wait limit, and the final hold's 500 ms. `kh-receiver`'s commit delay of 3 s is not a default of the draft, and its share of a `pending` call's time is given apart.
+What they show:
+- **A check takes about a quarter of a millisecond,** whatever the verdict, and does not grow with the audit log: with 100,000 records it is within 0.02 ms of the median with 100. Building the index is the cost the log's size has, about 0.8 ms per 1,000 records, once at start (D-110).
+- **An order reaches the next check within the log's resolution.** The first wait or abort comes within 0 to 5 ms of the order's `issued_at`, measured by a client checking without pause. Both ends are clock times in whole milliseconds, and a kill's figure includes the latch being written after `issued_at`.
+- **The gate adds 0.05 to 0.10 ms** to a call (the medians of `pending` against the route not checked). The final hold adds its own length and 0.2 to 0.4 ms more (D-80). Every case is far inside a token's 30 s.
+- **The go window was never used.** In 600 trials a final call went through the gate to `kh-receiver`, and the program issued a kill as soon as the release was in the log. Every call was committed, none aborted, and none was committed after the kill was issued: `kh-receiver` had appended within a millisecond of its go, before the kill. So the 500 ms a go stays valid is a bound far from what is used here. It is the time a slower receiving system could take to act on a go after an order; nothing here measures that.
+- **Not measured:**
+  - the number of tries, 3, which matters only when the check service does not answer;
+  - `kh-receiver`'s commit delay. A `pending` call is answered 202 at once, so its time to the agent is the gate's figure above. Its effect is committed after the commit delay (3 s by default, the owner's and not the draft's, D-83) and one more check.
+- **The third run's load was higher,** 3.7 to 4.2 during its orders and gate parts against about 1.5 in the others; the cause was not found. Its gate figures are the high ends of the ranges.
 
 ## What this does not do
 
