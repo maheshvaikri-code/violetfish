@@ -1,0 +1,10 @@
+{
+  "body": "{\"at\":\"2026-12-19T12:00:03.200Z\",\"call\":\"eyJhbGciOiJFZDI1NTE5Iiwia2lkIjoiay0xYWQyNjIyYTc0YzBjMWRhIiwidHlwIjoia2lsbGhvb2srandzIn0.eyJjbGFzcyI6InBlbmRpbmciLCJkaWdlc3QiOiJPU0ZBU1c0YnJEWGhqWm5xUzFkVUhtN241VHpiSmdlVzdxRUlsSUJWRll3IiwiZXhwaXJlc19hdCI6IjIwMjYtMTItMTlUMTI6MDA6MzAuMDAwWiIsImlkIjoiYy12ZWN0b3ItcGVuZGluZyIsIm5hbWUiOiJhbmw6Ly90ZXN0ZXIvYWdlbnQvci0xIiwidHlwZSI6ImNhbGwiLCJ2IjoiMC4xIn0.8EvguGQzR9akfL0nuU-fX5EzepnAukSLUbu2twN_zcabzFasMDP_h8G-wwbTiwJQRq3Q5U-OxfGPqAQRrUw-AQ\",\"outcome\":0,\"type\":\"outcome\",\"v\":\"0.1\"}",
+  "record": {
+    "at": "2026-12-19T12:00:03.200Z",
+    "call": "eyJhbGciOiJFZDI1NTE5Iiwia2lkIjoiay0xYWQyNjIyYTc0YzBjMWRhIiwidHlwIjoia2lsbGhvb2srandzIn0.eyJjbGFzcyI6InBlbmRpbmciLCJkaWdlc3QiOiJPU0ZBU1c0YnJEWGhqWm5xUzFkVUhtN241VHpiSmdlVzdxRUlsSUJWRll3IiwiZXhwaXJlc19hdCI6IjIwMjYtMTItMTlUMTI6MDA6MzAuMDAwWiIsImlkIjoiYy12ZWN0b3ItcGVuZGluZyIsIm5hbWUiOiJhbmw6Ly90ZXN0ZXIvYWdlbnQvci0xIiwidHlwZSI6ImNhbGwiLCJ2IjoiMC4xIn0.8EvguGQzR9akfL0nuU-fX5EzepnAukSLUbu2twN_zcabzFasMDP_h8G-wwbTiwJQRq3Q5U-OxfGPqAQRrUw-AQ",
+    "outcome": 0,
+    "type": "outcome",
+    "v": "0.1"
+  }
+}

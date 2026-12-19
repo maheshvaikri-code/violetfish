@@ -129,7 +129,7 @@ fn ensure_dirs(paths: &Paths) -> io::Result<()> {
     Ok(())
 }
 
-fn invalid(message: impl Into<String>) -> io::Error {
+pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
@@ -152,7 +152,7 @@ fn write_atomic(target: &PathBuf, bytes: &[u8], mode: u32) -> io::Result<()> {
 /// Creates `target` with `bytes` only if it does not exist yet, so that of
 /// several processes doing the same, exactly one succeeds. Returns whether
 /// this call created it. A reader never sees a partial file.
-fn create_once(target: &Path, bytes: &[u8]) -> io::Result<bool> {
+pub(crate) fn create_once(target: &Path, bytes: &[u8]) -> io::Result<bool> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let tmp = target.with_extension(format!(
         "new{}-{}",
@@ -184,7 +184,7 @@ pub struct Identity {
 }
 
 impl Identity {
-    fn from_seed(seed: [u8; 32]) -> Identity {
+    pub(crate) fn from_seed(seed: [u8; 32]) -> Identity {
         let key = SigningKey::from_bytes(&seed);
         let kid = format!("k-{}", hex(&key.verifying_key().to_bytes()[..8]));
         Identity { kid, key }
@@ -195,6 +195,11 @@ impl Identity {
         let mut seed = [0u8; 32];
         fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
         Ok(Identity::from_seed(seed))
+    }
+
+    /// The secret seed, base64url, for a key file. Never printed.
+    pub(crate) fn seed_b64(&self) -> String {
+        b64url_encode(self.key.as_bytes())
     }
 
     pub fn public_b64(&self) -> String {
