@@ -176,7 +176,7 @@ Prints the reports of the order named: one for each name the order acted on. Wit
 vf killhook calls <name or prefix> [--json]
 ```
 
-Lists every call released at or beneath the target through a checked route of the commit check (`docs/COMMIT-CHECK.md`), oldest first: call id, name, class, the time it was released, its last verdict (go, wait, or abort with its reason, and the step; "none" if it was never checked), and its outcome (committed, aborted, partial, undone, undo failed, indeterminate, or "unknown" when none was received). It reads the audit log, so it works whether or not the check service is running (D-100).
+Lists every call released at or beneath the target through a checked route of the commit check (`docs/COMMIT-CHECK.md`), oldest first: call id, name, class, the time it was released, its last verdict (go, wait, or abort with its reason, and the step; "none" if it was never checked), and its outcome (committed, aborted, partial, undone, undo failed, indeterminate, or "unknown" when none was received). It reads the audit log, so it works whether or not the check service is running (D-111).
 
 With `--json` it prints `{"calls": [...]}`. Each entry has the schema's `releasedCall` members, `call_id`, `class` and `outcome` (a number, or "unknown"), and VioletFish's `name`, `released_at` and `last_verdict` (`null`, or `{"verdict", "step", "reason", "at"}` with `reason` only on abort). Entries are not records of the draft: no `type`, not signed.
 

@@ -1,0 +1,17 @@
+{
+  "jws": "eyJhbGciOiJFZDI1NTE5Iiwia2lkIjoiay0xYWQyNjIyYTc0YzBjMWRhIiwidHlwIjoia2lsbGhvb2srandzIn0.eyJjYWxsX2lkIjoiYy12ZWN0b3ItcGVuZGluZyIsImV4dCI6eyJkZXYudmlvbGV0ZmlzaC5jaGVjay1iaW5kaW5nIjp7ImNoZWNrX3NoYTI1NiI6ImU4aHZJQWZXNHRxRDRPTjhJSjFHZXp5YnB3d1UwTU5kdzc0U0xQOG5xWFEiLCJpc3N1ZWRfYXQiOiIyMDI2LTEyLTE5VDEyOjAwOjAwLjEwMFoifX0sInJlYXNvbiI6MjAsInN0ZXAiOjEsInR5cGUiOiJ2ZXJkaWN0IiwidiI6IjAuMSIsInZlcmRpY3QiOjJ9.YMdiQAVsK0PE73pZWvU33gU2ho38udN-gVGW68aURmJQ3HPy_vKpNyWKayoBdOjjYjPRoZm6RHvQY8pUB3X2BA",
+  "payload": {
+    "call_id": "c-vector-pending",
+    "ext": {
+      "dev.violetfish.check-binding": {
+        "check_sha256": "e8hvIAfW4tqD4ON8IJ1GezybpwwU0MNdw74SLP8nqXQ",
+        "issued_at": "2026-12-19T12:00:00.100Z"
+      }
+    },
+    "reason": 20,
+    "step": 1,
+    "type": "verdict",
+    "v": "0.1",
+    "verdict": 2
+  }
+}

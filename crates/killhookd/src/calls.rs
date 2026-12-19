@@ -1,4 +1,4 @@
-//! The index of released calls that the commit check keeps (D-99): built
+//! The index of released calls that the commit check keeps (D-110): built
 //! from the audit log, which stays the source of truth, and brought up to
 //! date by reading only what was appended since it last read.
 //!
@@ -196,7 +196,7 @@ impl Index {
     }
 
     /// The released calls at or beneath `target`, as `vf killhook calls
-    /// --json` prints them (D-100).
+    /// --json` prints them (D-111).
     pub fn listing(&self, target: &str) -> Value {
         let calls: Vec<Value> = self
             .released(target)

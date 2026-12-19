@@ -170,4 +170,137 @@ mod tests {
         assert!(verify("not a key", &signed).is_err());
         fs::remove_dir_all(&paths.state).unwrap();
     }
+
+    // ---- Shared test vectors for the commit check ----
+    //
+    // `tests/vectors/commit-check/` holds the records both the check service
+    // and `kh-receiver` are tested against: a Warden test key pair, a
+    // `pending` and a `final` call token, a check, a verdict of each kind and
+    // an outcome. They come from a fixed seed and fixed times, so they are
+    // the same each time they are made. Regenerate with
+    // `cargo test -p killhookd --lib -- --ignored write_commit_check_vectors`.
+
+    use sha2::{Digest, Sha256};
+
+    fn vectors_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/vectors/commit-check")
+    }
+
+    fn b64_sha256(bytes: &[u8]) -> String {
+        sign::b64url_encode(&Sha256::digest(bytes))
+    }
+
+    /// Every vector file, by name, with its contents.
+    fn commit_check_vectors() -> Vec<(&'static str, String)> {
+        let seed: [u8; 32] =
+            Sha256::digest(b"VioletFish commit-check test vectors: a test key, never a real one")
+                .into();
+        let key = Identity::from_seed(seed);
+        let name = "anl://tester/agent/r-1";
+        let pretty = |value: &Value| format!("{}\n", serde_json::to_string_pretty(value).unwrap());
+
+        let mut files = vec![(
+            "warden-test-key.json",
+            pretty(&json!({
+                "comment": "A Warden key for tests only. Never registered anywhere real.",
+                "kid": key.kid, "alg": ALG, "seed": key.seed_b64(), "public": key.public_b64(),
+            })),
+        )];
+        // D-73: method, a line feed, the request target, a line feed, the
+        // body; SHA-256, base64url without padding.
+        let action = |body: &str| json!({ "method": "POST", "target": "/append", "body": body });
+        let digest = |action: &Value| {
+            b64_sha256(
+                format!(
+                    "{}\n{}\n{}",
+                    action["method"].as_str().unwrap(),
+                    action["target"].as_str().unwrap(),
+                    action["body"].as_str().unwrap()
+                )
+                .as_bytes(),
+            )
+        };
+        let mut tokens = Vec::new();
+        for (file, class, id, body) in [
+            (
+                "call-token-pending.json",
+                "pending",
+                "c-vector-pending",
+                "a pending line\n",
+            ),
+            (
+                "call-token-final.json",
+                "final",
+                "c-vector-final",
+                "a final line\n",
+            ),
+        ] {
+            let action = action(body);
+            let payload = json!({
+                "type": "call", "v": "0.1", "id": id, "name": name,
+                "digest": digest(&action), "class": class,
+                "expires_at": "2026-12-19T12:00:30.000Z",
+            });
+            let jws = key.sign(&payload);
+            tokens.push(jws.clone());
+            files.push((
+                file,
+                pretty(&json!({ "action": action, "payload": payload, "jws": jws })),
+            ));
+        }
+        let check = json!({ "type": "check", "v": "0.1", "call": tokens[0], "step": 1 });
+        let check_body = check.to_string();
+        files.push((
+            "check.json",
+            pretty(&json!({ "record": check, "body": check_body })),
+        ));
+        for (file, verdict, reason) in [
+            ("verdict-go.json", 0, None),
+            ("verdict-wait.json", 1, None),
+            ("verdict-abort-20.json", 2, Some(20)),
+        ] {
+            let mut payload = json!({
+                "type": "verdict", "v": "0.1", "call_id": "c-vector-pending", "step": 1,
+                "verdict": verdict,
+                "ext": { "dev.violetfish.check-binding": {
+                    "check_sha256": b64_sha256(check_body.as_bytes()),
+                    "issued_at": "2026-12-19T12:00:00.100Z",
+                } },
+            });
+            if let Some(reason) = reason {
+                payload["reason"] = json!(reason);
+            }
+            files.push((
+                file,
+                pretty(&json!({ "payload": payload, "jws": key.sign(&payload) })),
+            ));
+        }
+        let outcome = json!({
+            "type": "outcome", "v": "0.1", "call": tokens[0], "outcome": 0,
+            "at": "2026-12-19T12:00:03.200Z",
+        });
+        files.push((
+            "outcome.json",
+            pretty(&json!({ "record": outcome, "body": outcome.to_string() })),
+        ));
+        files
+    }
+
+    #[test]
+    #[ignore = "writes the vector files; run by hand to regenerate them"]
+    fn write_commit_check_vectors() {
+        fs::create_dir_all(vectors_dir()).unwrap();
+        for (file, text) in commit_check_vectors() {
+            fs::write(vectors_dir().join(file), text).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_commit_check_vectors_are_the_ones_the_code_makes() {
+        for (file, text) in commit_check_vectors() {
+            let on_disk = fs::read_to_string(vectors_dir().join(file))
+                .unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert_eq!(on_disk, text, "{file} differs from what the code makes");
+        }
+    }
 }

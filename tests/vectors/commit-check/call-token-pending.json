@@ -1,0 +1,17 @@
+{
+  "action": {
+    "body": "a pending line\n",
+    "method": "POST",
+    "target": "/append"
+  },
+  "jws": "eyJhbGciOiJFZDI1NTE5Iiwia2lkIjoiay0xYWQyNjIyYTc0YzBjMWRhIiwidHlwIjoia2lsbGhvb2srandzIn0.eyJjbGFzcyI6InBlbmRpbmciLCJkaWdlc3QiOiJPU0ZBU1c0YnJEWGhqWm5xUzFkVUhtN241VHpiSmdlVzdxRUlsSUJWRll3IiwiZXhwaXJlc19hdCI6IjIwMjYtMTItMTlUMTI6MDA6MzAuMDAwWiIsImlkIjoiYy12ZWN0b3ItcGVuZGluZyIsIm5hbWUiOiJhbmw6Ly90ZXN0ZXIvYWdlbnQvci0xIiwidHlwZSI6ImNhbGwiLCJ2IjoiMC4xIn0.8EvguGQzR9akfL0nuU-fX5EzepnAukSLUbu2twN_zcabzFasMDP_h8G-wwbTiwJQRq3Q5U-OxfGPqAQRrUw-AQ",
+  "payload": {
+    "class": "pending",
+    "digest": "OSFASW4brDXhjZnqS1dUHm7n5TzbJgeW7qEIlIBVFYw",
+    "expires_at": "2026-12-19T12:00:30.000Z",
+    "id": "c-vector-pending",
+    "name": "anl://tester/agent/r-1",
+    "type": "call",
+    "v": "0.1"
+  }
+}

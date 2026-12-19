@@ -1238,7 +1238,7 @@ fn status(args: &[String]) -> Result<u8, Failure> {
 /// the most recent report.
 /// Lists the calls released at or beneath a name, each with its class, when
 /// it was released, its last verdict and its outcome, read from the audit
-/// log with the code that builds the check service's index (D-100).
+/// log with the code that builds the check service's index (D-111).
 fn calls(args: &[String]) -> Result<u8, Failure> {
     let mut as_json = false;
     let mut target: Option<&str> = None;

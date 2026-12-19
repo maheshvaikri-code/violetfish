@@ -1,0 +1,17 @@
+{
+  "action": {
+    "body": "a final line\n",
+    "method": "POST",
+    "target": "/append"
+  },
+  "jws": "eyJhbGciOiJFZDI1NTE5Iiwia2lkIjoiay0xYWQyNjIyYTc0YzBjMWRhIiwidHlwIjoia2lsbGhvb2srandzIn0.eyJjbGFzcyI6ImZpbmFsIiwiZGlnZXN0IjoiUWpMQ0lmWGstTE94V3BfMDhyRFBpb0hGaU0yTG8zQTJfd19jTWw5QWdaMCIsImV4cGlyZXNfYXQiOiIyMDI2LTEyLTE5VDEyOjAwOjMwLjAwMFoiLCJpZCI6ImMtdmVjdG9yLWZpbmFsIiwibmFtZSI6ImFubDovL3Rlc3Rlci9hZ2VudC9yLTEiLCJ0eXBlIjoiY2FsbCIsInYiOiIwLjEifQ.3QDESJZE1V1m5KhdOGCT857JEuwcW6W-6gl-RZwJ7PEQA0y6ANZdmN5NSygl-uZoI99PbQ1l9AEJ6-NtDIrGDg",
+  "payload": {
+    "class": "final",
+    "digest": "QjLCIfXk-LOxWp_08rDPioHFiM2Lo3A2_w_cMl9AgZ0",
+    "expires_at": "2026-12-19T12:00:30.000Z",
+    "id": "c-vector-final",
+    "name": "anl://tester/agent/r-1",
+    "type": "call",
+    "v": "0.1"
+  }
+}

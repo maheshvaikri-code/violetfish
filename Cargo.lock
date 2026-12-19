@@ -430,6 +430,7 @@ dependencies = [
  "landlock",
  "libc",
  "serde_json",
+ "sha2",
  "ureq",
 ]
 
@@ -944,6 +945,7 @@ dependencies = [
  "killhookd",
  "libc",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
