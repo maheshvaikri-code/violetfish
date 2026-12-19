@@ -86,6 +86,12 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        // A test that fails before ending its runs would leave them
+        // running: a run's supervisor is not a child of the test. End them
+        // first, while the services they use are still up.
+        if !self.services.borrow().is_empty() {
+            let _ = self.killhook(&["kill", "anl://tester", "--reason", "test cleanup"]);
+        }
         for mut service in self.services.borrow_mut().drain(..) {
             let _ = service.kill();
             let _ = service.wait();

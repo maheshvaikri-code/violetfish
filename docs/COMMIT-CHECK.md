@@ -327,7 +327,7 @@ What they show:
 - **Not measured:**
   - the number of tries, 3, which matters only when the check service does not answer;
   - `kh-receiver`'s commit delay. A `pending` call is answered 202 at once, so its time to the agent is the gate's figure above. Its effect is committed after the commit delay (3 s by default, the owner's and not the draft's, D-83) and one more check.
-- **The third run's load was higher,** 3.7 to 4.2 during its orders and gate parts against about 1.5 in the others; the cause was not found. Its gate figures are the high ends of the ranges.
+- **The third run's load was higher,** 3.7 to 4.2 during its orders and gate parts against about 1.5 in the others: a test run in a virtual machine on the same host, not part of this work, started with it. Its gate figures are the high ends of the ranges.
 
 ## What this does not do
 
