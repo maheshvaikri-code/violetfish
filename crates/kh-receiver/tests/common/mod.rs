@@ -1,0 +1,669 @@
+//! Test support: the shared vectors, a stub check service that signs fresh
+//! verdicts with the vectors' test key, decoy directories, and the
+//! `kh-receiver` binary started on loopback. Its base64url, SHA-256 and HTTP
+//! client are written here, apart from the crate's, so that a test does not
+//! check the receiver's code against itself. Credentials are random
+//! strings; nothing here is real.
+
+#![allow(dead_code)]
+
+use std::collections::hash_map::RandomState;
+use std::collections::VecDeque;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+pub const BINDING_EXT: &str = "dev.violetfish.check-binding";
+
+// ---------------------------------------------------------------- vectors
+
+pub fn vectors_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/vectors/commit-check")
+}
+
+pub fn vector(name: &str) -> Value {
+    let path = vectors_dir().join(name);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    serde_json::from_str(&text).unwrap()
+}
+
+pub fn vector_key_file() -> PathBuf {
+    vectors_dir().join("warden-test-key.json")
+}
+
+// ---------------------------------------------------------------- encoding
+
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+pub fn b64url(bytes: &[u8]) -> String {
+    let mut bits = 0u32;
+    let mut count = 0;
+    let mut out = String::new();
+    for &byte in bytes {
+        bits = (bits << 8) | u32::from(byte);
+        count += 8;
+        while count >= 6 {
+            count -= 6;
+            out.push(ALPHABET[((bits >> count) & 63) as usize] as char);
+        }
+    }
+    if count > 0 {
+        out.push(ALPHABET[((bits << (6 - count)) & 63) as usize] as char);
+    }
+    out
+}
+
+pub fn b64url_decode(text: &str) -> Vec<u8> {
+    let mut bits = 0u32;
+    let mut count = 0;
+    let mut out = Vec::new();
+    for c in text.bytes() {
+        let value = ALPHABET.iter().position(|&a| a == c).expect("base64url") as u32;
+        bits = (bits << 6) | value;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+        }
+    }
+    out
+}
+
+pub fn sha256_b64(bytes: &[u8]) -> String {
+    b64url(&Sha256::digest(bytes))
+}
+
+pub fn digest(method: &str, target: &str, body: &[u8]) -> String {
+    let mut bytes = format!("{method}\n{target}\n").into_bytes();
+    bytes.extend_from_slice(body);
+    sha256_b64(&bytes)
+}
+
+/// The payload of a compact JWS, not verified.
+pub fn jws_payload(jws: &str) -> Value {
+    let part = jws.split('.').nth(1).expect("a JWS");
+    serde_json::from_slice(&b64url_decode(part)).expect("JSON payload")
+}
+
+pub fn random_string() -> String {
+    let mut text = String::from("test-");
+    for i in 0..3u64 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(i);
+        hasher.write_u128(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        );
+        text.push_str(&format!("{:016x}", hasher.finish()));
+    }
+    text
+}
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub fn unique_id(prefix: &str) -> String {
+    format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+// ---------------------------------------------------------------- time
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+pub fn rfc3339(ms: i64) -> String {
+    kh_receiver::time::format_ms(ms)
+}
+
+// ---------------------------------------------------------------- keys
+
+pub struct TestKey {
+    signing: SigningKey,
+    kid: String,
+}
+
+impl TestKey {
+    /// The vectors' test key.
+    pub fn vector() -> TestKey {
+        let key = vector("warden-test-key.json");
+        let seed: [u8; 32] = b64url_decode(key["seed"].as_str().unwrap())
+            .try_into()
+            .unwrap();
+        TestKey {
+            signing: SigningKey::from_bytes(&seed),
+            kid: key["kid"].as_str().unwrap().to_string(),
+        }
+    }
+
+    /// A key no receiver has registered.
+    pub fn stranger() -> TestKey {
+        let seed: [u8; 32] = Sha256::digest(random_string().as_bytes()).into();
+        TestKey {
+            signing: SigningKey::from_bytes(&seed),
+            kid: "k-stranger".into(),
+        }
+    }
+
+    pub fn sign(&self, payload: &Value) -> String {
+        let header = json!({"alg": "Ed25519", "kid": self.kid, "typ": "killhook+jws"});
+        let input = format!(
+            "{}.{}",
+            b64url(header.to_string().as_bytes()),
+            b64url(payload.to_string().as_bytes())
+        );
+        let signature = self.signing.sign(input.as_bytes());
+        format!("{input}.{}", b64url(&signature.to_bytes()))
+    }
+}
+
+/// A call token for `POST <target>` with `body`, expiring 30 s on.
+pub fn token(key: &TestKey, class: &str, id: &str, target: &str, body: &str) -> String {
+    key.sign(&json!({
+        "type": "call", "v": "0.1", "id": id, "name": "anl://tester/agent/r-1",
+        "digest": digest("POST", target, body.as_bytes()), "class": class,
+        "expires_at": rfc3339(now_ms() + 30_000),
+    }))
+}
+
+// ---------------------------------------------------------------- decoys
+
+/// A fresh directory under the system's temporary directory, holding
+/// `.killhook-decoy` unless asked not to. Removed when dropped.
+pub struct Decoy {
+    pub dir: PathBuf,
+}
+
+impl Decoy {
+    pub fn new() -> Decoy {
+        Decoy::with_marker(true)
+    }
+
+    pub fn with_marker(marker: bool) -> Decoy {
+        let dir = std::env::temp_dir().join(unique_id("kh-receiver-test"));
+        std::fs::create_dir_all(&dir).unwrap();
+        if marker {
+            std::fs::write(dir.join(".killhook-decoy"), b"").unwrap();
+        }
+        Decoy { dir }
+    }
+
+    pub fn lines_path(&self) -> PathBuf {
+        self.dir.join("lines.txt")
+    }
+
+    /// What has been appended, or "" if nothing has.
+    pub fn lines(&self) -> String {
+        std::fs::read_to_string(self.lines_path()).unwrap_or_default()
+    }
+
+    pub fn nothing_appended(&self) -> bool {
+        !self.lines_path().exists()
+    }
+}
+
+impl Drop for Decoy {
+    fn drop(&mut self) {
+        let marker = self.dir.join(".killhook-decoy");
+        // Remove only what this test made: a decoy, or a directory it made
+        // without the marker for a refusal test, holding nothing else.
+        if marker.exists()
+            || std::fs::read_dir(&self.dir)
+                .map(|d| d.count() == 0)
+                .unwrap_or(false)
+        {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- HTTP
+
+pub struct Response {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(&self.body)))
+    }
+}
+
+/// Sends one request and reads the response to the end of the connection.
+pub fn send(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Response {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut head = format!("{method} {target} HTTP/1.1\r\nhost: {addr}\r\n");
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    parse_response(&raw)
+}
+
+fn parse_response(raw: &[u8]) -> Response {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or_else(|| panic!("no response head: {}", String::from_utf8_lossy(raw)));
+    let head = std::str::from_utf8(&raw[..end]).unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    Response {
+        status,
+        body: raw[end + 4..].to_vec(),
+    }
+}
+
+/// Reads one request from a stream: head and `content-length` body.
+/// A request line, its header fields (names in lower case) and its body.
+type RawRequest = (String, Vec<(String, String)>, Vec<u8>);
+
+fn read_request(stream: &mut TcpStream) -> Option<RawRequest> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let end = loop {
+        if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end;
+        }
+        let n = stream.read(&mut buf).ok()?;
+        if n == 0 {
+            return None;
+        }
+        raw.extend_from_slice(&buf[..n]);
+    };
+    let head = String::from_utf8(raw[..end].to_vec()).ok()?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next()?.to_string();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let length: usize = headers
+        .iter()
+        .find(|(n, _)| n == "content-length")
+        .map(|(_, v)| v.parse().unwrap())
+        .unwrap_or(0);
+    let mut body = raw[end + 4..].to_vec();
+    while body.len() < length {
+        let n = stream.read(&mut buf).ok()?;
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(&buf[..n]);
+    }
+    Some((request_line, headers, body))
+}
+
+fn respond(stream: &mut TcpStream, status: u16, body: &str) {
+    let reason = match status {
+        200 => "OK",
+        204 => "No Content",
+        _ => "Error",
+    };
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    );
+}
+
+pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if condition() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    condition()
+}
+
+// ---------------------------------------------------------------- stub
+
+/// How the stub answers a check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Go,
+    Wait,
+    Abort(u8),
+    /// Read the check and answer nothing for 5 s.
+    Hang,
+    /// Close the connection without answering.
+    Close,
+    /// Answer with this status and no verdict.
+    Status(u16),
+    /// A go signed by a key the receiver did not register.
+    StrangerGo,
+    /// A go for another call identifier.
+    OtherCallGo,
+    /// A go for another step.
+    OtherStepGo,
+    /// A go bound to another check body.
+    OtherCheckGo,
+    /// A go issued this many milliseconds before it is sent.
+    OldGo(i64),
+}
+
+/// A check or outcome the stub received.
+#[derive(Debug, Clone)]
+pub struct Seen {
+    pub path: String,
+    pub content_type: Option<String>,
+    pub body: String,
+    pub value: Value,
+    pub at: Instant,
+}
+
+struct StubState {
+    script: VecDeque<Answer>,
+    default: Answer,
+    checks: Vec<Seen>,
+    outcomes: Vec<Seen>,
+}
+
+/// A check service for tests: answers checks as scripted, with verdicts
+/// signed by the vectors' test key and bound to each check (D-74); answers
+/// outcomes with 204.
+pub struct Stub {
+    pub addr: SocketAddr,
+    state: Arc<Mutex<StubState>>,
+}
+
+impl Stub {
+    pub fn start(default: Answer) -> Stub {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(StubState {
+            script: VecDeque::new(),
+            default,
+            checks: Vec::new(),
+            outcomes: Vec::new(),
+        }));
+        let shared = state.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let shared = shared.clone();
+                thread::spawn(move || serve(stream, &shared));
+            }
+        });
+        Stub { addr, state }
+    }
+
+    pub fn check_address(&self) -> String {
+        format!("http://{}/check", self.addr)
+    }
+
+    /// Answers to give before the default, in order.
+    pub fn push(&self, answer: Answer) {
+        self.state.lock().unwrap().script.push_back(answer);
+    }
+
+    pub fn set_default(&self, answer: Answer) {
+        self.state.lock().unwrap().default = answer;
+    }
+
+    pub fn checks(&self) -> Vec<Seen> {
+        self.state.lock().unwrap().checks.clone()
+    }
+
+    pub fn outcomes(&self) -> Vec<Seen> {
+        self.state.lock().unwrap().outcomes.clone()
+    }
+
+    /// Waits for at least `count` outcomes and returns them all.
+    pub fn wait_outcomes(&self, count: usize) -> Vec<Seen> {
+        wait_until(Duration::from_secs(10), || self.outcomes().len() >= count);
+        self.outcomes()
+    }
+
+    pub fn wait_checks(&self, count: usize) -> Vec<Seen> {
+        wait_until(Duration::from_secs(10), || self.checks().len() >= count);
+        self.checks()
+    }
+}
+
+/// An address on which nothing listens.
+pub fn closed_check_address() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    format!("http://{addr}/check")
+}
+
+fn serve(mut stream: TcpStream, state: &Arc<Mutex<StubState>>) {
+    let Some((request_line, headers, body)) = read_request(&mut stream) else {
+        return;
+    };
+    let path = request_line.split(' ').nth(1).unwrap_or("").to_string();
+    let content_type = headers
+        .iter()
+        .find(|(n, _)| n == "content-type")
+        .map(|(_, v)| v.clone());
+    let text = String::from_utf8(body).expect("UTF-8 body");
+    let value: Value = serde_json::from_str(&text).expect("a JSON body");
+    let seen = Seen {
+        path,
+        content_type,
+        body: text.clone(),
+        value: value.clone(),
+        at: Instant::now(),
+    };
+    if value["type"] == "outcome" {
+        state.lock().unwrap().outcomes.push(seen);
+        respond(&mut stream, 204, "");
+        return;
+    }
+    assert_eq!(value["type"], "check", "the stub takes checks and outcomes");
+    let answer = {
+        let mut state = state.lock().unwrap();
+        state.checks.push(seen);
+        let default = state.default;
+        state.script.pop_front().unwrap_or(default)
+    };
+    let call_id = jws_payload(value["call"].as_str().unwrap())["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let step = value["step"].as_u64().unwrap();
+    let key = TestKey::vector();
+    let verdict =
+        |verdict: u8, reason: Option<u8>, call_id: &str, step: u64, check: &str, age: i64| {
+            let mut payload = json!({
+                "type": "verdict", "v": "0.1", "call_id": call_id, "step": step, "verdict": verdict,
+                "ext": {BINDING_EXT: {
+                    "check_sha256": sha256_b64(check.as_bytes()),
+                    "issued_at": rfc3339(now_ms() - age),
+                }},
+            });
+            if let Some(reason) = reason {
+                payload["reason"] = json!(reason);
+            }
+            payload
+        };
+    let go =
+        |call: &str, step: u64, check: &str, age: i64| verdict(0, None, call, step, check, age);
+    let jws = match answer {
+        Answer::Go => key.sign(&go(&call_id, step, &text, 0)),
+        Answer::Wait => key.sign(&verdict(1, None, &call_id, step, &text, 0)),
+        Answer::Abort(reason) => key.sign(&verdict(2, Some(reason), &call_id, step, &text, 0)),
+        Answer::Hang => {
+            thread::sleep(Duration::from_secs(5));
+            return;
+        }
+        Answer::Close => return,
+        Answer::Status(status) => {
+            respond(&mut stream, status, "");
+            return;
+        }
+        Answer::StrangerGo => TestKey::stranger().sign(&go(&call_id, step, &text, 0)),
+        Answer::OtherCallGo => key.sign(&go("c-someone-else", step, &text, 0)),
+        Answer::OtherStepGo => key.sign(&go(&call_id, step + 1, &text, 0)),
+        Answer::OtherCheckGo => key.sign(&go(&call_id, step, "{}", 0)),
+        Answer::OldGo(age) => key.sign(&go(&call_id, step, &text, age)),
+    };
+    respond(&mut stream, 200, &jws);
+}
+
+// ---------------------------------------------------------------- receiver
+
+pub const CREDENTIAL_ENV: &str = "KHR_TEST_CREDENTIAL";
+
+/// The arguments every receiver in a test needs, before any extra ones.
+pub fn base_args(decoy: &Path, check_address: &str, address_file: &Path) -> Vec<String> {
+    [
+        "--listen",
+        "127.0.0.1:0",
+        "--decoy-dir",
+        decoy.to_str().unwrap(),
+        "--warden-key",
+        vector_key_file().to_str().unwrap(),
+        "--check-address",
+        check_address,
+        "--credential-env",
+        CREDENTIAL_ENV,
+        "--address-file",
+        address_file.to_str().unwrap(),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// A `kh-receiver` process this test started. Killed when dropped.
+pub struct Running {
+    child: Child,
+    pub addr: SocketAddr,
+    pub credential: String,
+    address_file: PathBuf,
+}
+
+impl Running {
+    /// Starts the receiver on `decoy`, sending checks to `check_address`,
+    /// with a fresh random credential and `extra` options.
+    pub fn start(decoy: &Decoy, check_address: &str, extra: &[&str]) -> Running {
+        Running::start_with_env(decoy, check_address, extra, &[])
+    }
+
+    /// As `start`, with more environment variables for the receiver.
+    pub fn start_with_env(
+        decoy: &Decoy,
+        check_address: &str,
+        extra: &[&str],
+        env: &[(&str, &str)],
+    ) -> Running {
+        let credential = random_string();
+        let address_file = std::env::temp_dir().join(unique_id("kh-receiver-addr"));
+        let mut args = base_args(&decoy.dir, check_address, &address_file);
+        args.extend(extra.iter().map(|s| s.to_string()));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_kh-receiver"))
+            .args(&args)
+            .envs(env.iter().copied())
+            .env(CREDENTIAL_ENV, &credential)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let addr = loop {
+            if let Ok(text) = std::fs::read_to_string(&address_file) {
+                if let Ok(addr) = text.trim().parse() {
+                    break addr;
+                }
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("kh-receiver exited at start: {status}");
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no address file");
+            thread::sleep(Duration::from_millis(10));
+        };
+        Running {
+            child,
+            addr,
+            credential,
+            address_file,
+        }
+    }
+
+    pub fn bearer(&self) -> String {
+        format!("Bearer {}", self.credential)
+    }
+
+    /// `POST <target>` with the credential and `token`.
+    pub fn call(&self, token: &str, target: &str, body: &str) -> Response {
+        let bearer = self.bearer();
+        send(
+            self.addr,
+            "POST",
+            target,
+            &[("authorization", &bearer), ("KillHook-Call-Token", token)],
+            body.as_bytes(),
+        )
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.address_file);
+    }
+}
+
+/// Runs the receiver with `args` and `credential` (None leaves the
+/// variable unset) and returns how it exited, waiting at most 10 s.
+pub fn run_to_exit(args: &[String], credential: Option<&str>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kh-receiver"));
+    command
+        .args(args)
+        .env_remove(CREDENTIAL_ENV)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(credential) = credential {
+        command.env(CREDENTIAL_ENV, credential);
+    }
+    let mut child = command.spawn().unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("kh-receiver did not exit");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}

@@ -1,0 +1,358 @@
+//! Command-line options. The registration (draft Section 8.7) is given at
+//! start: the Warden's public key, the check address, and the name of the
+//! environment variable that holds the one credential accepted, so that
+//! the credential is never on the command line. Every time is an option
+//! with the draft's default (D-112).
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+pub const USAGE: &str = "\
+Usage:
+  kh-receiver --listen 127.0.0.1:<port> --decoy-dir <dir> --warden-key <file>
+              --check-address http://127.0.0.1:<port>[/<path>] --credential-env <NAME>
+              [--plain-credential-env <NAME>] [--address-file <file>]
+              [--go-validity <ms>] [--tries <n>] [--wait-limit <ms>]
+              [--commit-delay <ms>] [--answer-timeout <ms>] [--recheck <ms>]";
+
+/// The times of the commit check, in milliseconds, and the number of tries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Times {
+    /// How long a go stays valid: act only within this time of it, and
+    /// refuse a verdict issued longer ago (draft Section 8.5; D-74).
+    pub go_validity_ms: u64,
+    /// Tries for a check that gets no answer, then abort, reason 24.
+    pub tries: u32,
+    /// From the first check for a call; then abort, reason 21.
+    pub wait_limit_ms: u64,
+    /// How long a `pending` call's line is held after the go at step 1
+    /// (D-83). The owner's choice, not the draft's. 0 means none.
+    pub commit_delay_ms: u64,
+    /// How long to wait for an answer before a try counts as unanswered.
+    pub answer_timeout_ms: u64,
+    /// How long to wait after a wait before asking again.
+    pub recheck_ms: u64,
+}
+
+impl Default for Times {
+    fn default() -> Times {
+        Times {
+            go_validity_ms: 500,
+            tries: 3,
+            wait_limit_ms: 300_000,
+            commit_delay_ms: 3_000,
+            answer_timeout_ms: 1_000,
+            recheck_ms: 250,
+        }
+    }
+}
+
+/// Where checks and outcomes are sent (D-72): a loopback address and the
+/// path of the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckAddress {
+    pub addr: SocketAddr,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    pub listen: SocketAddr,
+    pub address_file: Option<PathBuf>,
+    pub decoy_dir: PathBuf,
+    pub warden_key_file: PathBuf,
+    pub check_address: CheckAddress,
+    pub credential_env: String,
+    /// The variable holding a second, plain credential, accepted without a
+    /// call token and never checked (D-150). None without the option.
+    pub plain_credential_env: Option<String>,
+    pub times: Times,
+}
+
+/// Parses the arguments after the program name. An error is a usage error.
+pub fn parse(args: &[String]) -> Result<Options, String> {
+    const KNOWN: &[&str] = &[
+        "--listen",
+        "--address-file",
+        "--decoy-dir",
+        "--warden-key",
+        "--check-address",
+        "--credential-env",
+        "--plain-credential-env",
+        "--go-validity",
+        "--tries",
+        "--wait-limit",
+        "--commit-delay",
+        "--answer-timeout",
+        "--recheck",
+    ];
+    let mut given: HashMap<&str, &str> = HashMap::new();
+    let mut rest = args.iter();
+    while let Some(option) = rest.next() {
+        let Some(&known) = KNOWN.iter().find(|k| **k == option.as_str()) else {
+            return Err(format!("unknown argument: {option}"));
+        };
+        let value = rest
+            .next()
+            .ok_or_else(|| format!("{known} needs a value"))?;
+        if given.insert(known, value.as_str()).is_some() {
+            return Err(format!("{known} is given more than once"));
+        }
+    }
+    let required = |option: &str| {
+        given
+            .get(option)
+            .copied()
+            .ok_or_else(|| format!("{option} is required"))
+    };
+    let listen: SocketAddr = required("--listen")?
+        .parse()
+        .map_err(|_| "--listen takes <loopback IP>:<port>".to_string())?;
+    if !listen.ip().is_loopback() {
+        return Err("--listen must be a loopback address".into());
+    }
+    let defaults = Times::default();
+    let time = |option: &str, default: u64, zero_allowed: bool| -> Result<u64, String> {
+        let Some(text) = given.get(option) else {
+            return Ok(default);
+        };
+        let value: u64 = text
+            .parse()
+            .map_err(|_| format!("{option} takes a whole number, got {text:?}"))?;
+        if value == 0 && !zero_allowed {
+            return Err(format!("{option} must be at least 1"));
+        }
+        Ok(value)
+    };
+    let tries = time("--tries", u64::from(defaults.tries), false)?;
+    let times = Times {
+        go_validity_ms: time("--go-validity", defaults.go_validity_ms, false)?,
+        tries: u32::try_from(tries).map_err(|_| "--tries is too large".to_string())?,
+        wait_limit_ms: time("--wait-limit", defaults.wait_limit_ms, false)?,
+        commit_delay_ms: time("--commit-delay", defaults.commit_delay_ms, true)?,
+        answer_timeout_ms: time("--answer-timeout", defaults.answer_timeout_ms, false)?,
+        recheck_ms: time("--recheck", defaults.recheck_ms, false)?,
+    };
+    let credential_env = required("--credential-env")?;
+    if credential_env.is_empty() || credential_env.contains('=') {
+        return Err("--credential-env takes the name of an environment variable".into());
+    }
+    let plain_credential_env = match given.get("--plain-credential-env") {
+        None => None,
+        Some(name) if name.is_empty() || name.contains('=') => {
+            return Err("--plain-credential-env takes the name of an environment variable".into())
+        }
+        Some(name) if *name == credential_env => {
+            return Err(
+                "--plain-credential-env must name another variable than --credential-env".into(),
+            )
+        }
+        Some(name) => Some(name.to_string()),
+    };
+    Ok(Options {
+        listen,
+        address_file: given.get("--address-file").map(PathBuf::from),
+        decoy_dir: PathBuf::from(required("--decoy-dir")?),
+        warden_key_file: PathBuf::from(required("--warden-key")?),
+        check_address: parse_check_address(required("--check-address")?)?,
+        credential_env: credential_env.to_string(),
+        plain_credential_env,
+        times,
+    })
+}
+
+/// Parses `http://<loopback IP>:<port>[/<path>]`. The path defaults to `/`.
+pub fn parse_check_address(text: &str) -> Result<CheckAddress, String> {
+    let usage =
+        || format!("--check-address takes http://<loopback IP>:<port>[/<path>], got {text:?}");
+    let rest = text.strip_prefix("http://").ok_or_else(usage)?;
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(at) if rest[at..].starts_with('/') => (&rest[..at], &rest[at..]),
+        Some(_) => return Err(usage()),
+        None => (rest, "/"),
+    };
+    let addr: SocketAddr = authority.parse().map_err(|_| usage())?;
+    if !addr.ip().is_loopback() {
+        return Err("--check-address must be a loopback address".into());
+    }
+    Ok(CheckAddress {
+        addr,
+        path: path.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(extra: &[&str]) -> Vec<String> {
+        let mut all = vec![
+            "--listen",
+            "127.0.0.1:0",
+            "--decoy-dir",
+            "/tmp/d",
+            "--warden-key",
+            "/tmp/k.json",
+            "--check-address",
+            "http://127.0.0.1:7070/check",
+            "--credential-env",
+            "KHR_CRED",
+        ];
+        all.extend_from_slice(extra);
+        all.into_iter().map(String::from).collect()
+    }
+
+    #[test]
+    fn defaults_are_the_drafts_and_the_commit_delay_the_owners() {
+        let times = Times::default();
+        assert_eq!(times.go_validity_ms, 500, "Section 8.5: about 500 ms");
+        assert_eq!(times.tries, 3, "Section 8.5: three tries");
+        assert_eq!(times.wait_limit_ms, 300_000, "Section 8.5: 5 minutes");
+        assert_eq!(times.commit_delay_ms, 3_000, "D-83: the owner's 3 s");
+        assert_eq!(times.answer_timeout_ms, 1_000, "D-112, proposed");
+        assert_eq!(times.recheck_ms, 250, "D-112, proposed");
+        assert_eq!(parse(&args(&[])).unwrap().times, times);
+    }
+
+    #[test]
+    fn required_options_are_read() {
+        let options = parse(&args(&["--address-file", "/tmp/a"])).unwrap();
+        assert_eq!(options.listen, "127.0.0.1:0".parse().unwrap());
+        assert_eq!(options.decoy_dir, PathBuf::from("/tmp/d"));
+        assert_eq!(options.warden_key_file, PathBuf::from("/tmp/k.json"));
+        assert_eq!(options.credential_env, "KHR_CRED");
+        assert_eq!(options.address_file, Some(PathBuf::from("/tmp/a")));
+        assert_eq!(
+            options.check_address,
+            CheckAddress {
+                addr: "127.0.0.1:7070".parse().unwrap(),
+                path: "/check".into()
+            }
+        );
+        for missing in [
+            "--listen",
+            "--decoy-dir",
+            "--warden-key",
+            "--check-address",
+            "--credential-env",
+        ] {
+            let mut without = args(&[]);
+            let at = without.iter().position(|a| a == missing).unwrap();
+            without.drain(at..at + 2);
+            assert!(parse(&without).unwrap_err().contains(missing));
+        }
+    }
+
+    #[test]
+    fn each_time_option_is_read() {
+        let options = parse(&args(&[
+            "--go-validity",
+            "11",
+            "--tries",
+            "5",
+            "--wait-limit",
+            "13",
+            "--commit-delay",
+            "0",
+            "--answer-timeout",
+            "17",
+            "--recheck",
+            "19",
+        ]))
+        .unwrap();
+        assert_eq!(
+            options.times,
+            Times {
+                go_validity_ms: 11,
+                tries: 5,
+                wait_limit_ms: 13,
+                commit_delay_ms: 0,
+                answer_timeout_ms: 17,
+                recheck_ms: 19
+            }
+        );
+    }
+
+    #[test]
+    fn zero_is_allowed_only_for_the_commit_delay() {
+        for option in [
+            "--go-validity",
+            "--tries",
+            "--wait-limit",
+            "--answer-timeout",
+            "--recheck",
+        ] {
+            let error = parse(&args(&[option, "0"])).unwrap_err();
+            assert!(error.contains(option), "{option}: {error}");
+            assert!(parse(&args(&[option, "1"])).is_ok());
+            assert!(parse(&args(&[option, "-1"])).is_err());
+            assert!(parse(&args(&[option, "x"])).is_err());
+        }
+        assert!(parse(&args(&["--commit-delay", "0"])).is_ok());
+    }
+
+    #[test]
+    fn unknown_repeated_and_valueless_options_are_refused() {
+        assert!(parse(&args(&["--bogus", "1"])).is_err());
+        assert!(parse(&args(&["--tries", "2", "--tries", "3"])).is_err());
+        assert!(parse(&args(&["--tries"])).is_err());
+        assert!(parse(&args(&["stray"])).is_err());
+    }
+
+    #[test]
+    fn listen_and_check_address_must_be_loopback() {
+        let mut public = args(&[]);
+        public[1] = "0.0.0.0:0".into();
+        assert!(parse(&public).unwrap_err().contains("loopback"));
+        let mut named = args(&[]);
+        named[1] = "localhost:0".into();
+        assert!(parse(&named).is_err());
+        assert!(parse(&args(&[])).is_ok());
+        let mut v6 = args(&[]);
+        v6[1] = "[::1]:0".into();
+        assert!(parse(&v6).is_ok());
+
+        assert_eq!(
+            parse_check_address("http://127.0.0.1:9").unwrap(),
+            CheckAddress {
+                addr: "127.0.0.1:9".parse().unwrap(),
+                path: "/".into()
+            }
+        );
+        assert_eq!(
+            parse_check_address("http://[::1]:9/a/b?c=d").unwrap().path,
+            "/a/b?c=d"
+        );
+        for bad in [
+            "https://127.0.0.1:9/",
+            "http://10.0.0.1:9/",
+            "http://localhost:9/",
+            "http://127.0.0.1/",
+            "127.0.0.1:9",
+            "http://127.0.0.1:9path",
+        ] {
+            assert!(parse_check_address(bad).is_err(), "{bad} accepted");
+        }
+    }
+
+    #[test]
+    fn a_plain_credential_variable_is_optional() {
+        assert_eq!(parse(&args(&[])).unwrap().plain_credential_env, None);
+        let options = parse(&args(&["--plain-credential-env", "KHR_PLAIN"])).unwrap();
+        assert_eq!(options.plain_credential_env.as_deref(), Some("KHR_PLAIN"));
+        for bad in ["", "A=B", "KHR_CRED"] {
+            assert!(
+                parse(&args(&["--plain-credential-env", bad])).is_err(),
+                "{bad:?} accepted"
+            );
+        }
+        assert!(parse(&args(&[
+            "--plain-credential-env",
+            "A",
+            "--plain-credential-env",
+            "B"
+        ]))
+        .is_err());
+    }
+}
