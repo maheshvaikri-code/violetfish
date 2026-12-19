@@ -12,8 +12,17 @@ that what it cites is never out of date. Change the specification there.
 ## Where the code stands
 
 Checked against killhook/killhook at
-[c96f616](https://github.com/killhook/killhook/commit/c96f616), 18 December
+[ab87f5f](https://github.com/killhook/killhook/commit/ab87f5f), 19 December
 2026. When the specification moves, check this list again.
+
+Since [c96f616](https://github.com/killhook/killhook/commit/c96f616), the
+previous commit checked, only the schema's description of `epoch` changed: it
+now agrees with the draft's Section 6.2, that epochs need not be unique, that
+a receiver does not require successive orders' epochs to increase, and that
+the epoch orders a reset relative to an order from the same issuer. VioletFish
+already works that way: orders of one kind are accepted in any order, and a
+record older than a later record of the other kind from the same key, for an
+overlapping name, is refused as superseded (D-41).
 
 Every order, report and reset the test suite writes validates against the
 schema at the upstream repository's latest commit; CI checks this on each
