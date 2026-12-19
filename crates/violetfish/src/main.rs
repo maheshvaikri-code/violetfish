@@ -139,6 +139,9 @@ struct RunArgs {
     decoys: Option<PathBuf>,
     /// Arguments for the supervisor's model proxy. Empty means no proxy.
     proxy_args: Vec<String>,
+    /// Checked routes' upstream ports, for the check against the scope
+    /// once the check service's port is known (D-85).
+    checked: bool,
     command: Vec<String>,
 }
 
@@ -149,6 +152,9 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     let mut prices: Option<PathBuf> = None;
     let mut loop_limit = Some(killhookd::proxy::DEFAULT_LOOP_LIMIT);
     let mut upstreams = Vec::new();
+    let mut checks: Vec<(String, killhookd::proxy::Class)> = Vec::new();
+    let mut final_hold: Option<String> = None;
+    let mut token_expiry: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
@@ -245,6 +251,28 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                 upstreams.push(value);
                 proxy = true;
             }
+            "--check" => {
+                let check = killhookd::proxy::parse_check(&value)?;
+                if checks.iter().any(|(route, _)| *route == check.0) {
+                    return Err(format!("--check {}: given twice", check.0));
+                }
+                checks.push(check);
+                proxy = true;
+            }
+            "--final-hold" => {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| "--final-hold needs a number of milliseconds, 0 or more")?;
+                final_hold = Some(value);
+            }
+            "--token-expiry" => {
+                value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|ms| *ms >= 1)
+                    .ok_or("--token-expiry needs a number of milliseconds, at least 1")?;
+                token_expiry = Some(value);
+            }
             "--backend" | "--on-daemon-loss" => {
                 return Err(format!("{key} is not implemented yet"))
             }
@@ -263,6 +291,19 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     }
     if parsed.allow_all_ports && !parsed.allow_ports.is_empty() {
         return Err("--allow-port has no effect with --allow-all-ports".to_string());
+    }
+    if checks.is_empty() {
+        for (option, given) in [
+            ("--final-hold", &final_hold),
+            ("--token-expiry", &token_expiry),
+        ] {
+            if given.is_some() {
+                return Err(format!("{option} needs --check"));
+            }
+        }
+    } else {
+        check_gate(&parsed, &checks, &upstreams)?;
+        parsed.checked = true;
     }
     if proxy {
         parsed.proxy_args.push("--proxy".to_string());
@@ -301,8 +342,95 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
         if parsed.decoys.is_some() {
             parsed.proxy_args.push("--decoys".to_string());
         }
+        for (route, class) in &checks {
+            parsed
+                .proxy_args
+                .extend(["--check".to_string(), format!("{route}={}", class.as_str())]);
+        }
+        if let Some(ms) = final_hold {
+            parsed.proxy_args.extend(["--final-hold".to_string(), ms]);
+        }
+        if let Some(ms) = token_expiry {
+            parsed.proxy_args.extend(["--token-expiry".to_string(), ms]);
+        }
     }
     Ok(parsed)
+}
+
+/// The ports a contained agent may connect to: 53, 80 and 443, and those
+/// named with `--allow-port` (D-52). The agent's own proxy port is added at
+/// start and is never a receiving system's.
+fn agent_ports(parsed: &RunArgs) -> Vec<u16> {
+    let mut ports = vec![53, 80, 443];
+    ports.extend(&parsed.allow_ports);
+    ports
+}
+
+/// Refuses `--check` where the commit check could not hold (D-75, D-85):
+/// off Linux, with `--observed`, without a held key, with every port open,
+/// or when the agent may connect to a checked route's receiving system.
+fn check_gate(
+    parsed: &RunArgs,
+    checks: &[(String, killhookd::proxy::Class)],
+    upstreams: &[String],
+) -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err("--check is Linux-only (D-75)".to_string());
+    }
+    if parsed.observed {
+        return Err(
+            "--check needs a contained run, so it is refused with --observed (D-75)".to_string(),
+        );
+    }
+    if parsed.key_env.is_empty() {
+        return Err(
+            "--check needs a held key for the checked route: give it with --key-env (D-75)"
+                .to_string(),
+        );
+    }
+    if parsed.allow_all_ports {
+        return Err(
+            "--check is refused with --allow-all-ports: the agent could reach the receiving system and the check service itself (D-85)"
+                .to_string(),
+        );
+    }
+    for (route, _) in checks {
+        let url = upstreams
+            .iter()
+            .filter_map(|text| killhookd::proxy::parse_upstream(text).ok())
+            .find(|(name, _)| name == route)
+            .map(|(_, url)| url)
+            .ok_or_else(|| {
+                format!("--check {route}: there is no route `{route}`: add it with --upstream")
+            })?;
+        let port = url_port(&url).ok_or_else(|| format!("--check {route}: no port in {url}"))?;
+        if agent_ports(parsed).contains(&port) {
+            return Err(format!(
+                "--check {route}: the agent may connect to port {port}, where the receiving system is, and could call it past the gate (D-85)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The port of an `http://` or `https://` URL, or the scheme's default.
+fn url_port(url: &str) -> Option<u16> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    // `[::1]` has colons of its own; a port follows the bracket.
+    let port = if authority.ends_with(']') {
+        None
+    } else {
+        authority.rsplit_once(':').map(|(_, port)| port)
+    };
+    match port {
+        Some(port) => port.parse().ok(),
+        None => match scheme {
+            "http" => Some(80),
+            "https" => Some(443),
+            _ => None,
+        },
+    }
 }
 
 /// Parses `KEY=VALUE` lines. Blank lines and lines starting with `#` are skipped.
@@ -504,6 +632,19 @@ fn run(args: &[String]) -> Result<u8, Failure> {
     let parsed = parse_run(args).map_err(usage)?;
     let paths = Paths::resolve()?;
     paths.ensure()?;
+    // A checked run needs the check service, and the agent must not be able
+    // to reach it (D-85).
+    if parsed.checked {
+        let address = killhookd::check::running_address(&paths).ok_or_else(|| {
+            failed("--check needs a running check service, and there is no check service: start `vf killhook check-service --listen 127.0.0.1:<port>` first")
+        })?;
+        let port = url_port(&address).unwrap_or(0);
+        if agent_ports(&parsed).contains(&port) {
+            return Err(failed(format!(
+                "--check: the agent may connect to port {port}, where the check service is (D-85)"
+            )));
+        }
+    }
 
     let label = parsed
         .name

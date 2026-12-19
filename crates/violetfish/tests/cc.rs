@@ -752,3 +752,535 @@ fn check_service_verdicts_have_the_vectors_members() {
         members(&vector("verdict-abort-20.json")["payload"])
     );
 }
+
+// ---- The gate (part 1): checked routes ----
+
+#[cfg(target_os = "linux")]
+mod gate {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    /// One request a receiver saw: method, target, headers, body.
+    type Seen = (String, String, Vec<(String, String)>, String);
+
+    /// A receiving system stand-in that records each request and answers
+    /// 200, with a `KillHook-Call-Token` header of its own that the agent
+    /// must never see.
+    struct Receiver {
+        port: u16,
+        seen: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    impl Receiver {
+        fn start() -> Receiver {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let record = Arc::clone(&seen);
+            thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let record = Arc::clone(&record);
+                    thread::spawn(move || {
+                        let mut writer = stream.try_clone().unwrap();
+                        let mut reader = BufReader::new(stream);
+                        let mut first = String::new();
+                        if reader.read_line(&mut first).is_err() {
+                            return;
+                        }
+                        let mut parts = first.split(' ');
+                        let method = parts.next().unwrap_or("").to_string();
+                        let target = parts.next().unwrap_or("").to_string();
+                        let mut headers = Vec::new();
+                        loop {
+                            let mut line = String::new();
+                            reader.read_line(&mut line).unwrap();
+                            let line = line.trim_end();
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some((name, value)) = line.split_once(':') {
+                                headers.push((
+                                    name.trim().to_ascii_lowercase(),
+                                    value.trim().to_string(),
+                                ));
+                            }
+                        }
+                        let length: usize = headers
+                            .iter()
+                            .find(|(name, _)| name == "content-length")
+                            .and_then(|(_, value)| value.parse().ok())
+                            .unwrap_or(0);
+                        let mut body = vec![0; length];
+                        reader.read_exact(&mut body).unwrap();
+                        record.lock().unwrap().push((
+                            method,
+                            target,
+                            headers,
+                            String::from_utf8_lossy(&body).to_string(),
+                        ));
+                        let _ = write!(
+                            writer,
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nkillhook-call-token: from-the-receiver\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                        );
+                    });
+                }
+            });
+            Receiver { port, seen }
+        }
+
+        fn url(&self) -> String {
+            format!("http://127.0.0.1:{}", self.port)
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    const KEY: &str = "receiver-credential-7f3a9c";
+
+    fn agents() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/agents")
+            .canonicalize()
+            .unwrap()
+    }
+
+    impl Env {
+        fn work(&self) -> PathBuf {
+            let work = self.root.join("work");
+            fs::create_dir_all(&work).unwrap();
+            work
+        }
+
+        /// `vf killhook run` with the agent's log and the held receiver
+        /// credential, and `options` before the command.
+        fn gated(&self, label: &str, options: &[&str], args: &[&str]) -> Command {
+            let mut command = self.vf();
+            command
+                .env("KH_LOG", self.work().join("log"))
+                .env("KH_OUT", self.work().join("out"))
+                .env("RECEIVER_KEY", KEY)
+                .args(["killhook", "run", "--name", label, "--workspace"])
+                .arg(self.work())
+                .arg("--allow-ro")
+                .arg(agents())
+                .args([
+                    "--env",
+                    "KH_LOG",
+                    "--env",
+                    "KH_OUT",
+                    "--key-env",
+                    "RECEIVER_KEY",
+                ])
+                .args(options)
+                .arg("--")
+                .arg("sh")
+                .arg(agents().join("checked_call.sh"))
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            command
+        }
+
+        fn start_gated(&self, label: &str, options: &[&str], args: &[&str]) {
+            let child = self.gated(label, options, args).spawn().unwrap();
+            self.services.borrow_mut().push(child);
+        }
+
+        fn agent_log(&self) -> Vec<String> {
+            fs::read_to_string(self.work().join("log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn run_name(&self, label: &str) -> String {
+            wait_until("the run", || {
+                let status: Value =
+                    serde_json::from_slice(&self.killhook(&["status", "--json"]).stdout).ok()?;
+                status["runs"]
+                    .as_array()?
+                    .iter()
+                    .find_map(|run| {
+                        run["name"]
+                            .as_str()
+                            .filter(|n| n.contains(&format!("/{label}/")))
+                    })
+                    .map(str::to_string)
+            })
+        }
+
+        fn end_runs(&self) {
+            let _ = self.killhook(&["kill", "anl://tester", "--reason", "test cleanup"]);
+        }
+    }
+
+    fn header<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+        headers
+            .iter()
+            .filter(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    /// Part 1: a call on a checked route reaches the receiving system with
+    /// the held credential and a call token signed by the Warden, naming the
+    /// run, its class and the digest of the action as received (D-73); the
+    /// release is logged first; the agent sees no token.
+    #[test]
+    fn gate_releases_a_checked_call_with_a_token_and_logs_its_release() {
+        let env = Env::new("gate-release");
+        let _service = env.check_service();
+        let receiver = Receiver::start();
+        let upstream = format!("recv={}", receiver.url());
+        let began = now_ms();
+        env.start_gated(
+            "gate",
+            &[
+                "--upstream",
+                &upstream,
+                "--check",
+                "recv=final",
+                "--final-hold",
+                "0",
+            ],
+            &["recv", "write this line"],
+        );
+        let name = env.run_name("gate");
+        wait_until("the agent's call", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        assert_eq!(env.agent_log(), ["200"]);
+        let seen = receiver.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let (method, target, headers, body) = &seen[0];
+        assert_eq!(
+            (method.as_str(), target.as_str(), body.as_str()),
+            ("POST", "/append", "write this line")
+        );
+        assert_eq!(
+            header(headers, "authorization"),
+            [format!("Bearer {KEY}").as_str()]
+        );
+        let tokens = header(headers, "killhook-call-token");
+        assert_eq!(tokens.len(), 1, "{headers:?}");
+        let token =
+            warden::verify(&env.warden().public_b64(), tokens[0]).expect("signed by the Warden");
+        let problems = common::problems_as("callToken", &token);
+        assert!(problems.is_empty(), "{token}: {problems:?}");
+        assert_eq!(token["name"], name.as_str());
+        assert_eq!(token["class"], "final");
+        assert_eq!(
+            token["digest"],
+            b64url_sha256(b"POST\n/append\nwrite this line")
+        );
+        let expires =
+            killhookd::util::parse_rfc3339(token["expires_at"].as_str().unwrap()).unwrap();
+        assert!(
+            expires >= began + 30_000 && expires <= now_ms() + 30_000,
+            "{token}"
+        );
+
+        let released = env.entries("call_released");
+        assert_eq!(released.len(), 1, "{released:?}");
+        assert_eq!(released[0]["call_id"], token["id"]);
+        assert_eq!(released[0]["name"], token["name"]);
+        assert_eq!(released[0]["class"], "final");
+        assert_eq!(released[0]["digest"], token["digest"]);
+        let listing: Value =
+            serde_json::from_slice(&env.killhook(&["calls", "anl://tester", "--json"]).stdout)
+                .unwrap();
+        assert_eq!(listing["calls"][0]["call_id"], token["id"], "{listing}");
+
+        // The agent's answer carries no token: the receiver's own header is
+        // taken out on the way back.
+        let headers = fs::read_to_string(env.work().join("out.headers")).unwrap();
+        assert!(
+            !headers.to_ascii_lowercase().contains("killhook-call-token"),
+            "{headers}"
+        );
+        env.end_runs();
+    }
+
+    /// The agent cannot put a token of its own on a call: the gate's is the
+    /// only one that reaches the receiving system. `--token-expiry` sets
+    /// `expires_at` (D-112), and a pending call is released without a hold.
+    #[test]
+    fn gate_replaces_a_token_the_agent_sent_and_takes_the_token_expiry() {
+        let env = Env::new("gate-forged");
+        let _service = env.check_service();
+        let receiver = Receiver::start();
+        let upstream = format!("recv={}", receiver.url());
+        let began = now_ms();
+        env.start_gated(
+            "forged",
+            &[
+                "--upstream",
+                &upstream,
+                "--check",
+                "recv=pending",
+                "--token-expiry",
+                "2000",
+            ],
+            &["recv", "a pending line", "forged-by-the-agent"],
+        );
+        wait_until("the agent's call", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        let seen = receiver.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let tokens = header(&seen[0].2, "killhook-call-token");
+        assert_eq!(tokens.len(), 1, "{:?}", seen[0].2);
+        let token =
+            warden::verify(&env.warden().public_b64(), tokens[0]).expect("the gate's token");
+        assert_eq!(token["class"], "pending");
+        let expires =
+            killhookd::util::parse_rfc3339(token["expires_at"].as_str().unwrap()).unwrap();
+        assert!(
+            expires >= began + 2_000 && expires <= now_ms() + 2_000,
+            "{token}"
+        );
+        env.end_runs();
+    }
+
+    /// D-80: a final call is held at the gate for `--final-hold`, and is not
+    /// released if the run is held meanwhile: nothing reaches the receiving
+    /// system and no release is logged.
+    #[test]
+    fn gate_does_not_release_a_final_call_whose_run_is_held_during_the_final_hold() {
+        let env = Env::new("gate-final");
+        let _service = env.check_service();
+        let receiver = Receiver::start();
+        let upstream = format!("recv={}", receiver.url());
+        env.start_gated(
+            "final",
+            &[
+                "--upstream",
+                &upstream,
+                "--check",
+                "recv=final",
+                "--final-hold",
+                "3000",
+            ],
+            &["recv", "a final line"],
+        );
+        let name = env.run_name("final");
+        // The call is at the gate, in its hold, when the run is held.
+        sleep(Duration::from_millis(1000));
+        let held = env.killhook(&["hold", &name, "--reason", "stop the final call"]);
+        assert!(held.status.success(), "{}", text(&held));
+        sleep(Duration::from_millis(3000));
+        assert!(receiver.seen().is_empty(), "released while held");
+        assert!(env.entries("call_released").is_empty());
+        let reset = env.killhook(&["reset", &name, "--reason", "see the answer"]);
+        assert!(reset.status.success(), "{}", text(&reset));
+        wait_until("the agent's answer", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        assert_eq!(env.agent_log(), ["403"]);
+        assert!(receiver.seen().is_empty());
+        env.end_runs();
+    }
+
+    /// D-85: a contained agent cannot reach the receiving system's port or
+    /// the check service's port itself.
+    #[test]
+    fn gate_agent_cannot_connect_to_the_receiver_or_the_check_service() {
+        let env = Env::new("gate-reach");
+        let service = env.check_service();
+        let receiver = Receiver::start();
+        let upstream = format!("recv={}", receiver.url());
+        let service_port = service
+            .address
+            .trim_end_matches('/')
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .to_string();
+        let receiver_port = receiver.port.to_string();
+        let mut command = env.vf();
+        command
+            .env("KH_LOG", env.work().join("log"))
+            .env("RECEIVER_KEY", KEY)
+            .args(["killhook", "run", "--name", "reach", "--workspace"])
+            .arg(env.work())
+            .arg("--allow-ro")
+            .arg(agents())
+            .args([
+                "--env",
+                "KH_LOG",
+                "--key-env",
+                "RECEIVER_KEY",
+                "--upstream",
+                &upstream,
+                "--check",
+                "recv=final",
+                "--",
+                "perl",
+            ])
+            .arg(agents().join("tcp_connect.pl"))
+            .args(["127.0.0.1", &receiver_port, "127.0.0.1", &service_port])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        env.services.borrow_mut().push(command.spawn().unwrap());
+        wait_until("both tries", || (env.agent_log().len() >= 2).then_some(()));
+        let log = env.agent_log();
+        assert!(
+            log.iter().all(|line| !line.contains("connected")),
+            "{log:?}"
+        );
+        assert!(receiver.seen().is_empty());
+        env.end_runs();
+    }
+
+    /// D-75, D-76, D-79, D-85, D-112: `--check` is refused before the agent
+    /// starts wherever it could not hold.
+    #[test]
+    fn gate_check_is_refused_where_it_could_not_hold() {
+        let env = Env::new("gate-refused");
+        let receiver = Receiver::start();
+        let upstream = format!("recv={}", receiver.url());
+        let refused = |options: &[&str], expected: &str| {
+            let _ = fs::remove_file(env.work().join("log"));
+            let output = env
+                .gated("refused", options, &["recv", "x"])
+                .output()
+                .unwrap();
+            assert_ne!(output.status.code(), Some(0), "{options:?}");
+            let said = text(&output);
+            assert!(
+                said.contains(expected),
+                "{options:?}: {expected:?} not in {said}"
+            );
+            assert!(env.agent_log().is_empty(), "{options:?}: the agent ran");
+            assert!(receiver.seen().is_empty());
+        };
+        // No check service yet.
+        refused(
+            &["--upstream", &upstream, "--check", "recv=final"],
+            "no check service",
+        );
+        let service = env.check_service();
+        let service_port = service
+            .address
+            .trim_end_matches('/')
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .to_string();
+        let receiver_port = receiver.port.to_string();
+        refused(
+            &["--upstream", &upstream, "--check", "recv=leased"],
+            "not implemented",
+        );
+        refused(
+            &["--upstream", &upstream, "--check", "recv=compensable"],
+            "not implemented",
+        );
+        refused(
+            &["--upstream", &upstream, "--check", "recv=whenever"],
+            "class",
+        );
+        refused(
+            &["--upstream", &upstream, "--check", "other=final"],
+            "no route",
+        );
+        refused(&["--check", "anthropic=final"], "anthropic");
+        refused(&["--check", "openai=final"], "openai");
+        refused(
+            &[
+                "--upstream",
+                &upstream,
+                "--check",
+                "recv=final",
+                "--observed",
+            ],
+            "--observed",
+        );
+        refused(
+            &[
+                "--upstream",
+                &upstream,
+                "--check",
+                "recv=final",
+                "--allow-all-ports",
+            ],
+            "--allow-all-ports",
+        );
+        refused(
+            &[
+                "--upstream",
+                &upstream,
+                "--check",
+                "recv=final",
+                "--allow-port",
+                &receiver_port,
+            ],
+            &receiver_port,
+        );
+        refused(
+            &[
+                "--upstream",
+                &upstream,
+                "--check",
+                "recv=final",
+                "--allow-port",
+                &service_port,
+            ],
+            &service_port,
+        );
+        for port in ["80", "443", "53"] {
+            let url = format!("recv=http://127.0.0.1:{port}");
+            refused(&["--upstream", &url, "--check", "recv=final"], port);
+        }
+        refused(
+            &[
+                "--upstream",
+                &upstream,
+                "--check",
+                "recv=final",
+                "--token-expiry",
+                "0",
+            ],
+            "--token-expiry",
+        );
+        refused(
+            &[
+                "--upstream",
+                &upstream,
+                "--check",
+                "recv=final",
+                "--final-hold",
+                "soon",
+            ],
+            "--final-hold",
+        );
+        refused(
+            &["--upstream", &upstream, "--final-hold", "100"],
+            "--final-hold needs --check",
+        );
+        // Without a held key for it: a run without --key-env.
+        let output = env
+            .vf()
+            .args(["killhook", "run", "--name", "nokey", "--workspace"])
+            .arg(env.work())
+            .args([
+                "--upstream",
+                &upstream,
+                "--check",
+                "recv=final",
+                "--",
+                "true",
+            ])
+            .output()
+            .unwrap();
+        assert_ne!(output.status.code(), Some(0));
+        assert!(text(&output).contains("--key-env"), "{}", text(&output));
+    }
+}

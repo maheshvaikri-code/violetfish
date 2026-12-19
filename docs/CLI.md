@@ -31,6 +31,9 @@ Starts `<command>` under `killhookd` and prints the run's name.
 | `--prices <file>` | Price table for a budget in `usd`: `{"<model prefix>": {"input": 3.0, "output": 15.0}}`, in dollars per million tokens. The longest matching prefix wins | None |
 | `--loop-limit <n>` | Hold the run at the nth identical model call in a row, or `off`. Turns the proxy on | 3 when the proxy is on |
 | `--upstream <name>=<url>` | Add a provider, or replace `anthropic` or `openai`. The agent gets `KILLHOOK_PROXY_<NAME>` for a new one. Repeatable | The two providers |
+| `--check <route>=<class>` | Make a route added with `--upstream` a checked route of the commit check (`docs/COMMIT-CHECK.md`, part 1). Each call on it leaves with a call token signed by the Warden in `KillHook-Call-Token`, after its release is written to the audit log; the held key goes in `authorization: Bearer` where the agent sent its placeholder; a token the agent sent itself is dropped, and one in the response is taken out. `<class>` is `pending` or `final`; `leased` and `compensable` are refused as not implemented (D-79). Refused on `anthropic` and `openai` (D-76), off Linux, with `--observed`, without `--key-env` (D-75), with `--allow-all-ports`, when the agent may connect to the route's port or the check service's port, and when no check service is running (D-85). Repeatable, one per route | None |
+| `--final-hold <ms>` | Hold each `final` call at the gate this long before release, and release it only if the run is not held or killed by then (D-80). `0` releases at once. Needs `--check` | 500 |
+| `--token-expiry <ms>` | How long after release a call token may first be presented (§8.4, D-112). At least 1. Needs `--check` | 30000 |
 | `--backend <name>` | Sandbox backend. Not implemented | Platform default |
 | `--on-daemon-loss <hold or kill>` | What happens to the run if the daemon is lost | `kill` |
 | `--detach` | Return after starting instead of waiting for the command | Off |
