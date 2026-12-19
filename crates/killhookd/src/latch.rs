@@ -129,6 +129,43 @@ pub fn clear_covered(paths: &Paths, target: &str) -> io::Result<Vec<String>> {
     Ok(cleared)
 }
 
+/// The latches a reset of `target` would remove.
+pub fn covered(paths: &Paths, target: &str) -> io::Result<Vec<Latch>> {
+    Ok(list(paths)?
+        .into_iter()
+        .filter(|latch| covers(target, &latch.name))
+        .collect())
+}
+
+/// Removes each of `latches` that is still set by the same order. A latch
+/// set again since, by a new order, stays: a reset that has asked every
+/// supervisor removes only what it saw before it asked (D-95).
+pub fn clear_unchanged(paths: &Paths, latches: &[Latch]) -> io::Result<Vec<String>> {
+    let mut cleared = Vec::new();
+    for seen in latches {
+        let path = file_for(paths, &seen.name);
+        // An unreadable latch is listed with the order "unknown", and a
+        // reset removes it as before.
+        let now = match fs::read(&path) {
+            Ok(bytes) => Some(
+                serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|value| from_json(&value))
+                    .map_or_else(|| "unknown".to_string(), |latch| latch.order),
+            ),
+            Err(_) => None,
+        };
+        if now.is_some_and(|order| order == seen.order) {
+            match fs::remove_file(&path) {
+                Ok(()) => cleared.push(seen.name.clone()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(cleared)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +215,24 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left.len(), 1, "{left:?}");
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    #[test]
+    fn a_latch_set_again_since_the_snapshot_is_kept() {
+        let paths = temp_paths("unchanged");
+        set(&paths, &latch("anl://alex/a", NameState::Held)).unwrap();
+        set(&paths, &latch("anl://alex/b", NameState::Held)).unwrap();
+        let seen = covered(&paths, "anl://alex").unwrap();
+        assert_eq!(seen.len(), 2);
+        let mut again = latch("anl://alex/a", NameState::Held);
+        again.order = "o-2".to_string();
+        set(&paths, &again).unwrap();
+        let cleared = clear_unchanged(&paths, &seen).unwrap();
+        assert_eq!(cleared, ["anl://alex/b"]);
+        let left = list(&paths).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].order, "o-2");
         fs::remove_dir_all(&paths.state).unwrap();
     }
 

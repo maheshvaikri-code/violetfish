@@ -13,6 +13,7 @@ CI on macOS then showed three more things, handled the same day:
 
 The second CI run, on Linux, showed one more:
 - **Two writers of one latch.** When the kill route ends the supervisor, the anchor fails the run closed and latches its name, while the command latches the same name. Both wrote one temporary file and renamed it, so the second rename found nothing and the command exited 1. Each write now has its own temporary file.
+- **A reset removed a latch set while it waited.** A run the reset has resumed can be held again by a rule while the reset waits for another supervisor. The reset now removes only the latches it saw before asking, if they are still set by the same order.
 
 ## What happens today
 

@@ -1063,6 +1063,11 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
     // target covers are removed only when every supervisor asked has
     // accepted, or when no run is there (D-95).
     let request = json!({ "op": "reset", "jws": jws });
+    // What the reset will remove, seen before any supervisor is asked. A
+    // run resumed by this reset can be held again by a rule while the reset
+    // waits for another supervisor; that new latch is not this reset's to
+    // remove.
+    let seen = latch::covered(&paths, &target)?;
     // Runs whose supervisor refused the reset, or did not answer: they are
     // unchanged.
     let mut refused = 0;
@@ -1108,12 +1113,25 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
             EXIT_UNKNOWN
         });
     }
-    let cleared = latch::clear_covered(&paths, &target)?;
-    if cleared.is_empty() {
+    let cleared = latch::clear_unchanged(&paths, &seen)?;
+    if seen.is_empty() {
         println!("nothing was latched at or beneath {target}");
     }
     for name in &cleared {
         println!("{name} unlatched");
+    }
+    for again in latch::covered(&paths, &target)? {
+        if !seen
+            .iter()
+            .any(|s| s.name == again.name && s.order == again.order)
+        {
+            println!(
+                "{} was latched {} by order {} while this reset was being delivered, and stays latched",
+                again.name,
+                again.state.as_str(),
+                again.order
+            );
+        }
     }
     if let Some(above) = latch::blocking(&paths, &target)? {
         println!(
