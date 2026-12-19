@@ -81,6 +81,29 @@ pub fn problems(record: &Value) -> Vec<String> {
         .collect()
 }
 
+/// What the schema finds wrong with `value` read as its definition `kind`,
+/// such as `releasedCall`, which carries no `type` of its own. Nothing when
+/// no schema is given.
+#[allow(dead_code)]
+pub fn problems_as(kind: &str, value: &Value) -> Vec<String> {
+    let Some(path) = std::env::var_os("KILLHOOK_SCHEMA") else {
+        return Vec::new();
+    };
+    let text = std::fs::read_to_string(&path).expect("KILLHOOK_SCHEMA is readable");
+    let mut schema: Value = serde_json::from_str(&text).expect("KILLHOOK_SCHEMA is JSON");
+    let object = schema.as_object_mut().expect("the schema is an object");
+    object.remove("oneOf");
+    object.insert("$ref".into(), format!("#/$defs/{kind}").into());
+    let validator = jsonschema::options()
+        .should_validate_formats(true)
+        .build(&schema)
+        .unwrap_or_else(|error| panic!("the schema for {kind}: {error}"));
+    validator
+        .iter_errors(value)
+        .map(|error| format!("at '{}': {error}", error.instance_path()))
+        .collect()
+}
+
 /// Checks every order, report and reset in every audit log beneath `root`,
 /// and fails the test, naming each, if the schema does not allow them.
 /// Called as a test's files are removed, after its cleanup kill, so the
