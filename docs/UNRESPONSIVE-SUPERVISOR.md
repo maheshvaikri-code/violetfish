@@ -1,6 +1,6 @@
 # An unresponsive supervisor: design before building
 
-Written 18 December 2026 for the owner's review (item U). No code is written until the owner accepts it. It answers issue #63.
+Written 18 December 2026 for the owner's review (item U), and amended the same day after it. The owner accepted the design with changes: the kill route gets a last step of its own (part a), every exit status has one meaning (part f), an unanswered reset changes nothing (part c), the received line is required (D-97), and a hold is never escalated to a kill (D-93). It answers issue #63.
 
 ## What happens today
 
@@ -29,14 +29,21 @@ The command takes another route to the run's processes. It reports the result as
 - the anchor kills what it finds of the run (D-59), using the run marker as well as the processes below the supervisor (D-71);
 - in systemd mode, the user manager kills the service's control group, and the stop command records the loss (D-60).
 
-Before signalling, the command checks the pid against the run record and the process's start time, so that a reused pid is never signalled. It then waits up to the kill window (5 s) for the run to end. To check, it searches for the run's processes the same way the anchor does.
+Before signalling, the command checks the pid against the run record and the process's start time, so that a reused pid is never signalled. It notes the supervisor's parent, the anchor, at the same time.
+
+It then waits up to the kill window (5 s) for the run's processes to end. It searches for them the same way the anchor does:
+- the processes below the supervisor, and once the supervisor is gone, below the anchor;
+- every process whose environment holds the run's marker (D-71).
+
+**The last step: the command's own.** Some processes may remain at the end of the window: the anchor may be gone or stopped too, or the fail-closed path may be slow. The command then kills them itself, with the supervisor's kill loop, for up to another kill window. It lists them again, and anything still alive is residual with `why` `window-elapsed`.
 
 It writes a report for its own order:
 - result `severed`;
-- no items, since it signalled no process of the agent itself;
-- one residual entry for the supervisor: `item` `location`, `ref` `pid:N`, `kind` `process`, `last_state` the supervisor's state when it was signalled (for example `T`), `why` `unreachable`.
+- an item at stage `confirmed`, basis `direct`, for each process it killed itself and then no longer found;
+- one residual entry for the supervisor: `item` `location`, `ref` `pid:N`, `kind` `process`, `last_state` its state when signalled (for example `T`), `why` `unreachable`;
+- a residual entry for each process still alive.
 
-It prints the reason and the anchor's report id, and exits with status 5. The anchor's own order and `severed` report follow, as for any lost supervisor. Its order is issued by rule `supervisor-lost`.
+It prints the reason and, if the anchor's report is already on record, its id. It exits with status 6 if nothing of the run is left running, and 5 otherwise (part f). The anchor's own order and `severed` report follow, as for any lost supervisor, unless the anchor is stopped or gone. Its order is issued by rule `supervisor-lost`.
 
 **`hold`.** Killing the supervisor would kill the run, which is more than the operator asked for. So the command freezes the run's processes itself:
 - it finds them as the anchor does (below the supervisor, and by the run marker);
@@ -47,12 +54,13 @@ It leaves the supervisor alone. It writes a report for its order:
 - an item at stage `confirmed`, basis `direct`, for each process it stopped and then listed again as stopped;
 - the supervisor as residual, `why` `unreachable`.
 
-It latches the name as `severed` and exits with status 5. When the supervisor comes back, it finds its processes already stopped.
+Any process it could not stop is residual with `why` `window-elapsed`. It latches the name as `severed`, and exits with status 6 if every process it found is stopped, and 5 otherwise (part f).
 
-- **Option, not recommended:** in systemd mode, `systemctl --user freeze` on the run's unit freezes the whole control group, which no process can leave. Its thaw would have to come from `reset` by the same route.
-- **Alternative:** escalate a `hold` to a `kill` when the supervisor does not answer. This is simpler and stops everything, but it is not what the operator asked for.
+A hold is never escalated to a kill (D-93): a hold is for pausing and inspecting, and a kill would destroy what the operator wanted to look at.
 
-**Faster detection, optional.** Today a command waits 15 s for the whole reply. The supervisor could instead write one line, `{"received": true}`, as soon as it reads a request, and the report later. A command that gets no such line within 2 s takes the other route 13 s sooner. This changes only the private protocol between `vf` and its own supervisor, not the draft's wire format.
+**After the hold, the supervisor resumes, then the operator resets.** The hold the command sent is still queued on the supervisor's socket. When the supervisor resumes, it reads it as a late record and applies it (part b). Its processes are already stopped, so it records the run as `held` and writes a report. A `reset` is then answered as usual. The supervisor continues every process of the run, `status` shows it `running`, and the latch is removed. The test in part e asserts this.
+
+**The received line (D-97, required).** A supervisor writes one line, `{"received": true}`, as soon as it has read an order or reset, before it waits for the operation lock. It writes the reply later, as now. A command that gets no received line within 2 s takes the other route then. One that gets the line but no reply within 15 s takes it then. This changes only the private protocol between `vf` and its own supervisor, not the draft's wire format. `client::request`, which tests and `status` use, skips a received line, so they are unchanged.
 
 ## b. Records that arrive after the command has given up
 
@@ -73,12 +81,15 @@ A command never reports a result it does not know. When it gives up waiting, it 
 
 There is one race left. If the command gives up just after the supervisor checked the connection, the record is applied while the command says its outcome is unknown. That is the true state of what the command knows.
 
-## c. `reset` exits non-zero when the outcome is unknown
+## c. An unanswered `reset` changes nothing
 
-When a supervisor does not answer, `reset` exits with status 4, "the daemon could not be reached", and prints `reset of <name>: outcome unknown, its supervisor did not answer; it will not be applied later`.
-- The latch is still removed. That is local, and done before any supervisor is asked, as today.
-- A refusal keeps exit status 1 (D-90).
-- When several runs are addressed, the worst status wins: 4 over 1 over 0.
+`reset` asks each supervisor first. It removes the latches the target covers only when every supervisor asked has accepted, or when no run exists at or beneath the target. Otherwise it changes nothing:
+- **A supervisor did not answer:** exit status 4. It prints `reset of <name>: outcome unknown, its supervisor did not answer; it will not be applied later, and nothing was changed`. The latch stays, so the failure is on the safe side.
+- **A supervisor refused:** exit status 7 (part f). The latch stays.
+
+So that a supervisor can accept a reset while the latch is still in place, it no longer waits for that latch to be gone. It continues work unless a latch the reset does **not** cover still covers that work: a latch above the target. Before, `vf` removed the latch first, and a supervisor declined to resume while any latch covered the run.
+
+One thing is kept even when nothing else changes: `vf` still stamps the reset as accepted on this machine before it asks (`sign::accept_record`, as today), so an order issued before it cannot be delivered afterwards. The latch, the runs and the audit log's reports are unchanged.
 
 ## d. A hold arriving after a kill
 
@@ -86,7 +97,7 @@ A supervisor refuses an order weaker than the state its run or child is already 
 - `hold` on `killed` or `severed`;
 - `hold` or `kill` on a run that has ended after a kill.
 
-The refusal's reason is `already killed`, and it is logged. No report says `held`. The command prints the reason and exits with status 3, which already means refused because latched. A `kill` after a `hold` is applied as today.
+The refusal's reason is `already killed`, and it is logged. No report says `held`. The command prints the reason and exits with status 3, which already means refused because latched. `vf` makes the same check before it sends anything: a `hold` on a name latched `killed` or `severed` is refused at once with status 3, and the latch is not changed to `held`. A `kill` after a `hold` is applied as today.
 
 ## e. Tests
 
@@ -94,27 +105,52 @@ All on Linux in each tracking mode, and in systemd mode where it says so. Superv
 
 | Test | Expected |
 |---|---|
-| Supervisor stopped; `kill` | The run's processes are gone within the kill window after the command gives up. Exit 5. The command's report is `severed` with the supervisor residual, `why` `unreachable`. The anchor's report follows. In systemd mode, the control group is gone |
-| Supervisor stopped; `hold` | Every process of the run is stopped (state `T`), and the supervisor is left alone. Exit 5. The report is `severed`, with an item per process and the supervisor residual. After SIGCONT the run stays held |
-| Supervisor stopped; `reset` of a held run | Exit 4, `outcome unknown`. After SIGCONT the run stays held, and a `refused` entry says the sender gave up |
+| Supervisor stopped; `kill` | The other route starts within 2 s of the command sending the order (the received line). The run's processes are gone within the kill window. Exit 6. The command's report is `severed` with the supervisor residual, `why` `unreachable`. The anchor's report follows. In systemd mode, the control group is gone |
+| Supervisor and anchor both stopped; `kill` | The command kills the run's processes itself after the kill window: each is an item at stage `confirmed`. Exit 6, nothing of the run left alive |
+| Supervisor stopped; `hold` | Every process of the run is stopped (state `T`), and the supervisor is left alone. Exit 6. The report is `severed`, with an item per process and the supervisor residual |
+| Supervisor stopped; `hold`; SIGCONT to the supervisor; then `reset` | After SIGCONT, the late hold is applied and `status` shows the run `held`. The reset exits 0, every process of the run runs again (none in state `T`), `status` shows it `running`, and the latch is gone |
+| Supervisor stopped; `reset` of a held, latched run | Exit 4, `outcome unknown`. The name is still latched `held`. After SIGCONT the run stays held, and a `refused` entry says the sender gave up |
 | Supervisor stopped; `reset`, `hold`, `kill` in turn, then SIGCONT (the sequence from #63) | No report says `held` after one says `killed`. The reset is never applied. The run is killed |
-| `kill` then `hold`, both answered | The hold is refused with `already killed` and exit 3; no `held` report |
+| `kill` then `hold`, both answered | The hold is refused with `already killed` and exit 3, by `vf` before sending; and, sent straight to the socket, by the supervisor. No `held` report; the latch stays `killed` |
+| Reset refused by a supervisor | Exit 7; the latch stays |
+| Every report `vf` writes itself | Validates against the upstream schema, through the S3 check in every test's cleanup, the residual entry with `why` `unreachable` included |
 | A request whose sender closes the connection before the supervisor reads it (sent by the test straight to the socket) | A reset is refused as late; a kill is applied and reported |
 | The supervisor's pid replaced by another process before the command acts (start time differs) | That process is not signalled; the command reports `severed` without the other route and says why |
-| With the optional received line: supervisor stopped; `kill` | The other route starts within 2 s, not 15 |
 
 On macOS, in observed tracking, the same tests run in CI. Without a subreaper, the other route finds processes by the run marker alone.
 
-## Decisions this needs
+## f. Exit statuses of `hold`, `kill` and `reset`
 
-- **D-92:** the other route for `kill` is to kill the supervisor and let the fail-closed path end the run.
-- **D-93:** the other route for `hold` is to freeze the run's processes directly; or escalate to kill.
+Each number has one meaning for these three commands. `run` keeps its own (its 5, a run failed closed, and the agent's own status).
+
+| Status | Meaning |
+|---|---|
+| 0 | Done and confirmed. `hold` and `kill`: every run addressed confirmed it through its supervisor, or nothing was running at or beneath the target. `reset`: every supervisor asked accepted, or no run exists; the latches the target covers are removed |
+| 1 | The command failed before asking any run, for example the state directory or the key could not be used |
+| 2 | Usage error |
+| 3 | Refused because the name is latched: a `hold` on a name latched `killed` or `severed`, by `vf` or by a supervisor |
+| 4 | `reset` only: a supervisor did not answer. The outcome is unknown, and nothing was changed |
+| 5 | `hold` and `kill`: applied, by the supervisor or by the other route, but at least one process of the run is still running (`kill`) or not stopped (`hold`). The agent may still be active |
+| 6 | `hold` and `kill`: a supervisor did not answer. `vf` took the other route and nothing of that run is left running (`kill`) or unstopped (`hold`). The result is `severed`, because the supervisor could not confirm |
+| 7 | A supervisor refused the record. `hold` and `kill`: that run did not take the order and is still running. `reset`: that run is unchanged, and the latch stays |
+
+When several runs are addressed, the status needing most from the operator wins: 7, then 5, then 4, then 6, then 3, then 0. This changes two statuses in use today:
+- `hold` or `kill` refused by a supervisor exits 7, not 5;
+- `reset` refused exits 7, not 1 (D-90).
+
+## Decisions
+
+All accepted by the owner on 18 December 2026, D-93, D-95 and D-97 with the changes above:
+
+- **D-92:** the other route for `kill` is to kill the supervisor and let the fail-closed path end the run, with the command's own kill as the last step.
+- **D-93:** the other route for `hold` is to freeze the run's processes directly, never to escalate to a kill.
 - **D-94:** a late `reset` is refused and late orders are applied.
-- **D-95:** `reset` exits with status 4 when its outcome is unknown.
+- **D-95:** an unanswered `reset` exits with status 4 and changes nothing.
 - **D-96:** an order weaker than the run's latched state is refused.
-- **D-97:** whether to add the optional received line.
+- **D-97:** the received line, required, with the other route after 2 s.
+- **D-98:** the exit statuses in part f.
 
 ## Not covered
 
 - A supervisor that answers but lies. Its own report is what the draft trusts; this design does not change that.
-- A run whose anchor is also gone in subreaper mode without systemd. The other route then finds processes by the run marker only, as the anchor would.
+- A run whose anchor is gone, not stopped, in subreaper mode without systemd: an orphan that has dropped the run marker is then beneath the init process, and the command cannot find it. It is not listed, so the command cannot report it either. A stopped anchor keeps its orphans, and the test above covers that.
