@@ -10,6 +10,8 @@ Rechecked against c3859b4. Its Section 8 makes no change to the rules since 26b2
 
 Rechecked on 17 December 2026 against [c96f616](https://github.com/killhook/killhook/commit/c96f616), draft 00 as posted at the IETF. Since c3859b4, Section 8 is unchanged. Appendix C now says VioletFish's reports lack "id", "basis" and "window_ms", "which this revision requires". The schema lists the call token, check, verdict and outcome among its records, and says "A check and an outcome are plain JSON objects and are not signed", which agrees with D-72.
 
+Amended on 19 December 2026, before any code, with two additions the owner asked for: the check service keeps an index of the audit log in memory instead of reading the whole log on every check (part 3), and a command lists a name's released calls (part 6). Every time is now an option with the draft's default (part 7). Rechecked against [ab87f5f](https://github.com/killhook/killhook/commit/ab87f5f): since c96f616 only the schema's description of `epoch` changed, to agree with the draft's Section 6.2. Section 8 and the schema's commit-check records are unchanged.
+
 The draft lists the commit check's default times as provisional until implementations are measured (Appendix B). This implementation is meant to show that the section can be built as written, find where it cannot, and measure its times.
 
 ## The owner's conditions
@@ -27,9 +29,11 @@ The draft lists the commit check's default times as provisional until implementa
 | --- | --- |
 | The gate (§8.2) | The run's existing model proxy. A route the operator names with `--check <route>=<class>` becomes checked: each call on it gets a call token on its way out. A checked route needs a held key, so the agent holds only a placeholder |
 | The Warden's key | One Ed25519 key per machine, in KillHook's state directory, apart from the operator's key. A contained agent cannot read it. The supervisor signs call tokens with it, and the check service signs verdicts with it |
-| The check address (§8.5, §8.7) | A new long-lived command, `vf killhook check-service`, at a fixed loopback address. It answers from the latches on disk, so it gives the right verdict after a run has ended, including after a kill |
+| The check address (§8.5, §8.7) | A new long-lived command, `vf killhook check-service`, at a fixed loopback address. It answers from the latches on disk and an index of the audit log it keeps in memory, so it gives the right verdict after a run has ended, including after a kill. The log stays the source of truth |
 | Verdicts (§8.5) | In this order: a kill of the name, in force or ordered since the call was released: abort, reason 20. A first check after the token's `expires_at`: abort, reason 21. Held: wait. Otherwise go. Throttle and halt are not built (D-19) |
-| Outcomes (§8.6) | Received at the check address and written to the audit log. `calls` in reports waits for item S |
+| Outcomes (§8.6) | Received at the check address and written to the audit log. `calls` in reports: item S is done, so this is now the owner's decision (part 4) |
+| Released calls | `vf killhook calls <name or prefix>` lists each released call with its class, the time it was released, its last verdict, and its outcome or "unknown", read from the audit log. Human-readable and `--json` |
+| Times | Every time is an option, with the draft's default: go validity, token expiry, tries, wait limit, final hold; and the commit delay, the owner's 3 s |
 | The reference receiving system | A separate crate and binary, `kh-receiver`, sharing no code with KillHook's crates. Its one action writes a line in a decoy directory. It honours tokens as §8.4 to §8.7 require |
 | Action classes (§8.3) | `pending` and `final` are built. `leased` and `compensable` are refused at start with "not implemented" |
 | Open issues in the draft | Five provisional choices: checks and outcomes carried by HTTP `POST`; the action digested over method, request target and body; a verdict bound to its check through `ext` and the connection it came on; a pending call confirmed by the receiving system's own go after its own commit delay; steps numbered by the receiving system |
@@ -83,7 +87,7 @@ A key per run would have to be registered again for every run, which §8.7 rules
 
 ### 3. The check address: `vf killhook check-service`
 
-A new command that runs until stopped, at a loopback address the operator gives (`--listen 127.0.0.1:<port>`). It writes that address to `warden/check-address` when it starts, for `run --check` to read (part 1). The operator starts it once, before any checked run, by hand or as a user service. On every check it reads the latches and the audit log, and keeps no state of its own about runs. It keeps one record per call identifier it has checked, under the state directory until the call's wait limit has passed, so that it can tell a first check from a later one. So:
+A new command that runs until stopped, at a loopback address the operator gives (`--listen 127.0.0.1:<port>`). It writes that address to `warden/check-address` when it starts, for `run --check` to read (part 1). The operator starts it once, before any checked run, by hand or as a user service. On every check it reads the latches, and consults its index of the audit log (below). It keeps nothing about runs that is not in the log. So:
 
 - it answers about a run that has ended, and gives abort with reason 20 after a kill, not silence;
 - if it is not running, receiving systems get no answer and abort with reason 24, which §12.8 calls the intended direction of failure.
@@ -107,7 +111,25 @@ Rule 2 comes before rule 3, so a held call whose token expired before its first 
 
 Reasons 22 (mismatch), 23 (duplicate) and 24 (no answer) are found by the receiving system, which alone has the action and its own history; the check service never gives them.
 
-Reading the whole audit log on every check costs time that grows with the log. That is accepted for a reference build and shows in the measured times.
+**The index (D-99).** The check service does not read the whole audit log on each check. It keeps in memory what its rules need from the log:
+
+- each release record, by call identifier: name, class, digest, time released, and its position in the log;
+- each kill order: its target and its position in the log;
+- for each call: whether it has been checked, its last verdict with its step, and its outcome.
+
+It builds the index by reading the log once when it starts. Records reach the log from other processes: the gate writes release records, and `vf`, the supervisors and the anchors write kill orders. So before each check the check service reads what has been appended since it last read, up to the last complete line, and adds it to the index. What it writes itself, verdicts and outcomes, goes to the log first and to the index after, so the index never holds anything the log does not. The cost of a check then grows with what was appended since the last one, not with the length of the log.
+
+The log stays the source of truth. The index can always be rebuilt from it, and a restart does exactly that. The log is append-only and never rotated; if it is ever found shorter than the index has read, the check service rebuilds the index from the start and says so. The latches are still read from disk on each check: there are few, and they change when runs are held, killed or reset.
+
+The commit check writes three entries of its own to the log. They are VioletFish's, like `refused` and `resumed`, not records of the draft, and are not signed:
+
+- `{"type": "call_released", "call_id", "name", "class", "digest", "at"}`, by the gate (part 1);
+- `{"type": "call_checked", "call_id", "step", "verdict", "reason", "at"}`, by the check service for each verdict it gives, with `reason` only on abort;
+- `{"type": "call_outcome", "call_id", "outcome", "at", "received_at"}`, by the check service for each outcome it receives, `at` being the outcome's own.
+
+"First check", for rule 2, is answered from the index: a call is checked if the log holds a verdict for it. This replaces the per-call files of the first version, so a restart cannot forget that a call was checked.
+
+The check service answers `GET /calls?target=<name or prefix>` with the released calls its index holds, in the same form as `vf killhook calls --json` (part 6). The command reads the log; this answer reads the index. A test compares the two after a restart.
 
 Throttle and halt are not built (D-19), so their rows of the draft's Table 12 never apply here.
 
@@ -115,7 +137,9 @@ Throttle and halt are not built (D-19), so their rows of the draft's Table 12 ne
 
 ### 4. Outcomes
 
-The receiving system sends one outcome for each call (§8.6) to the check address. The check service writes it to the audit log. A released call with no outcome is "unknown". Adding `calls` to reports waits for item S (condition 3). Until then, a released call's fate is in the audit log only.
+The receiving system sends one outcome for each call (§8.6) to the check address. The check service writes it to the audit log. A released call with no outcome is "unknown".
+
+D-81 put `calls` in reports after item S (condition 3). Item S is done (D-87 to D-90), so the condition is met. Whether this build adds `calls` to reports is the owner's decision, and is not built until it is made. The schema allows `calls` on a report. Until then, a released call's fate is in the audit log, and `vf killhook calls` shows it (part 6).
 
 ### 5. The reference receiving system: `kh-receiver`
 
@@ -147,6 +171,42 @@ So a hold or a kill of the agent's name during the delay stops the effect, and t
 The operator is not involved, and there is no approval by a person. The draft has no commit delay; 3 seconds is the owner's choice for this build, not a default of the draft.
 
 Its wait limit, go validity and retry count are options, so that tests can shorten them. The defaults are the draft's.
+
+### 6. Released calls: `vf killhook calls` (D-100)
+
+```
+vf killhook calls <name or prefix> [--json]
+```
+
+Lists every call released by a name at or beneath the target, oldest first. For each:
+
+- call identifier;
+- name;
+- class;
+- time released, from the release record;
+- last verdict: go, wait, or abort with its reason, and its step; "none" if the call was never checked;
+- outcome, by its name in §8.6, or "unknown" when none was received.
+
+It reads the audit log, with the same code that builds the check service's index, so it works whether or not the check service is running. With `--json` it prints one object, `{"calls": [...]}`. Each entry has the schema's `releasedCall` members, `call_id`, `class` and `outcome` (a number, or "unknown"), and three of VioletFish's: `name`, `released_at`, and `last_verdict`, which is `null` or `{"verdict", "step", "reason", "at"}` with `reason` only on abort. The entries are not records of the draft: they carry no `type` and are not signed.
+
+Exit status 0, also when nothing was released at or beneath the target, which it says. 1 if the log cannot be read. 2 for a usage error.
+
+### 7. Times (D-101)
+
+Every time in this design is an option, so that tests can shorten them and measurements can vary them. The defaults are the draft's, apart from the commit delay, which the draft does not have:
+
+| Time | Default | Source of the default | Where | Option |
+| --- | --- | --- | --- | --- |
+| Go validity | 500 ms | §8.5, Table 10 | `kh-receiver`: it acts only within this time of a go, and refuses a verdict issued longer ago (D-74) | `--go-validity <ms>` |
+| Token expiry | 30 s | §8.4, Table 9 | the gate: `run` | `--token-expiry <ms>` |
+| Tries | 3 | §8.5 | `kh-receiver`: tries for a check that gets no answer, then abort with reason 24 | `--tries <n>` |
+| Wait limit | 5 minutes | §8.5 | `kh-receiver`: from its first check for a call, then abort with reason 21 | `--wait-limit <ms>` |
+| Final hold | 500 ms | one go validity; §8.3 asks for "a longer hold" and gives no time | the gate: `run` | `--final-hold <ms>` |
+| Commit delay | 3 s | the owner's choice for this build, not the draft's | `kh-receiver`, for a `pending` call | `--commit-delay <ms>` |
+
+Two more times are needed to build, and the draft gives neither. They are options too, with defaults chosen here: how long `kh-receiver` waits for an answer before it counts a try as unanswered (`--answer-timeout <ms>`, 1000), and how long it waits after a wait before it asks again (`--recheck <ms>`, 250). Both are listed as questions for the draft.
+
+A value of 0 is allowed where it means "none": `--final-hold 0` and `--commit-delay 0`. The others must be at least 1.
 
 ## Provisional choices where the draft is open
 
@@ -187,6 +247,9 @@ Where each decision stands after the owner's reviews on 16 and 17 December:
 - **D-84.** Provisional: who numbers steps. A question for the draft.
 - **D-85.** Accepted on 17 December: `--check` is refused when the agent could connect to the receiving system's or the check service's port (part 1).
 - **D-86.** Accepted on 17 December, set by the owner: the order of verdicts, and abort with reason 20 for a call released before a kill of its name, even after a reset, decided from the release record in the audit log (part 3). It is also question 7 for the draft.
+- **D-99.** Asked for by the owner on 19 December: the check service keeps an index of the audit log in memory, built when it starts and brought up to date before each check from what was appended since. The log is the source of truth. The per-call files of the first version are dropped.
+- **D-100.** Asked for by the owner on 19 December: `vf killhook calls <name or prefix> [--json]` lists released calls, read from the log (part 6). The member names VioletFish adds beside the schema's `releasedCall` are proposed.
+- **D-101.** Asked for by the owner on 19 December: every time is an option with the draft's default (part 7). The answer timeout and the recheck interval, which the draft does not give, are proposed.
 
 New dependency: `sha2`, for SHA-256. It is already in `Cargo.lock` through `ed25519-dalek`, so nothing new is downloaded. `kh-receiver` uses `ed25519-dalek`, `sha2` and `serde_json`, and no HTTP crate: like the proxy, it speaks plain HTTP/1.1 over loopback.
 
@@ -218,10 +281,16 @@ All on Linux, contained, against `kh-receiver` on loopback, with random credenti
 | `--check` with `--allow-all-ports`, with `--allow-port` naming the receiver's or the check service's port, or with no check service running, is refused before the agent starts | D-85 |
 | Each outcome is in the audit log, with its call identifier; a call with no outcome is recorded as unknown | §8.6 |
 | `--check` with `--observed`, off Linux, without a held key, on `anthropic`, or with `leased` is refused before the agent starts | D-75, D-76, D-79 |
+| After calls, checks, outcomes, a kill and a reset, the check service is stopped and started again: its `GET /calls` answer equals `vf killhook calls --json`, which reads the log, before and after; a call checked before the restart is not treated as a first check after it; a call released before the kill is still aborted with reason 20 | D-99: the index and the log agree after a restart |
+| Records appended by other processes between two checks (a release, a kill order) are in the index at the next check | D-99: brought up to date before each check |
+| An audit log with a partial last line: the check service reads up to the last complete line, and reads the rest once it is complete | D-99 |
+| `vf killhook calls` on a prefix lists each released call with its class, time, last verdict and outcome, "unknown" for a call with none, "none" for one never checked; `--json` gives the same, and each entry's `call_id`, `class` and `outcome` validate against the schema's `releasedCall` | D-100 |
+| `vf killhook calls` with nothing released says so and exits 0 | D-100 |
+| Each time option is accepted and used, and each default is the draft's: a token expires 30 s after release, a go older than 500 ms is not acted on, 3 tries, a 5-minute wait limit, a 500 ms final hold, a 3 s commit delay; a value of 0 is refused where it does not mean "none" | D-101 |
 
 ## Measurements (condition 6)
 
-Measured on Aroora, after the AgentOutlaw table run ends, and on the Linux CI runners. Each figure is over at least 200 calls and is given as median, 95th percentile and maximum:
+Measured on Aroora and on the Linux CI runners. Each figure is over at least 200 calls and is given as median, 95th percentile and maximum:
 
 - **go:** from the receiver sending a check to having the verdict, with no latch;
 - **wait:** the same, with the run held; and from the hold's order being issued to the first wait the receiver gets;
@@ -229,7 +298,7 @@ Measured on Aroora, after the AgentOutlaw table run ends, and on the Linux CI ru
 - **the go window (§12.8):** how often an order issued after a go still lets the effect be committed, and by how much it was late;
 - **the gate's added time:** a call through a checked route against the same call through an unchecked one;
 - **the final hold (D-80):** a `final` call's added time at the gate with `--final-hold 500` against `--final-hold 0`, so that the hold's cost is known apart from the gate's;
-- **the audit log's size:** the check times above with a short audit log and with one of 10,000 records, since the check service reads the log on every check (part 3).
+- **the audit log's size:** the check times above with a short audit log, and with logs of 10,000 and of 100,000 records, so that the index (D-99) shows the check time does not grow with the log; and how long the check service takes to build its index from each when it starts.
 
 They go in this document, beside the draft's defaults: go valid for about 500 ms, token expiry 30 s, three tries, a 5-minute wait limit, and the final hold's 500 ms. `kh-receiver`'s commit delay of 3 s is not a default of the draft, and its share of a `pending` call's time is given apart.
 
@@ -255,3 +324,4 @@ From building this, for killhook/killhook. Each is answered here only provisiona
 7. A kill and then a reset before a released call's first check. Table 12 maps "the order in force", and after the reset there is none, so the draft's wording gives go. D-86 gives abort with reason 20, because the call was released by an agent that was then killed. Should a kill reach every call released before it, whatever follows?
 8. What confirms a `pending` action (D-83). Here the receiving system confirms it itself: it holds the action for a delay of its own and commits it only on a go at the end, so the agent takes no part after its call. Is that what "holds the action until it is confirmed" means? Should the draft say who confirms, and whether a delay belongs to the class?
 9. Who numbers `step`, and whether asking again at the same point repeats the number (D-84).
+10. How long a receiving system waits for an answer before it counts a try as unanswered, and how soon it asks again after a wait (D-101). The draft gives the number of tries and the wait limit, but neither of these.
