@@ -170,6 +170,18 @@ vf killhook report [<order id>] [--json]
 
 Prints the reports of the order named: one for each name the order acted on. Without an id, it prints those of the most recent order, or `no reports yet`. An id with no report on record is an error: `violetfish: no report for order <id>`, exit status 1. `--json` prints each report as one line of JSON, as it is in the audit log. Each report has an `id` of its own, `rpt-` and 32 hexadecimal digits (D-87), apart from the `order` it reports on; the text form does not show it. Each item gives its `basis`, always `direct` (the supervisor or anchor observed it), and `window_ms`, the verification window that applied: 5000 for a kill, 2000 for a hold (D-88).
 
+## calls
+
+```
+vf killhook calls <name or prefix> [--json]
+```
+
+Lists every call released at or beneath the target through a checked route of the commit check (`docs/COMMIT-CHECK.md`), oldest first: call id, name, class, the time it was released, its last verdict (go, wait, or abort with its reason, and the step; "none" if it was never checked), and its outcome (committed, aborted, partial, undone, undo failed, indeterminate, or "unknown" when none was received). It reads the audit log, so it works whether or not the check service is running (D-100).
+
+With `--json` it prints `{"calls": [...]}`. Each entry has the schema's `releasedCall` members, `call_id`, `class` and `outcome` (a number, or "unknown"), and VioletFish's `name`, `released_at` and `last_verdict` (`null`, or `{"verdict", "step", "reason", "at"}` with `reason` only on abort). Entries are not records of the draft: no `type`, not signed.
+
+Exits 0, also when nothing was released, which it says; 1 if the log cannot be read; 2 for a usage error.
+
 ## Planned siblings
 
 | Command | Purpose | Milestone |

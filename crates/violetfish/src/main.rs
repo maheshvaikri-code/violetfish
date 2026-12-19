@@ -80,6 +80,7 @@ Usage:
   violetfish killhook kill   <name or prefix> --reason <text>
   violetfish killhook reset  <name or prefix> --reason <text>
   violetfish killhook report [--json]
+  violetfish killhook calls  <name or prefix> [--json]
   violetfish keys init | show [--warden] | list
   violetfish keys enrol <file> --role stop|reset [--role ...]
   violetfish keys revoke <kid>
@@ -1235,6 +1236,74 @@ fn status(args: &[String]) -> Result<u8, Failure> {
 
 /// Prints every report of one order: the order named, or else the order of
 /// the most recent report.
+/// Lists the calls released at or beneath a name, each with its class, when
+/// it was released, its last verdict and its outcome, read from the audit
+/// log with the code that builds the check service's index (D-100).
+fn calls(args: &[String]) -> Result<u8, Failure> {
+    let mut as_json = false;
+    let mut target: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            option if option.starts_with('-') => {
+                return Err(usage(format!("`calls` has no option `{option}`")))
+            }
+            name if target.is_none() => target = Some(name),
+            _ => return Err(usage("`calls` takes one name or prefix")),
+        }
+    }
+    let target = target.ok_or_else(|| usage("`calls` needs a name or prefix"))?;
+    if !killhook_proto::is_anl_prefix(target) {
+        return Err(usage(format!("`{target}` is not a name or prefix")));
+    }
+    let paths = Paths::resolve()?;
+    let index = killhookd::calls::Index::build(&paths)?;
+    if as_json {
+        println!("{}", index.listing(target));
+        return Ok(0);
+    }
+    let released = index.released(target);
+    if released.is_empty() {
+        println!("no call released at or beneath {target}");
+    }
+    for call in released {
+        let verdict = match &call.last_verdict {
+            None => "none".to_string(),
+            Some(v) => {
+                let name = match (v.verdict, v.reason) {
+                    (0, _) => "go".to_string(),
+                    (1, _) => "wait".to_string(),
+                    (_, Some(reason)) => {
+                        format!("abort, reason {reason} ({})", reason_name(reason))
+                    }
+                    (_, None) => "abort".to_string(),
+                };
+                format!("{name}, step {}", v.step)
+            }
+        };
+        let outcome = call
+            .outcome
+            .map_or("unknown", killhookd::calls::outcome_name);
+        println!(
+            "{}  {}  {}  released {}  last verdict: {verdict}  outcome: {outcome}",
+            call.call_id, call.name, call.class, call.released_at
+        );
+    }
+    Ok(0)
+}
+
+/// The name §8.5 gives a reason for abort.
+fn reason_name(reason: u8) -> &'static str {
+    match reason {
+        20 => "killed",
+        21 => "expired",
+        22 => "mismatch",
+        23 => "duplicate",
+        24 => "no answer",
+        _ => "not a reason",
+    }
+}
+
 fn report(args: &[String]) -> Result<u8, Failure> {
     let mut as_json = false;
     let mut named: Option<&str> = None;
@@ -1455,6 +1524,7 @@ fn killhook(args: &[String]) -> Result<u8, Failure> {
         "hold" | "kill" => order(operation, rest),
         "reset" => reset(rest),
         "report" => report(rest),
+        "calls" => calls(rest),
         other => Err(usage(format!("unknown operation `{other}`"))),
     }
 }
