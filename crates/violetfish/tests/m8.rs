@@ -238,7 +238,8 @@ fn with_h2_an_agent_does_not_outlive_its_anchor_and_supervisor_killed_together()
         let latches = env.status()["latches"].as_array()?.clone();
         (!latches.is_empty()).then_some(latches)
     });
-    assert_eq!(latches[0]["state"], "killed", "{latches:?}");
+    // Severed, as the report says (D-99).
+    assert_eq!(latches[0]["state"], "severed", "{latches:?}");
     let audit = env.audit();
     // The order says it was issued by a rule, not by an operator, and names
     // it; the `severed` report names that order. The report itself carries
