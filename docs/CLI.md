@@ -103,7 +103,9 @@ Lists runs with name, state, containment, start time, and model calls, tokens an
 vf killhook hold <name or prefix> --reason <text>
 ```
 
-Freezes every run beneath the target, or the child agent the target names. The name is latched as `held`. The order is signed with the operator key; the first use creates that key. If a running agent's supervisor refuses the order or does not answer, the command says the order was NOT applied, with the supervisor's reason, and exits with status 5; the latch is still set.
+Freezes every run beneath the target, or the child agent the target names. The name is latched as `held`. The order is signed with the operator key; the first use creates that key. If a running agent's supervisor refuses the order, the command says the order was NOT applied, with the supervisor's reason, and exits with status 7; the latch is still set. A `hold` on a name latched `killed` or `severed` is refused at once with status 3, and the latch is left as it is (D-96).
+
+**When a supervisor does not answer** (D-93, D-97). A supervisor says it has received an order as soon as it reads it. If it does not say so within 2 seconds, or does not reply within 15, the command stops the run's processes itself, found as the anchor finds them, and leaves the supervisor alone. It writes a report of its own, result `severed`, with an item for each process it stopped and the supervisor listed as residual with `why` `unreachable`. It latches the name as `severed`, and exits with status 6 if every process it found is stopped, 5 if not. The supervisor may still apply the order later, until it expires; `report <order id>` shows it. A hold is never turned into a kill.
 
 ## kill
 
@@ -111,7 +113,9 @@ Freezes every run beneath the target, or the child agent the target names. The n
 vf killhook kill <name or prefix> --reason <text>
 ```
 
-Ends every process of every run beneath the target, or of the child agent the target names, confirms by enumeration, latches the name, and prints one report per name acted on. The order is signed with the operator key.
+Ends every process of every run beneath the target, or of the child agent the target names, confirms by enumeration, latches the name, and prints one report per name acted on. The order is signed with the operator key. If a running agent's supervisor refuses it, the command exits with status 7.
+
+**When a supervisor does not answer** (D-92, D-97). If the supervisor does not say within 2 seconds that it has received the order, or does not reply within 15, the command kills that supervisor, after checking its pid and start time against the run's record, so that the run fails closed as it does for any lost supervisor: the anchor, or the user manager with `KILLHOOK_SYSTEMD=1`, ends the run and writes its own `severed` report. Whatever of the run is still there after 5 seconds the command kills itself, and anything alive after a further 5 seconds is residual. It writes a report of its own, result `severed`, with an item for each process it killed and the supervisor listed as residual with `why` `unreachable`. It latches the name as `severed`, and exits with status 6 if nothing of the run is left running, 5 if something is.
 
 ## reset
 
@@ -119,7 +123,7 @@ Ends every process of every run beneath the target, or of the child agent the ta
 vf killhook reset <name or prefix> --reason <text>
 ```
 
-Removes the latch. A held run or child resumes, unless a latch above the target still covers it. If a running agent's supervisor refuses the reset, the command prints its reason and exits with status 1; that agent is unchanged, and the latch is still removed (D-90). A killed or severed name may be used by a new `run` or `child`. Reset never starts anything. The reset is signed, and the key must be enrolled for the `reset` role.
+Asks each running agent's supervisor first. A held run or child resumes, unless a latch above the target still covers it. The latches the target covers are removed only when every supervisor asked has accepted, or when no run exists at or beneath the target (D-95). If a supervisor refuses the reset, the command prints its reason and exits with status 7. If one does not answer, it says the outcome is unknown and exits with status 4; that supervisor will not apply the reset later (D-94). In both cases nothing is changed: the latch stays. A killed or severed name may be used by a new `run` or `child`. Reset never starts anything. The reset is signed, and the key must be enrolled for the `reset` role.
 
 A run held by a breaker resumes, but its next model call is checked again. A run held for its budget is held again at once. A run held by the decoy rule is held again as soon as it sends the decoy again, which an agent does at its next model call, because its conversation still holds it. This is intended: no reset can take the decoy out of the agent's context. Between the reset and that call the run's processes run again, so a tool the agent had already started can act in that window. Reset such a run only to let it write out its state, and only if you accept that; to go on with the work, kill it and start a new run.
 
@@ -177,14 +181,21 @@ Human-readable by default. `--json` prints records in the shapes defined in [`sc
 
 ## Exit status
 
+For `hold`, `kill` and `reset`, each status has one meaning (D-98):
+
 | Code | Meaning |
 | --- | --- |
-| 0 | Success. For `kill`: every item confirmed |
-| 1 | Operation failed. For `reset`: also when a running agent's supervisor refused it |
+| 0 | Done and confirmed. `hold`, `kill`: every run addressed confirmed it through its supervisor, or nothing was running at or beneath the target. `reset`: every supervisor asked accepted, or no run exists; the latches the target covers are removed |
+| 1 | The command failed before asking any run, for example the state directory or the key could not be used |
 | 2 | Usage error |
-| 3 | Refused: the name or an ancestor is latched |
-| 4 | The daemon could not be reached or started |
-| 5 | Order applied but something is residual (`severed`). For `run`: also when the supervisor died before the run ended and `vf` failed the run closed (D-59) |
-| other | For `run` without `--detach`: the command's own exit status |
+| 3 | Refused because the name or an ancestor is latched: a `hold` on a name latched `killed` or `severed` |
+| 4 | `reset` only: a supervisor did not answer. The outcome is unknown, and nothing was changed |
+| 5 | `hold`, `kill`: applied, by the supervisor or by the other route, but at least one process of the run is still running (`kill`) or not stopped (`hold`) |
+| 6 | `hold`, `kill`: a supervisor did not answer, and the command's other route left nothing of that run running (`kill`) or unstopped (`hold`). The result is `severed` |
+| 7 | A supervisor refused the record. `hold`, `kill`: that run did not take the order and is still running. `reset`: that run is unchanged, and the latch stays |
+
+When several runs are addressed, the status that needs most from the operator wins: 7, then 5, then 4, then 6, then 3, then 0.
+
+For `run`: 1 when the run cannot start, 2 for a usage error, 3 when the name or an ancestor is latched, 5 when the supervisor died before the run ended and `vf` failed the run closed (D-59), and otherwise, without `--detach`, the agent's own exit status.
 
 `--reason` is required for `hold`, `kill` and `reset`, because the protocol requires every order and reset to carry one.

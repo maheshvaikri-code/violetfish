@@ -17,15 +17,48 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
+// Exit statuses (D-98). For `hold`, `kill` and `reset` each has one meaning;
+// `run` also exits 5 when it fails a run closed (D-59), and otherwise with
+// the agent's own status.
 const EXIT_FAILED: u8 = 1;
 const EXIT_USAGE: u8 = 2;
+/// Refused because the name is latched.
 const EXIT_LATCHED: u8 = 3;
+/// `reset`: a supervisor did not answer; nothing was changed.
+const EXIT_UNKNOWN: u8 = 4;
+/// Applied, but something of the run is still running or not stopped.
 const EXIT_RESIDUAL: u8 = 5;
+/// A supervisor did not answer; the other route left nothing running or
+/// unstopped.
+const EXIT_OTHER_ROUTE: u8 = 6;
+/// A supervisor refused the record.
+const EXIT_REFUSED: u8 = 7;
+
+/// Of two statuses for runs addressed by one command, the one that needs
+/// most from the operator (D-98).
+fn worse(a: u8, b: u8) -> u8 {
+    let rank = |status: u8| match status {
+        EXIT_REFUSED => 5,
+        EXIT_RESIDUAL => 4,
+        EXIT_UNKNOWN => 3,
+        EXIT_OTHER_ROUTE => 2,
+        EXIT_LATCHED => 1,
+        _ => 0,
+    };
+    if rank(b) > rank(a) {
+        b
+    } else {
+        a
+    }
+}
 
 /// Variables always copied from the caller when present.
 const BASE_ENV: [&str; 5] = ["PATH", "HOME", "TERM", "LANG", "USER"];
 /// How long an order stays valid after it is issued.
 const ORDER_LIFETIME_MS: u64 = 5 * 60 * 1000;
+/// How long to wait for a supervisor to say it has read an order or reset
+/// (D-97).
+const RECEIVED_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long to wait for a supervisor to apply an order and reply.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -821,6 +854,22 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
     let paths = Paths::resolve()?;
     paths.ensure()?;
 
+    // A hold cannot follow a kill: refused before anything is issued, and
+    // the latch is left as it is (D-96).
+    if level == "hold" {
+        if let Some(latch) = latch::blocking(&paths, &target)?
+            .filter(|l| matches!(l.state, NameState::Killed | NameState::Severed))
+        {
+            eprintln!(
+                "violetfish: hold refused: {target} is already killed: {} is latched as {} (order {}), and a hold cannot change that",
+                latch.name,
+                latch.state.as_str(),
+                latch.order
+            );
+            return Ok(EXIT_LATCHED);
+        }
+    }
+
     let issued_ms = now_ms();
     let id = names::new_record_id("o");
     let identity = identity(&paths)?;
@@ -854,52 +903,89 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
     let request = json!({ "op": "order", "jws": jws });
     let runs = runs_for(&paths, &target)?;
 
-    let mut residual = false;
+    let mut status = 0;
     let mut reported = 0;
-    // Running agents that the order did not reach or that refused it.
+    // Running agents that refused the order, or are not all stopped.
     let mut not_applied = 0;
+    let mut residual = false;
+    let mut other_route = false;
     for run in &runs {
-        match client::request(run, &request, REPLY_TIMEOUT) {
-            Ok(reply) if reply["ok"] == json!(true) => {
+        let why = match client::deliver(run, &request, RECEIVED_TIMEOUT, REPLY_TIMEOUT) {
+            client::Delivery::Answered(reply) if reply["ok"] == json!(true) => {
                 for report in reply["reports"].as_array().into_iter().flatten() {
                     reported += 1;
                     print_report(report);
                     let confirmed = report["residual"].as_array().is_some_and(Vec::is_empty);
-                    residual |= !confirmed;
+                    if !confirmed {
+                        residual = true;
+                        status = worse(status, EXIT_RESIDUAL);
+                    }
                 }
+                continue;
             }
-            Ok(reply) => {
-                residual = true;
-                not_applied += 1;
-                eprintln!(
-                    "{}: order NOT applied, the agent is still running: {}",
-                    run.name,
-                    reply["error"].as_str().unwrap_or("unknown error")
-                );
-            }
-            Err(e) => {
-                // A run that ended, or refused to start because of the
-                // latch just set, has nothing left to stop.
-                let gone = !client::list_runs(&paths)?
-                    .iter()
-                    .any(|other| other.run_id == run.run_id);
-                if gone {
-                    println!("{}: ended before the order arrived", run.name);
+            client::Delivery::Answered(reply) => {
+                let error = reply["error"].as_str().unwrap_or("unknown error");
+                if reply["latched"] == json!(true) {
+                    eprintln!("{}: order refused: {error}", run.name);
+                    status = worse(status, EXIT_LATCHED);
                 } else {
-                    residual = true;
                     not_applied += 1;
                     eprintln!(
-                        "{}: order NOT applied, the agent is still running: its supervisor did not answer: {e}",
+                        "{}: order NOT applied, the agent is still running: {error}",
                         run.name
                     );
+                    status = worse(status, EXIT_REFUSED);
                 }
+                continue;
             }
+            client::Delivery::NotReceived(why) | client::Delivery::NoAnswer(why) => why,
+        };
+        // A run that ended, or refused to start because of the latch just
+        // set, has nothing left to stop.
+        let gone = !client::list_runs(&paths)?
+            .iter()
+            .any(|other| other.run_id == run.run_id);
+        if gone {
+            println!("{}: ended before the order arrived", run.name);
+            continue;
+        }
+        // The supervisor did not answer: the other route (D-92, D-93).
+        other_route = true;
+        eprintln!(
+            "{}: its supervisor did not answer ({why}); {} the run by another route",
+            run.name,
+            if level == "kill" {
+                "ending"
+            } else {
+                "stopping"
+            }
+        );
+        let outcome = if level == "kill" {
+            killhookd::unanswered::kill(&paths, run, &id)
+        } else {
+            killhookd::unanswered::hold(&paths, run, &id)
+        };
+        reported += 1;
+        print_report(&outcome.report);
+        for note in &outcome.notes {
+            eprintln!("{}: {note}", run.name);
+        }
+        eprintln!(
+            "{}: result severed, because its supervisor could not confirm it. The supervisor may still apply the order until {}; `vf killhook report {id}` will show it",
+            run.name,
+            record["expires_at"].as_str().unwrap_or("it expires")
+        );
+        if outcome.left > 0 {
+            residual = true;
+            status = worse(status, EXIT_RESIDUAL);
+        } else {
+            status = worse(status, EXIT_OTHER_ROUTE);
         }
     }
-    if reported == 0 && !residual {
+    if reported == 0 && status == 0 {
         println!("no running agent at or beneath {target}");
     }
-    if residual && level == "kill" {
+    if other_route || (residual && level == "kill") {
         latched = NameState::Severed;
         latch::set(&paths, &latch_record(latched))?;
     }
@@ -909,7 +995,7 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
             "violetfish: the latch stops anything new from starting beneath {target}, but {not_applied} running agent(s) did NOT take the order and are still running"
         );
     }
-    Ok(if residual { EXIT_RESIDUAL } else { 0 })
+    Ok(status)
 }
 
 /// Removes latches the target covers and lets held runs continue. Starts nothing.
@@ -952,20 +1038,23 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
     )
     .map_err(|message| failed(format!("reset refused: {message}")))?;
 
-    let cleared = latch::clear_covered(&paths, &target)?;
-    // Each supervisor resumes what the reset covers, unless a latch above
-    // the target still covers it.
+    // Each supervisor is asked first, and resumes what the reset covers
+    // unless a latch above the target still covers it. The latches the
+    // target covers are removed only when every supervisor asked has
+    // accepted, or when no run is there (D-95).
     let request = json!({ "op": "reset", "jws": jws });
-    // Runs whose supervisor refused the reset: they are unchanged.
+    // Runs whose supervisor refused the reset, or did not answer: they are
+    // unchanged.
     let mut refused = 0;
+    let mut unknown = 0;
     for run in runs_for(&paths, &target)? {
-        match client::request(&run, &request, REPLY_TIMEOUT) {
-            Ok(reply) if reply["ok"] == json!(true) => {
+        match client::deliver(&run, &request, RECEIVED_TIMEOUT, REPLY_TIMEOUT) {
+            client::Delivery::Answered(reply) if reply["ok"] == json!(true) => {
                 for name in reply["resumed"].as_array().into_iter().flatten() {
                     println!("{} resumed", name.as_str().unwrap_or("?"));
                 }
             }
-            Ok(reply) => {
+            client::Delivery::Answered(reply) => {
                 refused += 1;
                 eprintln!(
                     "{}: reset refused: {}",
@@ -973,9 +1062,33 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
                     reply["error"].as_str().unwrap_or("unknown error")
                 );
             }
-            Err(e) => eprintln!("{}: supervisor did not answer: {e}", run.name),
+            client::Delivery::NotReceived(why) | client::Delivery::NoAnswer(why) => {
+                let gone = !client::list_runs(&paths)?
+                    .iter()
+                    .any(|other| other.run_id == run.run_id);
+                if !gone {
+                    unknown += 1;
+                    eprintln!(
+                        "{}: reset outcome unknown: its supervisor did not answer ({why}). It will not apply the reset later",
+                        run.name
+                    );
+                }
+            }
         }
     }
+    // A refusal or an unknown outcome is never silent, and changes nothing:
+    // the latch stays (D-90, D-95).
+    if refused > 0 || unknown > 0 {
+        eprintln!(
+            "violetfish: nothing was changed: {target} keeps its latch. {refused} running agent(s) refused the reset, and {unknown} did not answer"
+        );
+        return Ok(if refused > 0 {
+            EXIT_REFUSED
+        } else {
+            EXIT_UNKNOWN
+        });
+    }
+    let cleared = latch::clear_covered(&paths, &target)?;
     if cleared.is_empty() {
         println!("nothing was latched at or beneath {target}");
     }
@@ -988,11 +1101,6 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
             above.name,
             above.state.as_str()
         );
-    }
-    // A refusal is never silent: the command fails (D-90).
-    if refused > 0 {
-        eprintln!("violetfish: {refused} running agent(s) refused the reset and are unchanged");
-        return Ok(EXIT_FAILED);
     }
     Ok(0)
 }

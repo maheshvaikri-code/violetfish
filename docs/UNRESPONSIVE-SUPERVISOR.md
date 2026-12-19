@@ -2,6 +2,10 @@
 
 Written 18 December 2026 for the owner's review (item U), and amended the same day after it. The owner accepted the design with changes: the kill route gets a last step of its own (part a), every exit status has one meaning (part f), an unanswered reset changes nothing (part c), the received line is required (D-97), and a hold is never escalated to a kill (D-93). It answers issue #63.
 
+Built on 19 December 2026 as designed (STATUS, item U). Two details were added while building, both about finding the run's processes:
+- In observed tracking, the supervisor's children other than the agent's own process are its `ps` helpers, and are left out. A helper stopped mid-reading would leave the supervisor waiting on it for ever.
+- A process found before acting counts as left until it is gone by its pid and start time, not only until it can no longer be found by its marker.
+
 ## What happens today
 
 These results come from a check on Aroora on 18 December 2026, at c572857. One contained run's supervisor was stopped with SIGSTOP, and `reset`, `hold` and `kill` were sent to the run one after another.

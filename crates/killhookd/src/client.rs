@@ -73,12 +73,72 @@ pub fn request(run: &Run, request: &Value, timeout: Duration) -> io::Result<Valu
     request_at(&run.socket, request, timeout)
 }
 
-/// Sends one request to the supervisor listening at `socket`.
+/// Sends one request to the supervisor listening at `socket`, and returns
+/// its reply. A received line before it (D-97) is skipped.
 pub fn request_at(socket: &Path, request: &Value, timeout: Duration) -> io::Result<Value> {
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(timeout))?;
     writeln!(stream, "{request}")?;
+    let mut reader = BufReader::new(stream);
+    loop {
+        let reply = read_reply(&mut reader)?;
+        if !is_received(&reply) {
+            return Ok(reply);
+        }
+    }
+}
+
+fn read_reply(reader: &mut BufReader<UnixStream>) -> io::Result<Value> {
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
+    if reader.read_line(&mut line)? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the supervisor closed the connection",
+        ));
+    }
     serde_json::from_str(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn is_received(reply: &Value) -> bool {
+    reply.get("received") == Some(&Value::Bool(true))
+}
+
+/// What became of an order or reset sent to a supervisor (D-97).
+#[derive(Debug)]
+pub enum Delivery {
+    /// The supervisor answered.
+    Answered(Value),
+    /// No received line in time: the supervisor did not read the record.
+    NotReceived(String),
+    /// Received, but no answer in time.
+    NoAnswer(String),
+}
+
+/// Sends an order or reset. Waits `received` for the supervisor to say it
+/// has read it, then `answer` for its reply. Closes the connection on
+/// return, so a supervisor that reads the record later sees that its sender
+/// has gone (D-94).
+pub fn deliver(run: &Run, request: &Value, received: Duration, answer: Duration) -> Delivery {
+    let attempt = || -> Result<Value, (bool, String)> {
+        let mut stream = UnixStream::connect(&run.socket).map_err(|e| (false, e.to_string()))?;
+        stream
+            .set_read_timeout(Some(received))
+            .and_then(|()| writeln!(stream, "{request}"))
+            .map_err(|e| (false, e.to_string()))?;
+        let writer = stream.try_clone().map_err(|e| (false, e.to_string()))?;
+        let mut reader = BufReader::new(stream);
+        let first = read_reply(&mut reader).map_err(|e| (false, e.to_string()))?;
+        if !is_received(&first) {
+            return Ok(first);
+        }
+        writer
+            .set_read_timeout(Some(answer))
+            .map_err(|e| (true, e.to_string()))?;
+        read_reply(&mut reader).map_err(|e| (true, e.to_string()))
+    };
+    match attempt() {
+        Ok(reply) => Delivery::Answered(reply),
+        Err((false, why)) => Delivery::NotReceived(why),
+        Err((true, why)) => Delivery::NoAnswer(why),
+    }
 }

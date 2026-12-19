@@ -157,6 +157,15 @@ fn attach_socket(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The anchor's process ID, when the supervisor was started by one through a
+/// pipe; not under systemd, where the anchor is not the supervisor's parent.
+static ANCHOR_PID: OnceLock<i32> = OnceLock::new();
+
+/// The process ID of the anchor this supervisor is attached to by a pipe.
+pub fn anchor_pid() -> Option<i32> {
+    ANCHOR_PID.get().copied()
+}
+
 fn attach_pipe() {
     let Some(fd) = std::env::var(FD_VARIABLE)
         .ok()
@@ -174,6 +183,8 @@ fn attach_pipe() {
     // SAFETY: setting close-on-exec on a descriptor this process owns.
     unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
     *pipe().lock().unwrap() = Some(file);
+    // SAFETY: getppid has no preconditions.
+    let _ = ANCHOR_PID.set(unsafe { libc::getppid() });
 }
 
 fn send(message: &Value) {
