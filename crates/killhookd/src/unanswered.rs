@@ -194,8 +194,8 @@ fn state_of(pid: i32) -> String {
         .map_or_else(|| "gone".to_string(), |p| p.state.to_string())
 }
 
-fn report(run: &Run, order: &str, items: Vec<Value>, residual: Vec<Value>) -> Value {
-    json!({
+fn report(paths: &Paths, run: &Run, order: &str, items: Vec<Value>, residual: Vec<Value>) -> Value {
+    let mut report = json!({
         "type": "report",
         "v": PROTOCOL_VERSION,
         "id": names::new_report_id(),
@@ -206,7 +206,13 @@ fn report(run: &Run, order: &str, items: Vec<Value>, residual: Vec<Value>) -> Va
         "result": "severed",
         "reported_by": format!("violetfish@pid:{}", std::process::id()),
         "reported_at": now_rfc3339(),
-    })
+    });
+    // The calls the run had released, with the outcomes heard so far, and
+    // no wait (D-120).
+    if let Some(calls) = crate::calls::report_calls(paths, &run.name, None) {
+        report["calls"] = calls;
+    }
+    report
 }
 
 /// The supervisor as a residual entry: it did not answer.
@@ -251,7 +257,7 @@ pub fn kill(paths: &Paths, run: &Run, order: &str) -> Outcome {
         .collect();
     let mut residual = vec![unreachable(roots.pid, &last_state)];
     residual.extend(residual_items(&left, "window-elapsed"));
-    let report = report(run, order, items, residual);
+    let report = report(paths, run, order, items, residual);
     let _ = audit::append(paths, &report);
     Outcome {
         report,
@@ -276,7 +282,7 @@ pub fn hold(paths: &Paths, run: &Run, order: &str) -> Outcome {
         .collect();
     let mut residual = vec![unreachable(roots.pid, &last_state)];
     residual.extend(residual_items(&left, "window-elapsed"));
-    let report = report(run, order, items, residual);
+    let report = report(paths, run, order, items, residual);
     let _ = audit::append(paths, &report);
     Outcome {
         report,

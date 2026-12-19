@@ -727,6 +727,13 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
                 report["time_to_halt_ms"] = json!(now_ms().saturating_sub(issued));
             }
         }
+        // The calls it had released, with the outcomes heard by the end of
+        // the verification window at most (D-120).
+        let until = issued_ms.unwrap_or_else(now_ms) + window(level).as_millis() as u64;
+        if let Some(calls) = crate::calls::report_calls(&shared.paths, name, Some(until)) {
+            report["calls"] = calls;
+            report["reported_at"] = json!(now_rfc3339());
+        }
         let _ = audit::append(&shared.paths, &report);
         reports.push(report);
     }
@@ -806,6 +813,11 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
     });
     if stage == "confirmed" {
         report["time_to_halt_ms"] = json!(now_ms().saturating_sub(issued_ms));
+    }
+    let until = issued_ms + window(Level::Hold).as_millis() as u64;
+    if let Some(calls) = crate::calls::report_calls(&shared.paths, run_name, Some(until)) {
+        report["calls"] = calls;
+        report["reported_at"] = json!(now_rfc3339());
     }
     let _ = audit::append(&shared.paths, &report);
     // Shown only now, so that whoever sees the run held finds the report.
@@ -1317,6 +1329,15 @@ fn handle(shared: &Shared, stream: UnixStream) {
     }
 }
 
+/// Milliseconds for a time option, at least `least`.
+fn parse_ms(option: &str, value: &str, least: u64) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|ms| *ms >= least)
+        .ok_or_else(|| format!("{option} needs a number of milliseconds, at least {least}"))
+}
+
 /// Waits for the primary process, reaping every other child on the way.
 /// Returns the primary's exit status in shell convention.
 fn wait_for_primary(primary: i32, adopting: bool) -> i32 {
@@ -1691,6 +1712,8 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut key_env: Vec<String> = Vec::new();
     let mut register_dir: Option<PathBuf> = None;
     let mut decoys = false;
+    let mut final_hold_ms = None;
+    let mut token_expiry_ms = None;
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
@@ -1765,6 +1788,14 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
                 .get_or_insert_with(proxy::Config::default)
                 .upstreams
                 .push(proxy::parse_upstream(&value)?),
+            // The commit check's gate (`docs/COMMIT-CHECK.md`, part 1). `vf`
+            // has checked these against the scope and the check service.
+            "--check" => proxy
+                .get_or_insert_with(proxy::Config::default)
+                .checks
+                .push(proxy::parse_check(&value)?),
+            "--final-hold" => final_hold_ms = Some(parse_ms("--final-hold", &value, 0)?),
+            "--token-expiry" => token_expiry_ms = Some(parse_ms("--token-expiry", &value, 1)?),
             other => return Err(format!("unknown option {other}")),
         }
         i += 2;
@@ -1812,6 +1843,20 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
         &state_dir.ok_or("--state-dir is required")?,
         &sock_dir.ok_or("--sock-dir is required")?,
     );
+    if let Some(config) = proxy.as_mut() {
+        config.final_hold_ms = final_hold_ms.unwrap_or(proxy::DEFAULT_FINAL_HOLD_MS);
+        config.token_expiry_ms = token_expiry_ms.unwrap_or(proxy::DEFAULT_TOKEN_EXPIRY_MS);
+        if !config.checks.is_empty() {
+            // The Warden's key signs the call tokens (D-77).
+            let key = crate::warden::load_or_create(&paths)
+                .map_err(|e| format!("the Warden key: {e}"))?;
+            config.gate = Some(proxy::Gate {
+                key: Arc::new(key),
+                name: name.clone(),
+                paths: paths.clone(),
+            });
+        }
+    }
     let spec = RunSpec {
         name,
         run_id: run_id.ok_or("--run-id is required")?,
