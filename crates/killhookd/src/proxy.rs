@@ -630,14 +630,14 @@ impl Proxy {
     }
 }
 
-struct Request {
+pub(crate) struct Request {
     /// The request line and the header lines as they arrived, for the decoy
     /// rule to read.
-    head: String,
-    method: String,
-    target: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    pub(crate) head: String,
+    pub(crate) method: String,
+    pub(crate) target: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -659,7 +659,7 @@ fn read_line(reader: &mut impl BufRead, budget: &mut usize) -> io::Result<String
         .map_err(|_| invalid("request head is not text"))
 }
 
-fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
+pub(crate) fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
     let mut budget = MAX_HEAD;
     let first = read_line(reader, &mut budget)?;
     let mut head = first.clone();
