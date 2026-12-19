@@ -131,7 +131,7 @@ A run held by a breaker resumes, but its next model call is checked again. A run
 
 ```
 vf keys init
-vf keys show
+vf keys show [--warden]
 vf keys list
 vf keys enrol <file> --role stop|reset [--role ...]
 vf keys revoke <kid>
@@ -143,6 +143,7 @@ Orders and resets are signed. A supervisor acts on one only if the signing key i
 | --- | --- |
 | `init` | Creates this operator's key if there is none, and enrols it here for both roles. `hold`, `kill` and `reset` do this on first use |
 | `show` | Prints the public part of this operator's key as JSON. It holds no secret; give it to whoever enrols you |
+| `show --warden` | Prints the public part of the Warden's key as JSON, creating the key on first use. It signs call tokens and verdicts for the commit check, and is registered at a receiving system with the check address (D-77). One per machine, apart from the operator's key; it holds no secret |
 | `list` | Lists the keys this machine accepts, with roles |
 | `enrol` | Accepts the key in `<file>` (the output of `show`) for the roles given |
 | `revoke` | Stops accepting a key |

@@ -80,7 +80,7 @@ Usage:
   violetfish killhook kill   <name or prefix> --reason <text>
   violetfish killhook reset  <name or prefix> --reason <text>
   violetfish killhook report [--json]
-  violetfish keys init | show | list
+  violetfish keys init | show [--warden] | list
   violetfish keys enrol <file> --role stop|reset [--role ...]
   violetfish keys revoke <kid>
   violetfish --version
@@ -1383,6 +1383,11 @@ fn keys(args: &[String]) -> Result<u8, Failure> {
                 identity.kid,
                 if created { "created" } else { "already exists" }
             );
+        }
+        // The Warden's public key, to register at a receiving system with
+        // the check address (D-77). Holds no secret.
+        Some("show") if args.get(1).map(String::as_str) == Some("--warden") => {
+            println!("{}", killhookd::warden::public_record(&paths)?);
         }
         // The public record to enrol on another machine. Holds no secret.
         Some("show") => match sign::load_identity(&paths)? {
