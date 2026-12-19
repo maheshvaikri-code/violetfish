@@ -574,6 +574,12 @@ fn u7_late_records() {
         Duration::from_secs(10),
         || agent.iter().all(|p| !alive(*p)).then_some(()),
     );
+    // The supervisor reports once it has confirmed the processes are gone,
+    // which can be after they are.
+    wait_until("the late kill's report", Duration::from_secs(10), || {
+        (!env.reports_on("o-late").is_empty()).then_some(())
+    });
+    sleep(Duration::from_millis(500));
     let reports = env.reports_on("o-late");
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert_eq!(reports[0]["result"], "killed", "{reports:?}");

@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Latch {
@@ -51,9 +52,22 @@ fn from_json(value: &Value) -> Option<Latch> {
 pub fn set(paths: &Paths, latch: &Latch) -> io::Result<()> {
     debug_assert!(latch.state.is_latched());
     let target = file_for(paths, &latch.name);
-    let tmp = target.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_vec(&to_json(latch))?)?;
-    fs::rename(tmp, target)
+    // Its own temporary file for each write: the anchor and `vf kill` both
+    // latch a name when the kill route ends a run, and with one shared
+    // temporary file the second rename finds nothing to rename.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let tmp = target.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
+    if let Err(e) = fs::write(&tmp, serde_json::to_vec(&to_json(latch))?) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, target).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 /// Every latch currently set.
@@ -135,6 +149,36 @@ mod tests {
             reason: "test".to_string(),
             at: "2026-12-01T00:00:00.000Z".to_string(),
         }
+    }
+
+    /// The anchor and `vf kill` both latch a name when the kill route ends a
+    /// run: writers of one name at the same time must all succeed.
+    #[test]
+    fn writers_of_one_name_at_once_all_succeed() {
+        let paths = temp_paths("race");
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        for _ in 0..200 {
+                            set(&paths, &latch("anl://alex/coder", NameState::Severed))?;
+                        }
+                        Ok::<(), io::Error>(())
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().unwrap().unwrap();
+            }
+        });
+        let found = blocking(&paths, "anl://alex/coder").unwrap();
+        assert_eq!(found.map(|l| l.state), Some(NameState::Severed));
+        let left: Vec<_> = fs::read_dir(paths.latches())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        fs::remove_dir_all(&paths.state).unwrap();
     }
 
     #[test]

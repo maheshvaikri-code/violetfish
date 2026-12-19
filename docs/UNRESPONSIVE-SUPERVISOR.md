@@ -11,6 +11,9 @@ CI on macOS then showed three more things, handled the same day:
 - **A reset continues a run held by the other route.** If the supervisor never read the hold, it still shows the run as running. So a reset that removes a `held` or `severed` latch on the run continues the run's processes even when the supervisor's own state is `running`.
 - **A child's name acts on the whole run.** Only the supervisor knows which processes are a child's. So when the target is a child, the other route acts on the whole run and latches the run's name `severed` as well, and only a reset of the run lets it continue.
 
+The second CI run, on Linux, showed one more:
+- **Two writers of one latch.** When the kill route ends the supervisor, the anchor fails the run closed and latches its name, while the command latches the same name. Both wrote one temporary file and renamed it, so the second rename found nothing and the command exited 1. Each write now has its own temporary file.
+
 ## What happens today
 
 These results come from a check on Aroora on 18 December 2026, at c572857. One contained run's supervisor was stopped with SIGSTOP, and `reset`, `hold` and `kill` were sent to the run one after another.

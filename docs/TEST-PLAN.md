@@ -71,6 +71,7 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | U8 | The run record names another start time for the supervisor; `kill` | The supervisor is not signalled, and the command says why |
 | U10 | Supervisor stopped; `hold` on a child's name; SIGCONT; `reset` of the run | Exit 6, the output says the whole run was stopped; every process of the run stopped; the run and the child latched `severed`; the reset exits 0, every process runs again, both latches gone |
 | U9 | A child killed; `hold` on it by `vf`, then sent straight to the supervisor (`m2.rs`) | `vf` exits 3, `already killed`, and the latch stays `killed`; the supervisor refuses with `already killed` and `latched`, logged; no report says `held` |
+| U11 | Eight threads latch one name at once, 200 times each (`latch.rs`); as when the kill route ends a supervisor and the anchor and `vf kill` both latch the run | Every write succeeds; the latch reads back; no temporary file is left |
 | IN-15c | Kill two runs, one order each; `report <first id>`, `report` with no id, `report` with an id that has no report | The first order's report only; the second's; exit status 1 naming the id, nothing on standard output |
 | IN-33a | Run `children.sh` (two named children), kill the run name | Every process of both children is gone; one report, for the run |
 | IN-33b | Kill one child's name | That child's processes are gone; the other child and the run are untouched; the report names the child |
