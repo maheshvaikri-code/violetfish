@@ -338,6 +338,27 @@ pub fn live_descendants(root: i32) -> Vec<Proc> {
 
 /// Sends a signal. Returns false if the process no longer exists or the
 /// signal could not be sent.
+/// When `pid` started, as a string to compare with a later reading of the
+/// same process: a process whose id was reused has another start time.
+#[cfg(target_os = "linux")]
+pub fn start_time(pid: i32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 22, the start time in clock ticks since boot; fields are
+    // counted from the state, field 3, after the command's last `)`.
+    let after = &stat[stat.rfind(')')? + 1..];
+    after.split_whitespace().nth(19).map(str::to_string)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn start_time(pid: i32) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (output.status.success() && !text.is_empty()).then_some(text)
+}
+
 pub fn signal(pid: i32, sig: i32) -> bool {
     // SAFETY: kill has no memory-safety preconditions.
     unsafe { libc::kill(pid, sig) == 0 }

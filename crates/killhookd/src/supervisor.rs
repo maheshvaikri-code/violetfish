@@ -30,10 +30,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long a kill may take before anything still alive is reported as residual.
-const KILL_WINDOW: Duration = Duration::from_secs(5);
+pub(crate) const KILL_WINDOW: Duration = Duration::from_secs(5);
 /// How long a hold may take to bring every process to a stop.
-const HOLD_WINDOW: Duration = Duration::from_secs(2);
-const POLL: Duration = Duration::from_millis(10);
+pub(crate) const HOLD_WINDOW: Duration = Duration::from_secs(2);
+pub(crate) const POLL: Duration = Duration::from_millis(10);
 /// How often the processes of registered children are re-read.
 const MEMBERSHIP_POLL: Duration = Duration::from_millis(25);
 /// How often the process table is re-read where the supervisor has to watch
@@ -151,6 +151,10 @@ fn write_record(
         "name": spec.name,
         "run_id": spec.run_id,
         "supervisor_pid": std::process::id(),
+        // So that `vf` can tell this process from one that reused its id
+        // before it signals it (D-92), and find the run's anchor.
+        "supervisor_start": procs::start_time(std::process::id() as i32),
+        "anchor_pid": crate::anchor::anchor_pid(),
         "primary_pid": primary,
         "state": state.as_str(),
         "started_at": started_at,
@@ -186,7 +190,7 @@ fn reporter() -> String {
 /// One report item. Its basis is always "direct" (draft Section 7.2): the
 /// supervisor itself lists the processes it stopped, and relies on no other
 /// party's statement. `window` is the verification window that applied.
-fn item(pid: i32, stage: &str, window: Duration) -> Value {
+pub(crate) fn item(pid: i32, stage: &str, window: Duration) -> Value {
     json!({
         "item": "location",
         "ref": format!("pid:{pid}"),
@@ -253,7 +257,7 @@ fn child_procs(shared: &Shared, name: &str) -> Vec<Proc> {
 ///
 /// Each pass first stops every process so that none can start another, then
 /// kills them. SIGKILL acts on a stopped process.
-fn kill_tree(select: &dyn Fn() -> Vec<Proc>, window: Duration) -> Vec<Proc> {
+pub(crate) fn kill_tree(select: &dyn Fn() -> Vec<Proc>, window: Duration) -> Vec<Proc> {
     let deadline = Instant::now() + window;
     loop {
         let live = select();
@@ -272,7 +276,7 @@ fn kill_tree(select: &dyn Fn() -> Vec<Proc>, window: Duration) -> Vec<Proc> {
 
 /// Stops every selected process. Returns the processes not yet stopped when
 /// the window closed.
-fn freeze_tree(select: &dyn Fn() -> Vec<Proc>, window: Duration) -> Vec<Proc> {
+pub(crate) fn freeze_tree(select: &dyn Fn() -> Vec<Proc>, window: Duration) -> Vec<Proc> {
     let deadline = Instant::now() + window;
     let mut stable = 0;
     loop {
@@ -291,7 +295,7 @@ fn freeze_tree(select: &dyn Fn() -> Vec<Proc>, window: Duration) -> Vec<Proc> {
     }
 }
 
-fn residual_items(left: &[Proc], why: &str) -> Vec<Value> {
+pub(crate) fn residual_items(left: &[Proc], why: &str) -> Vec<Value> {
     left.iter()
         .map(|p| {
             json!({
@@ -338,7 +342,22 @@ struct Accepted {
     payload: Value,
 }
 
-fn accept(shared: &Shared, request: &Value, kind: &str, role: Role) -> Result<Accepted, String> {
+/// The reason a supervisor refuses a hold on a name already killed (D-96).
+const ALREADY_KILLED: &str =
+    "already killed: the name is latched as killed or severed, and a hold cannot change that";
+
+/// The reason a supervisor refuses a reset whose sender has gone (D-94).
+const GIVEN_UP: &str = "late: the command that sent it has given up waiting for an answer";
+
+/// `late` is true when the sender closed its connection before the record
+/// was acted on (D-94).
+fn accept(
+    shared: &Shared,
+    request: &Value,
+    kind: &str,
+    role: Role,
+    late: bool,
+) -> Result<Accepted, String> {
     let jws = request
         .get("jws")
         .and_then(Value::as_str)
@@ -350,7 +369,7 @@ fn accept(shared: &Shared, request: &Value, kind: &str, role: Role) -> Result<Ac
     let verified = sign::verify(&shared.paths, jws, role)?;
     let id = verified.payload.get("id").cloned().unwrap_or(Value::Null);
     let kid = verified.kid;
-    check(shared, kind, role, &kid, verified.payload)
+    check(shared, kind, role, &kid, verified.payload, late)
         .map_err(|reason| log_refusal(shared, kind, &id, &kid, reason))
 }
 
@@ -513,6 +532,7 @@ fn check(
     role: Role,
     kid: &str,
     payload: Value,
+    late: bool,
 ) -> Result<Accepted, String> {
     let text = |key: &str| payload.get(key).and_then(Value::as_str);
     if text("type") != Some(kind) || text("v") != Some(PROTOCOL_VERSION) {
@@ -566,6 +586,16 @@ fn check(
     let run_name = shared.spec.name.as_str();
     if !covers(target, run_name) && !covers(run_name, target) {
         return Err(format!("{kind} target does not cover this run"));
+    }
+    // A hold cannot follow a kill (D-96).
+    if kind == "order" && text("level") == Some("hold") && already_killed(shared, target) {
+        return Err(ALREADY_KILLED.to_string());
+    }
+    // A reset whose sender gave up was reported to the operator with its
+    // outcome unknown; applying it now would be a result nobody reported
+    // (D-94). A late order only stops, and is applied.
+    if kind == "reset" && late {
+        return Err(GIVEN_UP.to_string());
     }
     // Checked under the operation lock, so two deliveries of one record
     // cannot both pass.
@@ -621,9 +651,15 @@ fn addressed(children: &[Child], target: &str) -> Vec<String> {
 }
 
 /// Checks an order and applies it. Returns the reply for the operator.
-fn apply_order(shared: &Shared, request: &Value) -> Value {
-    let order = match accept(shared, request, "order", Role::Stop) {
+fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
+    let order = match accept(shared, request, "order", Role::Stop, late) {
         Ok(order) => order,
+        // `vf` exits with the status for a latched name (D-96, D-98).
+        Err(message) if message == ALREADY_KILLED => {
+            let mut reply = refuse(&message);
+            reply["latched"] = json!(true);
+            return reply;
+        }
         Err(message) => return refuse(&message),
     };
     // The level was checked before the order was accepted (D-91).
@@ -786,15 +822,67 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
     );
 }
 
-fn is_latched(shared: &Shared, name: &str) -> bool {
-    // If the latches cannot be read, nothing resumes.
-    !matches!(latch::blocking(&shared.paths, name), Ok(None))
+/// Whether the run, or a child the target is at or beneath, is killed or
+/// severed. Lock order: state before children.
+fn already_killed(shared: &Shared, target: &str) -> bool {
+    let killed = |state: NameState| matches!(state, NameState::Killed | NameState::Severed);
+    let state = *shared.state.lock().unwrap();
+    if covers(target, &shared.spec.name) {
+        return killed(state);
+    }
+    let children = shared.children.lock().unwrap();
+    children
+        .iter()
+        .any(|child| covers(&child.name, target) && killed(child.state))
+}
+
+/// Whether a reset on `target` removes a `held` or `severed` latch on `name`
+/// or above it.
+fn unlatches_a_hold(shared: &Shared, name: &str, target: &str) -> bool {
+    latch::list(&shared.paths).is_ok_and(|latches| {
+        latches.iter().any(|latch| {
+            covers(&latch.name, name)
+                && covers(target, &latch.name)
+                && matches!(latch.state, NameState::Held | NameState::Severed)
+        })
+    })
+}
+
+/// Whether `name` is still latched by a latch that `target` does not cover:
+/// one above the target. A reset is asked before `vf` removes the latches
+/// it covers, so only those above keep work held (D-95).
+fn latched_above(shared: &Shared, name: &str, target: &str) -> bool {
+    match latch::list(&shared.paths) {
+        Ok(latches) => latches
+            .iter()
+            .any(|latch| covers(&latch.name, name) && !covers(target, &latch.name)),
+        // If the latches cannot be read, nothing resumes.
+        Err(_) => true,
+    }
+}
+
+/// Whether the other end of the connection has closed it: a read that would
+/// not block finds the end of the stream (D-94).
+fn peer_gone(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut byte = [0u8; 1];
+    // SAFETY: reads at most one byte into a buffer this function owns, and
+    // only peeks, so nothing is taken from the stream.
+    let read = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            byte.as_mut_ptr().cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    read == 0
 }
 
 /// Checks a reset and lets held work it covers continue, unless a latch
 /// still covers that work. Starts nothing.
-fn apply_reset(shared: &Shared, request: &Value) -> Value {
-    let reset = match accept(shared, request, "reset", Role::Reset) {
+fn apply_reset(shared: &Shared, request: &Value, late: bool) -> Value {
+    let reset = match accept(shared, request, "reset", Role::Reset, late) {
         Ok(reset) => reset,
         Err(message) => return refuse(&message),
     };
@@ -805,7 +893,14 @@ fn apply_reset(shared: &Shared, request: &Value) -> Value {
     let live = refresh_children(&shared.tracker, &mut children);
 
     if covers(&reset.target, run_name) {
-        if *state == NameState::Held && !is_latched(shared, run_name) {
+        // A run `vf` stopped itself when this supervisor did not answer
+        // (D-93) may show here as running: the hold may never have reached
+        // this supervisor, and on macOS a record whose sender gave up before
+        // it was accepted is lost. The latch this reset removes says it is
+        // held, so it is continued too.
+        let held = *state == NameState::Held
+            || (*state == NameState::Running && unlatches_a_hold(shared, run_name, &reset.target));
+        if held && !latched_above(shared, run_name, &reset.target) {
             for proc in &live {
                 procs::signal(proc.pid, libc::SIGCONT);
             }
@@ -822,7 +917,7 @@ fn apply_reset(shared: &Shared, request: &Value) -> Value {
         // A held run keeps its children held whatever is reset beneath it.
         if *state == NameState::Running {
             for name in addressed(&children, &reset.target) {
-                if is_latched(shared, &name) {
+                if latched_above(shared, &name, &reset.target) {
                     continue;
                 }
                 let mut woke = false;
@@ -1149,6 +1244,8 @@ fn handle(shared: &Shared, stream: UnixStream) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
+    // To see whether the sender has gone, apart from the writer.
+    let probe = stream.try_clone().ok();
     let mut send = |reply: Value| {
         let _ = writeln!(writer, "{reply}");
         let _ = writer.flush();
@@ -1199,12 +1296,20 @@ fn handle(shared: &Shared, stream: UnixStream) {
                 None => return,
             };
             let op = request.get("op").and_then(Value::as_str);
+            let record = matches!(op, Some("order" | "reset"));
+            // Said at once, before waiting for the lock, so that `vf` can
+            // tell a supervisor that does not answer within 2 s (D-97).
+            if record {
+                send(json!({ "received": true }));
+            }
             // Orders and resets hold the lock until the reply has been sent,
             // so the supervisor cannot exit between applying and reporting.
-            let _guard = matches!(op, Some("order" | "reset")).then(|| shared.op.lock().unwrap());
+            let _guard = record.then(|| shared.op.lock().unwrap());
+            // Looked at with the lock held, just before acting (D-94).
+            let late = record && probe.as_ref().is_some_and(peer_gone);
             send(match op {
-                Some("order") => apply_order(shared, &request),
-                Some("reset") => apply_reset(shared, &request),
+                Some("order") => apply_order(shared, &request, late),
+                Some("reset") => apply_reset(shared, &request, late),
                 Some("status") => status(shared),
                 _ => refuse("unknown operation"),
             });

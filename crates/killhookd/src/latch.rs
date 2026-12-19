@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Latch {
@@ -51,9 +52,22 @@ fn from_json(value: &Value) -> Option<Latch> {
 pub fn set(paths: &Paths, latch: &Latch) -> io::Result<()> {
     debug_assert!(latch.state.is_latched());
     let target = file_for(paths, &latch.name);
-    let tmp = target.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_vec(&to_json(latch))?)?;
-    fs::rename(tmp, target)
+    // Its own temporary file for each write: the anchor and `vf kill` both
+    // latch a name when the kill route ends a run, and with one shared
+    // temporary file the second rename finds nothing to rename.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let tmp = target.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
+    if let Err(e) = fs::write(&tmp, serde_json::to_vec(&to_json(latch))?) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, target).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 /// Every latch currently set.
@@ -115,6 +129,43 @@ pub fn clear_covered(paths: &Paths, target: &str) -> io::Result<Vec<String>> {
     Ok(cleared)
 }
 
+/// The latches a reset of `target` would remove.
+pub fn covered(paths: &Paths, target: &str) -> io::Result<Vec<Latch>> {
+    Ok(list(paths)?
+        .into_iter()
+        .filter(|latch| covers(target, &latch.name))
+        .collect())
+}
+
+/// Removes each of `latches` that is still set by the same order. A latch
+/// set again since, by a new order, stays: a reset that has asked every
+/// supervisor removes only what it saw before it asked (D-95).
+pub fn clear_unchanged(paths: &Paths, latches: &[Latch]) -> io::Result<Vec<String>> {
+    let mut cleared = Vec::new();
+    for seen in latches {
+        let path = file_for(paths, &seen.name);
+        // An unreadable latch is listed with the order "unknown", and a
+        // reset removes it as before.
+        let now = match fs::read(&path) {
+            Ok(bytes) => Some(
+                serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|value| from_json(&value))
+                    .map_or_else(|| "unknown".to_string(), |latch| latch.order),
+            ),
+            Err(_) => None,
+        };
+        if now.is_some_and(|order| order == seen.order) {
+            match fs::remove_file(&path) {
+                Ok(()) => cleared.push(seen.name.clone()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(cleared)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +186,54 @@ mod tests {
             reason: "test".to_string(),
             at: "2026-12-01T00:00:00.000Z".to_string(),
         }
+    }
+
+    /// The anchor and `vf kill` both latch a name when the kill route ends a
+    /// run: writers of one name at the same time must all succeed.
+    #[test]
+    fn writers_of_one_name_at_once_all_succeed() {
+        let paths = temp_paths("race");
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        for _ in 0..200 {
+                            set(&paths, &latch("anl://alex/coder", NameState::Severed))?;
+                        }
+                        Ok::<(), io::Error>(())
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().unwrap().unwrap();
+            }
+        });
+        let found = blocking(&paths, "anl://alex/coder").unwrap();
+        assert_eq!(found.map(|l| l.state), Some(NameState::Severed));
+        let left: Vec<_> = fs::read_dir(paths.latches())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    #[test]
+    fn a_latch_set_again_since_the_snapshot_is_kept() {
+        let paths = temp_paths("unchanged");
+        set(&paths, &latch("anl://alex/a", NameState::Held)).unwrap();
+        set(&paths, &latch("anl://alex/b", NameState::Held)).unwrap();
+        let seen = covered(&paths, "anl://alex").unwrap();
+        assert_eq!(seen.len(), 2);
+        let mut again = latch("anl://alex/a", NameState::Held);
+        again.order = "o-2".to_string();
+        set(&paths, &again).unwrap();
+        let cleared = clear_unchanged(&paths, &seen).unwrap();
+        assert_eq!(cleared, ["anl://alex/b"]);
+        let left = list(&paths).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].order, "o-2");
+        fs::remove_dir_all(&paths.state).unwrap();
     }
 
     #[test]

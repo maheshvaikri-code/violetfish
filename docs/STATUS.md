@@ -208,6 +208,47 @@ S4 checked which members an order or reset has. This checks what some of them sa
   Full check the same day, with the schema from killhook/killhook at `c96f616`: fmt and clippy clean, 216 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, `m7.rs` and `m8.rs` with `KILLHOOK_SYSTEMD=1` passed in each of 3 rounds, and probes with `--with-sudo` 66 passed and 0 failed.
 - **Not tested.** `deadline` is not checked, since `halt` is refused anyway. Not tested on macOS except by CI.
 
+## A supervisor that does not answer, 19 December 2026 (item U, D-92 to D-98)
+
+Issue #63: when a run's supervisor did not answer, `hold` and `kill` gave up after 15 seconds and exited 5 with the agent still running, and `reset` exited 0 though nothing was done. The supervisor then applied the queued records later, without notice, in another order. That included a `held` report on a run already killed. Design: `docs/UNRESPONSIVE-SUPERVISOR.md`, accepted with changes by the owner.
+
+- **Change.**
+  - **The received line (D-97).** A supervisor says it has received an order or reset as soon as it reads it. A command that hears nothing within 2 s, or gets no reply within 15, takes another route.
+  - **`kill` (D-92).** The command kills the supervisor, after checking its pid and start time against the run record, so that the run fails closed. It kills whatever is still there after the kill window itself, and lists anything alive after that as residual.
+  - **`hold` (D-93).** The command stops the run's processes itself and leaves the supervisor alone. It never escalates to a kill.
+  - **Reports.** Both write a report of their own, result `severed`, with the supervisor residual as `unreachable`.
+  - **The run's processes** are found as the anchor and the tracker find them. In observed tracking, the supervisor's own `ps` helpers are left out: stopping one mid-reading would leave the supervisor waiting on it for ever.
+  - **Late records (D-94).** A supervisor that reads a record after its sender has closed the connection refuses a reset, and applies an order.
+  - **`reset` (D-95)** asks first, and changes nothing unless every supervisor accepts. A supervisor now resumes a run while the latch the reset covers is still in place.
+  - **A hold after a kill (D-96)** is refused, by `vf` and by the supervisor.
+  - **Exit statuses (D-98)** each have one meaning.
+- **Found while building.** In observed tracking, the first version of the hold route also stopped a `ps` the supervisor had started. The supervisor, once resumed, waited on it for ever, holding its lock. The route now leaves the supervisor's children other than the agent alone.
+
+  Separately, in systemd mode a process being killed could no longer be found by its marker but was still alive. So "nothing left" now also requires every process found before acting to be gone by its pid and start time.
+
+  CI on macOS then found three more:
+  - **A refused order took the other route.** After the received line, `vf` set a new read timeout. macOS refuses that with EINVAL once the supervisor has replied and closed the connection, and `vf` took the error for no answer. The error is now ignored and the reply read.
+  - **Late records are lost on macOS.** macOS drops a connection its sender closed before it was accepted, so a late record is never read there. That left a run stopped by the hold route frozen after a reset, because the supervisor still showed it running. A reset that removes a `held` or `severed` latch on the run now continues the run's processes whatever the supervisor's own state.
+  - **A child's name.** Only the supervisor knows which processes are a child's. So the other route acts on the whole run and latches the run's name too.
+
+  The second CI run, in the Linux job with `KILLHOOK_SYSTEMD=1`, found one more, and one test fault. Reading the reset path for the third found another:
+  - **Two writers of one latch.** When the kill route ends the supervisor, the anchor fails the run closed and latches the name while `vf kill` latches it too. Both wrote `<name>.tmp` and renamed it; the second rename found nothing, and `vf kill` exited 1 ("No such file or directory") after reporting. Each write now has its own temporary file, named by process id and a count. A new unit test in `latch.rs` has eight threads latch one name at once; it failed before the change with the same error.
+  - **A reset removed a latch set while it waited.** A reset now removes latches only after every supervisor has answered (D-95). A run it had already resumed could be held again by a rule in the meantime, and the reset then removed that new hold's latch: the run was held with its name unlatched. On `main` the latches were removed before any supervisor was asked, so this could not happen. The reset now notes the latches it covers before asking, and removes only those still set by the same order. A new latch stays, and the command says so. New test `decoy_7_a_hold_set_while_a_reset_waits_keeps_its_latch` (`m3.rs`) stops a second run's supervisor for 1.2 s, so that the reset waits for it after resuming the decoy run. It failed in 10 of 10 runs before the change and passed in 10 of 10 after, on Aroora. A unit test in `latch.rs` covers the removal. A latch set again between the reset's last check and its removal of that file is still removed: that window is the time between reading one small file and deleting it.
+  - **u7 read the report too soon.** In observed tracking the agent's processes can be gone before the supervisor has confirmed it and written its report. `u7_late_records`, new in this item, now waits for the report.
+
+  Full check after the first two, on Aroora the same day: fmt and clippy clean, 227 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, probes with `--with-sudo` 66 passed and 0 failed, `m7.rs`, `m8.rs` and `m9.rs` with `KILLHOOK_SYSTEMD=1` passed in each of 5 rounds, `m9.rs` in observed tracking in each of 5 more, and no supervisor left running.
+
+  Full check after the reset fix, on Aroora on 19 December 2026: fmt and clippy clean, 229 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, probes with `--with-sudo` 66 passed and 0 failed, `m7.rs`, `m8.rs` and `m9.rs` with `KILLHOOK_SYSTEMD=1` and `m9.rs` in observed tracking passed in each of 5 rounds, the decoy tests in `m3.rs` passed in 10 rounds per tracking mode, and no supervisor was left running. `decoy_5`, which failed twice in CI on this branch, did not fail here or in 100 more runs under load; it is #66.
+- **Changed test.** `s4i_a_command_whose_record_is_refused_exits_non_zero_and_says_why` (`m2.rs`) asserted that a refused `reset` exits 1. D-98 gives a refusal its own status, 7, so it asserts 7. Its other assertions are unchanged.
+- **Tested** by nine new tests in `m9.rs` and one in `m2.rs`. On Aroora (Ubuntu 26.04.1, kernel 7.0.0-48-generic) on 19 December 2026, the first nine failed before the change, and all ten pass after it, in 5 rounds each in subreaper, observed and systemd modes. On macOS the late-record checks test what the system keeps; that runs only in CI.
+
+  Full check the same day, with the schema from killhook/killhook at `c96f616`: fmt and clippy clean, 226 passed and 0 failed in each of 5 rounds per tracking mode (with item T merged in), selfcheck 12 ok, `m7.rs`, `m8.rs` and `m9.rs` with `KILLHOOK_SYSTEMD=1` passed in each of 3 rounds, and probes with `--with-sudo` 66 passed and 0 failed. Every report the command wrote validated against the schema, through the S3 check.
+- **Not tested.**
+  - A supervisor that is hung rather than stopped: the tests stop it with SIGSTOP.
+  - A run whose anchor is gone, not stopped, with an orphan that dropped the marker: the command cannot find it (design, Not covered).
+  - The race where a command gives up just after the supervisor checked the connection.
+  - macOS, except by CI.
+
 ## A lost run's processes found by the run marker, 15 December 2026 (item R, D-71)
 
 When the supervisor dies, the anchor fails the run closed. On macOS it knew only the processes the supervisor last listed, every 50 ms, so a process started after that list and already orphaned was missed.
@@ -410,7 +451,7 @@ A second agent ran the suite and its own probes on Ubuntu 26.04, kernel 7.0, wit
 | Defect | Cause | Fix |
 | --- | --- | --- |
 | Orders issued in parallel under one key were mostly refused as "replayed", while the tool still printed "latched as held" | Replay protection required each record's epoch to exceed the last. Parallel commands have epochs a millisecond apart and arrive in any order. The same rule was in the IETF draft | A supervisor now refuses a record it has already acted on, and an order older than a later reset of the same name (and the reverse). Orders of one kind are accepted in any order. Resets now expire like orders. Draft and schema changed to match (D-41) |
-| The tool reported success wording when a running agent refused an order | The latch line was printed regardless | A refused or unanswered order prints "order NOT applied, the agent is still running", a summary, and exits with status 5 |
+| The tool reported success wording when a running agent refused an order | The latch line was printed regardless | A refused or unanswered order prints "order NOT applied, the agent is still running", a summary, and exits with status 5. Since item U (D-98) a refused order exits 7, and an unanswered one takes the other route |
 | A contained agent could ask another run's supervisor for its status and hold connections open | The supervisor only recognised processes of its own run; everything else was treated as the operator | A caller that carries any run's marker, or has any registered supervisor above it, is refused before its request is read. Other connections are capped at 64 and given two seconds (D-42) |
 | Several first-use commands at once each created and enrolled a key | Create-then-write with no exclusion | The key file is created atomically; the losers use the winner's key (D-43) |
 | A kill landing between the `run` command's latch check and the run registering reached nothing | Check-then-act across two processes | The supervisor registers the run, then checks the latch, before starting the agent. An order latches before it looks for runs, so one always sees the other (D-44) |

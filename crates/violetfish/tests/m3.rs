@@ -1390,6 +1390,74 @@ fn decoy_5_a_reset_does_not_clear_a_run_whose_history_holds_a_decoy() {
     assert_eq!(stub.seen().len(), 0, "nothing reached the provider");
 }
 
+/// A reset asks every supervisor before it removes a latch (D-95). A run it
+/// has already resumed can be held again by a rule while the reset waits
+/// for another supervisor: that new hold keeps its latch.
+#[cfg(target_os = "linux")]
+#[test]
+fn decoy_7_a_hold_set_while_a_reset_waits_keeps_its_latch() {
+    let env = Env::new("decoy-relatch");
+    let stub = Stub::start();
+    let state = env.root.join("state");
+    let paths = Paths::from_dirs(&state, &state.join("sock"));
+    // A reset asks the runs in the order of their names, so the run labelled
+    // `slow` is asked after the decoy run, labelled `repeat`.
+    start_decoy_case(&env, &stub, "repeat");
+    env.start("slow", &[], "spawn_tree.sh", &["0"]);
+    let (held, idle) = wait_until("both runs, the decoy run held", || {
+        let runs = client::list_runs(&paths).ok()?;
+        let held = runs.iter().position(|r| r.name.contains("/repeat/"))?;
+        let idle = runs.iter().position(|r| r.name.contains("/slow/"))?;
+        assert!(held < idle, "{runs:?}");
+        (runs[held].state == "held").then(|| (runs[held].clone(), runs[idle].clone()))
+    });
+    let first = decoy_orders(&env)[0]["id"].clone();
+
+    // That run's supervisor answers only after 1.2 s, within the 2 s a
+    // command waits for it to say it received the reset.
+    let supervisor = idle.record["supervisor_pid"].as_i64().unwrap() as i32;
+    assert!(killhookd::procs::signal(supervisor, libc::SIGSTOP));
+    let resume = thread::spawn(move || {
+        sleep(Duration::from_millis(1200));
+        killhookd::procs::signal(supervisor, libc::SIGCONT);
+    });
+    let output = env.killhook(&["reset", &format!("anl://{OWNER}"), "--reason", "try again"]);
+    resume.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The decoy run is held again, by a new order.
+    let second = wait_until("the second decoy hold", || {
+        let orders = decoy_orders(&env);
+        (orders.len() == 2).then(|| orders[1]["id"].clone())
+    });
+    assert_ne!(first, second);
+    let status = wait_until("the decoy run to be held again", || {
+        let status: Value =
+            serde_json::from_slice(&env.killhook(&["status", "--json"]).stdout).ok()?;
+        let run = status["runs"]
+            .as_array()?
+            .iter()
+            .find(|r| r["name"] == held.name.as_str())?
+            .clone();
+        (run["state"] == "held").then_some(status)
+    });
+    let latch = status["latches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["name"] == held.name.as_str())
+        .cloned();
+    assert_eq!(
+        latch.as_ref().map(|l| (&l["state"], &l["order"])),
+        Some((&json!("held"), &second)),
+        "the new hold lost its latch: {status}"
+    );
+}
+
 /// `run` with the rule on, expected to refuse before the agent starts.
 #[cfg(target_os = "linux")]
 fn refused_start(env: &Env, label: &str, options: &[&str], list: &Path) -> String {
