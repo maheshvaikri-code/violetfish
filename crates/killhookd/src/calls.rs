@@ -223,6 +223,40 @@ impl Index {
     }
 }
 
+/// The `calls` member of a report for `name` (D-120): each call released by
+/// the name or beneath it, with its class and the outcome known now, or
+/// "unknown". With `until`, a time in milliseconds, it first waits for the
+/// outstanding outcomes until then at most. `None` when nothing was
+/// released, so that the report has no `calls`.
+pub fn report_calls(paths: &Paths, name: &str, until: Option<u64>) -> Option<Value> {
+    let mut index = Index::build(paths).ok()?;
+    loop {
+        let released = index.released(name);
+        if released.is_empty() {
+            return None;
+        }
+        let waiting = released.iter().any(|call| call.outcome.is_none());
+        if !waiting || until.is_none_or(|until| crate::util::now_ms() >= until) {
+            return Some(Value::Array(
+                released
+                    .iter()
+                    .map(|call| {
+                        json!({
+                            "call_id": call.call_id,
+                            "class": call.class,
+                            "outcome": call.outcome.map_or(json!("unknown"), |o| json!(o)),
+                        })
+                    })
+                    .collect(),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if index.refresh(paths).is_err() {
+            return None;
+        }
+    }
+}
+
 /// The name of an outcome number, as §8.6 gives it.
 pub fn outcome_name(outcome: u8) -> &'static str {
     match outcome {

@@ -504,9 +504,7 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
         };
         item(p.pid, stage)
     }));
-    let _ = audit::append(
-        run.paths,
-        &json!({
+    let mut report = json!({
             "type": "report",
             "v": PROTOCOL_VERSION,
             "id": names::new_report_id(),
@@ -535,8 +533,13 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
                 std::process::id()
             ),
             "reported_at": now_rfc3339(),
-        }),
-    );
+    });
+    // The calls the run had released, with the outcomes heard so far, and
+    // no wait (D-120).
+    if let Some(calls) = crate::calls::report_calls(run.paths, run.name, None) {
+        report["calls"] = calls;
+    }
+    let _ = audit::append(run.paths, &report);
     // The run's record and socket belong to a supervisor that is gone.
     let _ = std::fs::remove_file(run.paths.run_record(run.run_id));
     let _ = std::fs::remove_file(run.paths.run_socket(run.run_id));

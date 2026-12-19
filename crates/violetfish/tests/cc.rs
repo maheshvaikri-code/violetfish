@@ -756,25 +756,25 @@ fn check_service_verdicts_have_the_vectors_members() {
 // ---- The gate (part 1): checked routes ----
 
 #[cfg(target_os = "linux")]
-mod gate {
+mod gate_support {
     use super::*;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
 
     /// One request a receiver saw: method, target, headers, body.
-    type Seen = (String, String, Vec<(String, String)>, String);
+    pub type Seen = (String, String, Vec<(String, String)>, String);
 
     /// A receiving system stand-in that records each request and answers
     /// 200, with a `KillHook-Call-Token` header of its own that the agent
     /// must never see.
-    struct Receiver {
-        port: u16,
+    pub struct Receiver {
+        pub port: u16,
         seen: Arc<Mutex<Vec<Seen>>>,
     }
 
     impl Receiver {
-        fn start() -> Receiver {
+        pub fn start() -> Receiver {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
             let seen = Arc::new(Mutex::new(Vec::new()));
@@ -830,18 +830,18 @@ mod gate {
             Receiver { port, seen }
         }
 
-        fn url(&self) -> String {
+        pub fn url(&self) -> String {
             format!("http://127.0.0.1:{}", self.port)
         }
 
-        fn seen(&self) -> Vec<Seen> {
+        pub fn seen(&self) -> Vec<Seen> {
             self.seen.lock().unwrap().clone()
         }
     }
 
-    const KEY: &str = "receiver-credential-7f3a9c";
+    pub const KEY: &str = "receiver-credential-7f3a9c";
 
-    fn agents() -> PathBuf {
+    pub fn agents() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/agents")
             .canonicalize()
@@ -849,7 +849,7 @@ mod gate {
     }
 
     impl Env {
-        fn work(&self) -> PathBuf {
+        pub fn work(&self) -> PathBuf {
             let work = self.root.join("work");
             fs::create_dir_all(&work).unwrap();
             work
@@ -857,7 +857,7 @@ mod gate {
 
         /// `vf killhook run` with the agent's log and the held receiver
         /// credential, and `options` before the command.
-        fn gated(&self, label: &str, options: &[&str], args: &[&str]) -> Command {
+        pub fn gated(&self, label: &str, options: &[&str], args: &[&str]) -> Command {
             let mut command = self.vf();
             command
                 .env("KH_LOG", self.work().join("log"))
@@ -886,12 +886,12 @@ mod gate {
             command
         }
 
-        fn start_gated(&self, label: &str, options: &[&str], args: &[&str]) {
+        pub fn start_gated(&self, label: &str, options: &[&str], args: &[&str]) {
             let child = self.gated(label, options, args).spawn().unwrap();
             self.services.borrow_mut().push(child);
         }
 
-        fn agent_log(&self) -> Vec<String> {
+        pub fn agent_log(&self) -> Vec<String> {
             fs::read_to_string(self.work().join("log"))
                 .unwrap_or_default()
                 .lines()
@@ -899,7 +899,7 @@ mod gate {
                 .collect()
         }
 
-        fn run_name(&self, label: &str) -> String {
+        pub fn run_name(&self, label: &str) -> String {
             wait_until("the run", || {
                 let status: Value =
                     serde_json::from_slice(&self.killhook(&["status", "--json"]).stdout).ok()?;
@@ -915,12 +915,12 @@ mod gate {
             })
         }
 
-        fn end_runs(&self) {
+        pub fn end_runs(&self) {
             let _ = self.killhook(&["kill", "anl://tester", "--reason", "test cleanup"]);
         }
     }
 
-    fn header<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+    pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
         headers
             .iter()
             .filter(|(key, _)| key == name)
@@ -1282,5 +1282,133 @@ mod gate {
             .unwrap();
         assert_ne!(output.status.code(), Some(0));
         assert!(text(&output).contains("--key-env"), "{}", text(&output));
+    }
+}
+
+// ---- `calls` in reports (D-120) ----
+
+#[cfg(target_os = "linux")]
+mod report_calls {
+    use super::gate_support::*;
+    use super::*;
+
+    /// A kill's report lists each call the run released, with the outcome
+    /// known when it is written. A receiving system that aborts its pending
+    /// call inside the kill's verification window has it listed as aborted;
+    /// an outcome that comes after the report is not in it, the report is
+    /// never rewritten, and `vf killhook calls` shows the later outcome.
+    #[test]
+    fn a_kills_report_lists_released_calls_with_the_outcome_known_then() {
+        let env = Env::new("report-calls");
+        let service = env.check_service();
+        let receiver = Receiver::start();
+        let upstream = format!("recv={}", receiver.url());
+        env.start_gated(
+            "aborted",
+            &["--upstream", &upstream, "--check", "recv=pending"],
+            &["recv", "a pending line"],
+        );
+        let name = env.run_name("aborted");
+        let token = wait_until("the call at the receiver", || {
+            receiver.seen().first().and_then(|(_, _, headers, _)| {
+                header(headers, "killhook-call-token")
+                    .first()
+                    .map(|t| t.to_string())
+            })
+        });
+        // The receiving system checks at step 1 and holds the line.
+        let (_, verdict, _) = service.check(&env, &token, 1);
+        assert_eq!(verdict.unwrap()["verdict"], 0);
+
+        // When the kill is issued, the receiving system checks at step 2,
+        // is told to abort, and says so, inside the kill's window.
+        let receiving = {
+            let token = token.clone();
+            let state = env.state();
+            let address = service.address.clone();
+            std::thread::spawn(move || {
+                let log = state.join("audit.jsonl");
+                wait_until("the kill order", || {
+                    fs::read_to_string(&log)
+                        .ok()?
+                        .lines()
+                        .any(|line| line.contains("\"level\":\"kill\""))
+                        .then_some(())
+                });
+                let service = Service { address };
+                let body =
+                    json!({ "type": "check", "v": "0.1", "call": token, "step": 2 }).to_string();
+                let (status, _) = service.send("POST", "/", &body);
+                assert_eq!(status, 200);
+                let outcome = json!({ "type": "outcome", "v": "0.1", "call": token, "outcome": 1,
+                                      "at": rfc3339(now_ms()) });
+                assert_eq!(service.send("POST", "/", &outcome.to_string()).0, 204);
+            })
+        };
+        let killed = env.killhook(&["kill", &name, "--reason", "stop its calls"]);
+        assert!(killed.status.success(), "{}", text(&killed));
+        receiving.join().unwrap();
+        let reports: Vec<Value> = env
+            .entries("report")
+            .into_iter()
+            .filter(|r| r["name"] == name.as_str())
+            .collect();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let calls = reports[0]["calls"]
+            .as_array()
+            .expect("the report has calls");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0]["class"], "pending");
+        assert_eq!(calls[0]["outcome"], 1, "aborted inside the window");
+        for call in calls {
+            let problems = common::problems_as("releasedCall", call);
+            assert!(problems.is_empty(), "{call}: {problems:?}");
+        }
+
+        // A second run, whose receiving system says nothing until after the
+        // report: listed as unknown, and the report stays as written.
+        env.start_gated(
+            "silent",
+            &["--upstream", &upstream, "--check", "recv=pending"],
+            &["recv", "another pending line"],
+        );
+        let silent = env.run_name("silent");
+        let late = wait_until("the second call at the receiver", || {
+            receiver.seen().get(1).and_then(|(_, _, headers, _)| {
+                header(headers, "killhook-call-token")
+                    .first()
+                    .map(|t| t.to_string())
+            })
+        });
+        let killed = env.killhook(&["kill", &silent, "--reason", "stop it too"]);
+        assert!(killed.status.success(), "{}", text(&killed));
+        let report = |name: &str| -> Vec<Value> {
+            env.entries("report")
+                .into_iter()
+                .filter(|r| r["name"] == name)
+                .collect()
+        };
+        let before = report(&silent);
+        assert_eq!(before.len(), 1, "{before:?}");
+        assert_eq!(before[0]["calls"][0]["outcome"], "unknown", "{}", before[0]);
+        let outcome = json!({ "type": "outcome", "v": "0.1", "call": late, "outcome": 0,
+                              "at": rfc3339(now_ms()) });
+        assert_eq!(service.send("POST", "/", &outcome.to_string()).0, 204);
+        assert_eq!(report(&silent), before, "the report is never rewritten");
+        let listing: Value =
+            serde_json::from_slice(&env.killhook(&["calls", &silent, "--json"]).stdout).unwrap();
+        assert_eq!(listing["calls"][0]["outcome"], 0, "{listing}");
+
+        // A report for a run that released nothing has no calls member.
+        let plain: Vec<Value> = env
+            .entries("report")
+            .into_iter()
+            .filter(|r| {
+                !r["name"].as_str().unwrap_or("").contains("/aborted/")
+                    && !r["name"].as_str().unwrap_or("").contains("/silent/")
+            })
+            .collect();
+        assert!(plain.iter().all(|r| r.get("calls").is_none()), "{plain:?}");
+        env.end_runs();
     }
 }

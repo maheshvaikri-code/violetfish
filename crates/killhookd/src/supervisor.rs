@@ -727,6 +727,13 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
                 report["time_to_halt_ms"] = json!(now_ms().saturating_sub(issued));
             }
         }
+        // The calls it had released, with the outcomes heard by the end of
+        // the verification window at most (D-120).
+        let until = issued_ms.unwrap_or_else(now_ms) + window(level).as_millis() as u64;
+        if let Some(calls) = crate::calls::report_calls(&shared.paths, name, Some(until)) {
+            report["calls"] = calls;
+            report["reported_at"] = json!(now_rfc3339());
+        }
         let _ = audit::append(&shared.paths, &report);
         reports.push(report);
     }
@@ -806,6 +813,11 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
     });
     if stage == "confirmed" {
         report["time_to_halt_ms"] = json!(now_ms().saturating_sub(issued_ms));
+    }
+    let until = issued_ms + window(Level::Hold).as_millis() as u64;
+    if let Some(calls) = crate::calls::report_calls(&shared.paths, run_name, Some(until)) {
+        report["calls"] = calls;
+        report["reported_at"] = json!(now_rfc3339());
     }
     let _ = audit::append(&shared.paths, &report);
     // Shown only now, so that whoever sees the run held finds the report.
