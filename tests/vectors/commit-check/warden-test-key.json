@@ -1,0 +1,7 @@
+{
+  "alg": "Ed25519",
+  "comment": "A Warden key for tests only. Never registered anywhere real.",
+  "kid": "k-1ad2622a74c0c1da",
+  "public": "GtJiKnTAwdqlP4IVLfAz9J8Mn1e76xrZL8wyh7kGGEc",
+  "seed": "bLpX9Y7mV054D50umXgrhyY_-EsZDX3KHmiiGHrxV9k"
+}
