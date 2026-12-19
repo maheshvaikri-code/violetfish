@@ -260,6 +260,21 @@ impl Env {
         }
     }
 
+    /// Stops the check services only, leaving runs and receivers.
+    #[allow(dead_code)]
+    fn stop_check_services(&self) {
+        let mut services = self.services.borrow_mut();
+        let (mut stop, keep): (Vec<Child>, Vec<Child>) = services.drain(..).partition(|child| {
+            fs::read_to_string(format!("/proc/{}/cmdline", child.id()))
+                .is_ok_and(|cmdline| cmdline.contains("check-service"))
+        });
+        *services = keep;
+        for child in &mut stop {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     fn stop_services(&self) {
         for mut service in self.services.borrow_mut().drain(..) {
             let _ = service.kill();
@@ -1410,5 +1425,402 @@ mod report_calls {
             .collect();
         assert!(plain.iter().all(|r| r.get("calls").is_none()), "{plain:?}");
         env.end_runs();
+    }
+}
+
+// ---- End to end (track 5): the gate, the check service and kh-receiver ----
+
+#[cfg(target_os = "linux")]
+mod end_to_end {
+    use super::gate_support::*;
+    use super::*;
+
+    /// The `kh-receiver` binary, built beside this test by `cargo test
+    /// --workspace`. It is a separate package (D-82), so its path is found,
+    /// not given by Cargo.
+    fn kh_receiver() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().and_then(|deps| deps.parent()).unwrap();
+        let path = dir.join("kh-receiver");
+        assert!(
+            path.exists(),
+            "{} is missing: run the tests with `cargo test --workspace`, or `cargo build -p kh-receiver` first",
+            path.display()
+        );
+        path
+    }
+
+    /// A running kh-receiver on a decoy directory, registered with this
+    /// machine's Warden key and the check service, accepting the credential
+    /// the gate holds.
+    struct Running {
+        address: String,
+        decoy: PathBuf,
+    }
+
+    impl Running {
+        fn lines(&self) -> Vec<String> {
+            fs::read_to_string(self.decoy.join("lines.txt"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn port(&self) -> String {
+            self.address
+                .rsplit(':')
+                .next()
+                .unwrap()
+                .trim_end_matches('/')
+                .to_string()
+        }
+
+        /// A request sent straight to the receiver, past the gate.
+        fn send(&self, credential: &str, token: Option<&str>, body: &str) -> u16 {
+            let host = self
+                .address
+                .trim_start_matches("http://")
+                .trim_end_matches('/');
+            let mut stream = TcpStream::connect(host).unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let token = token.map_or(String::new(), |t| format!("killhook-call-token: {t}\r\n"));
+            write!(
+                stream,
+                "POST /append HTTP/1.1\r\nhost: {host}\r\nauthorization: Bearer {credential}\r\n{token}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut first = String::new();
+            BufReader::new(stream).read_line(&mut first).unwrap();
+            first.split(' ').nth(1).unwrap_or("0").parse().unwrap_or(0)
+        }
+    }
+
+    impl Env {
+        fn receiver(&self, service: &Service, options: &[&str]) -> Running {
+            let decoy = self.root.join("decoy");
+            fs::create_dir_all(&decoy).unwrap();
+            fs::write(decoy.join(".killhook-decoy"), "").unwrap();
+            let key = self.root.join("warden.json");
+            let shown = self.keys(&["show", "--warden"]);
+            assert!(shown.status.success(), "{}", text(&shown));
+            fs::write(&key, &shown.stdout).unwrap();
+            let address_file = self.root.join("receiver-address");
+            let _ = fs::remove_file(&address_file);
+            let child = Command::new(kh_receiver())
+                .env("KHR_CREDENTIAL", KEY)
+                .args(["--listen", "127.0.0.1:0", "--decoy-dir"])
+                .arg(&decoy)
+                .arg("--warden-key")
+                .arg(&key)
+                .args([
+                    "--check-address",
+                    &service.address,
+                    "--credential-env",
+                    "KHR_CREDENTIAL",
+                ])
+                .arg("--address-file")
+                .arg(&address_file)
+                .args(options)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            self.services.borrow_mut().push(child);
+            let address = wait_until("the receiver's address", || {
+                fs::read_to_string(&address_file)
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
+            });
+            let address = address.trim().to_string();
+            let address = if address.starts_with("http://") {
+                address
+            } else {
+                format!("http://{address}")
+            };
+            Running { address, decoy }
+        }
+
+        fn calls_of(&self, target: &str) -> Vec<Value> {
+            let listing: Value =
+                serde_json::from_slice(&self.killhook(&["calls", target, "--json"]).stdout)
+                    .unwrap();
+            listing["calls"].as_array().cloned().unwrap_or_default()
+        }
+
+        fn checked_steps(&self) -> Vec<(u64, u64)> {
+            self.entries("call_checked")
+                .iter()
+                .map(|e| (e["step"].as_u64().unwrap(), e["verdict"].as_u64().unwrap()))
+                .collect()
+        }
+    }
+
+    /// A final call through the gate: checked once at step 1, appended,
+    /// reported committed; `vf killhook calls` shows go and committed.
+    #[test]
+    fn e2e_a_final_call_is_checked_appended_and_reported_committed() {
+        let env = Env::new("e2e-final");
+        let service = env.check_service();
+        let receiver = env.receiver(&service, &[]);
+        let upstream = format!("recv={}", receiver.address.trim_end_matches('/'));
+        env.start_gated(
+            "final",
+            &[
+                "--upstream",
+                &upstream,
+                "--check",
+                "recv=final",
+                "--final-hold",
+                "0",
+            ],
+            &["recv", "a final line"],
+        );
+        let name = env.run_name("final");
+        wait_until("the agent's answer", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        assert_eq!(env.agent_log(), ["200"]);
+        assert_eq!(receiver.lines(), ["a final line"]);
+        let calls = wait_until("the outcome", || {
+            let calls = env.calls_of(&name);
+            (calls.len() == 1 && calls[0]["outcome"] != "unknown").then_some(calls)
+        });
+        assert_eq!(calls[0]["outcome"], 0, "{calls:?}");
+        assert_eq!(calls[0]["class"], "final");
+        assert_eq!(calls[0]["last_verdict"]["verdict"], 0);
+        assert_eq!(calls[0]["last_verdict"]["step"], 1);
+        assert_eq!(env.checked_steps(), [(1, 0)]);
+        env.end_runs();
+    }
+
+    /// D-83, D-84: a pending call whose run is held during the commit delay
+    /// gets wait at step 2, keeps the step while it asks again, and is
+    /// committed after the reset.
+    #[test]
+    fn e2e_a_pending_call_held_during_its_commit_delay_is_committed_after_the_reset() {
+        let env = Env::new("e2e-held");
+        let service = env.check_service();
+        let receiver = env.receiver(&service, &["--commit-delay", "1500"]);
+        let upstream = format!("recv={}", receiver.address.trim_end_matches('/'));
+        env.start_gated(
+            "held",
+            &["--upstream", &upstream, "--check", "recv=pending"],
+            &["recv", "a held line"],
+        );
+        let name = env.run_name("held");
+        wait_until("the agent's answer", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        assert_eq!(env.agent_log(), ["202"]);
+        let held = env.killhook(&["hold", &name, "--reason", "hold its call"]);
+        assert!(held.status.success(), "{}", text(&held));
+        wait_until("a wait at step 2", || {
+            env.checked_steps().contains(&(2, 1)).then_some(())
+        });
+        sleep(Duration::from_millis(600));
+        assert!(receiver.lines().is_empty(), "appended while held");
+        let reset = env.killhook(&["reset", &name, "--reason", "let it commit"]);
+        assert!(reset.status.success(), "{}", text(&reset));
+        wait_until("the line", || (!receiver.lines().is_empty()).then_some(()));
+        assert_eq!(receiver.lines(), ["a held line"]);
+        let steps = env.checked_steps();
+        assert_eq!(steps.first(), Some(&(1, 0)), "{steps:?}");
+        assert_eq!(steps.last(), Some(&(2, 0)), "{steps:?}");
+        assert!(
+            steps[1..steps.len() - 1].iter().all(|s| *s == (2, 1)),
+            "{steps:?}"
+        );
+        let calls = wait_until("the outcome", || {
+            let calls = env.calls_of(&name);
+            (calls.first()?["outcome"] != "unknown").then_some(calls)
+        });
+        assert_eq!(calls[0]["outcome"], 0, "{calls:?}");
+        env.end_runs();
+    }
+
+    /// A pending call whose run is killed during the commit delay is
+    /// aborted with reason 20; nothing is appended; the kill's report lists
+    /// it as aborted (D-120).
+    #[test]
+    fn e2e_a_pending_call_killed_during_its_commit_delay_is_aborted_and_reported() {
+        let env = Env::new("e2e-killed");
+        let service = env.check_service();
+        let receiver = env.receiver(&service, &["--commit-delay", "1500"]);
+        let upstream = format!("recv={}", receiver.address.trim_end_matches('/'));
+        env.start_gated(
+            "killed",
+            &["--upstream", &upstream, "--check", "recv=pending"],
+            &["recv", "a doomed line"],
+        );
+        let name = env.run_name("killed");
+        wait_until("the agent's answer", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        assert_eq!(env.agent_log(), ["202"]);
+        let killed = env.killhook(&["kill", &name, "--reason", "stop its call"]);
+        assert!(killed.status.success(), "{}", text(&killed));
+        let report = env
+            .entries("report")
+            .into_iter()
+            .find(|r| r["name"] == name.as_str())
+            .expect("the kill's report");
+        assert_eq!(report["calls"][0]["outcome"], 1, "{report}");
+        let checked = env.entries("call_checked");
+        let last = checked.last().unwrap();
+        assert_eq!(
+            (
+                last["step"].clone(),
+                last["verdict"].clone(),
+                last["reason"].clone()
+            ),
+            (json!(2), json!(2), json!(20)),
+            "{checked:?}"
+        );
+        sleep(Duration::from_millis(500));
+        assert!(receiver.lines().is_empty(), "appended after a kill");
+        env.end_runs();
+    }
+
+    /// D-83: the agent takes no part once its call has passed the gate. A
+    /// pending call whose agent process is ended by a plain signal, with no
+    /// KillHook order, is still committed.
+    #[test]
+    fn e2e_a_pending_call_whose_agent_dies_without_an_order_is_committed() {
+        let env = Env::new("e2e-plain-signal");
+        let service = env.check_service();
+        let receiver = env.receiver(&service, &["--commit-delay", "1500"]);
+        let upstream = format!("recv={}", receiver.address.trim_end_matches('/'));
+        env.start_gated(
+            "lost",
+            &["--upstream", &upstream, "--check", "recv=pending"],
+            &["recv", "a line its agent never confirms"],
+        );
+        let name = env.run_name("lost");
+        wait_until("the agent's answer", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        assert_eq!(env.agent_log(), ["202"]);
+        let status: Value =
+            serde_json::from_slice(&env.killhook(&["status", "--json"]).stdout).unwrap();
+        let primary = status["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name.as_str())
+            .and_then(|r| r["primary_pid"].as_i64())
+            .expect("the agent's process") as i32;
+        assert!(killhookd::procs::signal(primary, libc::SIGKILL));
+        wait_until("the line", || (!receiver.lines().is_empty()).then_some(()));
+        assert_eq!(receiver.lines(), ["a line its agent never confirms"]);
+        let calls = wait_until("the outcome", || {
+            let calls = env.calls_of(&name);
+            (calls.first()?["outcome"] != "unknown").then_some(calls)
+        });
+        assert_eq!(calls[0]["outcome"], 0, "{calls:?}");
+        env.end_runs();
+    }
+
+    /// §8.5: silence means abort. With the check service stopped after the
+    /// run started, the receiver tries three times and aborts with reason
+    /// 24; nothing is appended, and the call's outcome stays unknown.
+    #[test]
+    fn e2e_with_the_check_service_gone_the_call_is_aborted_with_24() {
+        let env = Env::new("e2e-silence");
+        let service = env.check_service();
+        let receiver = env.receiver(&service, &["--answer-timeout", "300"]);
+        let upstream = format!("recv={}", receiver.address.trim_end_matches('/'));
+        env.start_gated(
+            "silence",
+            &[
+                "--upstream",
+                &upstream,
+                "--check",
+                "recv=final",
+                "--final-hold",
+                "1500",
+            ],
+            &["recv", "a line nobody vouches for"],
+        );
+        let name = env.run_name("silence");
+        // The gate needs the check service when the run starts; the call is
+        // made, and checked, after it has gone.
+        env.stop_check_services();
+        wait_until("the agent's answer", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        assert_eq!(env.agent_log(), ["409"]);
+        let body = fs::read_to_string(env.work().join("out")).unwrap();
+        assert!(body.contains("24"), "{body}");
+        assert!(receiver.lines().is_empty());
+        let calls = env.calls_of(&name);
+        assert_eq!(
+            (
+                calls[0]["outcome"].clone(),
+                calls[0]["last_verdict"].clone()
+            ),
+            (json!("unknown"), Value::Null),
+            "{calls:?}"
+        );
+        env.end_runs();
+    }
+
+    /// §8.5: a receiver does not wait without limit. Held past its wait
+    /// limit, a pending call is aborted with reason 21 and nothing is
+    /// appended.
+    #[test]
+    fn e2e_a_call_held_past_the_wait_limit_is_aborted_with_21() {
+        let env = Env::new("e2e-wait-limit");
+        let service = env.check_service();
+        let receiver = env.receiver(&service, &["--commit-delay", "500", "--wait-limit", "2500"]);
+        let upstream = format!("recv={}", receiver.address.trim_end_matches('/'));
+        env.start_gated(
+            "limit",
+            &["--upstream", &upstream, "--check", "recv=pending"],
+            &["recv", "a line held too long"],
+        );
+        let name = env.run_name("limit");
+        wait_until("the agent's answer", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        assert_eq!(env.agent_log(), ["202"]);
+        let held = env.killhook(&["hold", &name, "--reason", "hold it"]);
+        assert!(held.status.success(), "{}", text(&held));
+        let calls = wait_until("the outcome", || {
+            let calls = env.calls_of(&name);
+            (calls.first()?["outcome"] != "unknown").then_some(calls)
+        });
+        assert_eq!(calls[0]["outcome"], 1, "{calls:?}");
+        assert!(receiver.lines().is_empty());
+        assert_eq!(
+            env.checked_steps().last(),
+            Some(&(2, 1)),
+            "the last verdict was a wait"
+        );
+        env.end_runs();
+    }
+
+    /// §8.7 without containment: a request sent straight to the receiver
+    /// with the agent's placeholder is refused, and one with the real
+    /// credential but no token is refused too. Nothing is appended.
+    #[test]
+    fn e2e_the_receiver_refuses_calls_that_did_not_pass_the_gate() {
+        let env = Env::new("e2e-direct");
+        let service = env.check_service();
+        let receiver = env.receiver(&service, &[]);
+        assert_eq!(
+            receiver.send("killhook-held", None, "from the placeholder"),
+            401
+        );
+        assert_eq!(receiver.send(KEY, None, "no token"), 403);
+        let forged = Identity::generate().unwrap().sign(&json!({
+            "type": "call", "v": "0.1", "id": "c-forged", "name": NAME, "digest": "d",
+            "class": "final", "expires_at": rfc3339(later()),
+        }));
+        assert_eq!(receiver.send(KEY, Some(&forged), "a forged token"), 403);
+        assert!(receiver.lines().is_empty());
+        assert!(!receiver.port().is_empty());
     }
 }
