@@ -179,12 +179,13 @@ fn an_agent_does_not_outlive_a_supervisor_killed_with_sigkill() {
     );
 
     // The name is latched, so nothing starts under it again unseen, and the
-    // loss is on record as not confirmed by a supervisor.
+    // loss is on record as not confirmed by a supervisor: severed, as the
+    // report says (D-99).
     let latches = wait_until("the name to be latched", Duration::from_secs(5), || {
         let latches = env.status()["latches"].as_array()?.clone();
         (!latches.is_empty()).then_some(latches)
     });
-    assert_eq!(latches[0]["state"], "killed", "{latches:?}");
+    assert_eq!(latches[0]["state"], "severed", "{latches:?}");
     // The latch lands first; the report follows the anchor's kill loop,
     // which can take its whole five-second window. Wait for the report, but
     // only so long, so that a report never written still fails the test.

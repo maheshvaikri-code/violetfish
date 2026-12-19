@@ -7,8 +7,8 @@
 //! tracking, each with its start time. Before it exits, however the run
 //! ends, it writes `finished`. If the pipe closes without `finished`, the
 //! supervisor died: the anchor kills what it can find of the run, latches the
-//! name as killed, and writes a report with result `severed`, because it
-//! cannot confirm a stop as a supervisor can.
+//! name as severed, and writes a report with result `severed`, because it
+//! cannot confirm a stop as a supervisor can (D-99).
 //!
 //! On Linux both processes hold the subreaper role. The supervisor's comes
 //! first, so orphans go to it while it lives; they fall to the anchor only
@@ -426,11 +426,15 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
         format!("{why}; systemd killed the run's control group")
     };
     // Latched first, so nothing starts under the name again unseen.
+    // Severed, as the report says: without the supervisor nothing can
+    // confirm the stop. `vf kill` on the other route latches the same name
+    // severed (D-92), so whichever of the two writes last, the state is the
+    // same (D-99).
     let _ = latch::set(
         run.paths,
         &Latch {
             name: run.name.to_string(),
-            state: NameState::Killed,
+            state: NameState::Severed,
             order: id.clone(),
             reason: reason.clone(),
             at: rfc3339(issued_ms),
@@ -548,7 +552,7 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
         return;
     }
     eprintln!(
-        "killhook: {} lost its supervisor: {why}. {} process(es) stopped, {} left; the name is latched as killed (order {id}). Reset it with: violetfish killhook reset {} --reason <text>",
+        "killhook: {} lost its supervisor: {why}. {} process(es) stopped, {} left; the name is latched as severed (order {id}). Reset it with: violetfish killhook reset {} --reason <text>",
         run.name,
         stopped.len(),
         left.len(),
@@ -560,7 +564,7 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
 /// after the supervisor's process has exited and its control group has been
 /// killed. A supervisor that ended the run as meant removed its live marker
 /// first, so a marker still present means the supervisor was lost: the name
-/// is latched as killed and the loss recorded, here, by whoever removes the
+/// is latched as severed and the loss recorded, here, by whoever removes the
 /// marker, so once. This holds even if the anchor died with the supervisor.
 pub fn lost(paths: &Paths, name: &str, run_id: &str) {
     if std::fs::remove_file(live_marker(paths, run_id)).is_err() {
@@ -836,7 +840,7 @@ mod service {
         // The supervisor was lost. The user manager has killed the service's
         // control group, and its stop command has latched the name.
         eprintln!(
-            "killhook: {} lost its supervisor; systemd killed its service {unit}, and the name is latched as killed. Reset it with: violetfish killhook reset {} --reason <text>",
+            "killhook: {} lost its supervisor; systemd killed its service {unit}, and the name is latched as severed. Reset it with: violetfish killhook reset {} --reason <text>",
             run.name, run.name
         );
         Ok(5)
