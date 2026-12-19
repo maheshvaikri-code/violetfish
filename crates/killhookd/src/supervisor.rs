@@ -836,6 +836,18 @@ fn already_killed(shared: &Shared, target: &str) -> bool {
         .any(|child| covers(&child.name, target) && killed(child.state))
 }
 
+/// Whether a reset on `target` removes a `held` or `severed` latch on `name`
+/// or above it.
+fn unlatches_a_hold(shared: &Shared, name: &str, target: &str) -> bool {
+    latch::list(&shared.paths).is_ok_and(|latches| {
+        latches.iter().any(|latch| {
+            covers(&latch.name, name)
+                && covers(target, &latch.name)
+                && matches!(latch.state, NameState::Held | NameState::Severed)
+        })
+    })
+}
+
 /// Whether `name` is still latched by a latch that `target` does not cover:
 /// one above the target. A reset is asked before `vf` removes the latches
 /// it covers, so only those above keep work held (D-95).
@@ -881,7 +893,14 @@ fn apply_reset(shared: &Shared, request: &Value, late: bool) -> Value {
     let live = refresh_children(&shared.tracker, &mut children);
 
     if covers(&reset.target, run_name) {
-        if *state == NameState::Held && !latched_above(shared, run_name, &reset.target) {
+        // A run `vf` stopped itself when this supervisor did not answer
+        // (D-93) may show here as running: the hold may never have reached
+        // this supervisor, and on macOS a record whose sender gave up before
+        // it was accepted is lost. The latch this reset removes says it is
+        // held, so it is continued too.
+        let held = *state == NameState::Held
+            || (*state == NameState::Running && unlatches_a_hold(shared, run_name, &reset.target));
+        if held && !latched_above(shared, run_name, &reset.target) {
             for proc in &live {
                 procs::signal(proc.pid, libc::SIGCONT);
             }

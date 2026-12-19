@@ -366,16 +366,29 @@ fn u4_a_run_held_by_the_other_route_continues_after_a_reset() {
     assert_eq!(output.status.code(), Some(6), "{}", text(&output));
 
     env.resume(run.supervisor);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while env.run_state(&run).as_deref() != Some("held") {
-        assert!(
-            Instant::now() < deadline,
-            "the late hold was not applied: {}\naudit: {:?}",
-            env.status(),
-            env.audit()
-        );
-        sleep(Duration::from_millis(50));
+    if cfg!(target_os = "linux") {
+        // The hold the command sent is still queued, and is applied late.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while env.run_state(&run).as_deref() != Some("held") {
+            assert!(
+                Instant::now() < deadline,
+                "the late hold was not applied: {}\naudit: {:?}",
+                env.status(),
+                env.audit()
+            );
+            sleep(Duration::from_millis(50));
+        }
+    } else {
+        // macOS drops a connection its sender closed before it was
+        // accepted, so the supervisor never reads the hold.
+        sleep(Duration::from_secs(1));
     }
+    // Either way nothing has let the run continue.
+    assert!(
+        agent.iter().all(|p| state(*p) == Some('T')),
+        "{}",
+        env.status()
+    );
     let output = env.killhook(&["reset", &run.name, "--reason", "carry on"]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     wait_until("the agent to run again", Duration::from_secs(5), || {
@@ -416,19 +429,28 @@ fn u5_an_unanswered_reset_changes_nothing() {
 
     let reset = env.last_issued("reset");
     env.resume(run.supervisor);
-    let refused = wait_until(
-        "the late reset to be refused",
-        Duration::from_secs(5),
-        || {
-            env.audit()
-                .into_iter()
-                .find(|r| r["type"] == "refused" && r["record"] == reset.as_str())
-        },
-    );
-    assert!(
-        refused["reason"].as_str().unwrap().contains("given up"),
-        "{refused}"
-    );
+    if cfg!(target_os = "linux") {
+        let refused = wait_until(
+            "the late reset to be refused",
+            Duration::from_secs(5),
+            || {
+                env.audit()
+                    .into_iter()
+                    .find(|r| r["type"] == "refused" && r["record"] == reset.as_str())
+            },
+        );
+        assert!(
+            refused["reason"].as_str().unwrap().contains("given up"),
+            "{refused}"
+        );
+    } else {
+        // macOS drops the connection before the supervisor reads the reset.
+        sleep(Duration::from_secs(1));
+    }
+    assert!(!env
+        .audit()
+        .iter()
+        .any(|r| r["type"] == "resumed" && r["reset"] == reset.as_str()));
     assert_eq!(env.run_state(&run).as_deref(), Some("held"));
     assert!(agent.iter().all(|p| state(*p) == Some('T')));
     assert_eq!(env.latch(&run.name).as_deref(), Some("held"));
@@ -516,6 +538,19 @@ fn u7_late_records() {
     env.stop(run.supervisor);
     send_and_go("reset", &record("reset", "x-late", now + 1));
     env.resume(run.supervisor);
+    if !cfg!(target_os = "linux") {
+        // macOS drops a connection its sender closed before it was
+        // accepted: neither record reaches the supervisor, and nothing is
+        // applied.
+        env.stop(run.supervisor);
+        send_and_go("order", &record("order", "o-late", now + 2));
+        env.resume(run.supervisor);
+        sleep(Duration::from_secs(2));
+        assert_eq!(env.run_state(&run).as_deref(), Some("held"));
+        assert!(agent.iter().all(|p| alive(*p)));
+        assert!(env.reports_on("o-late").is_empty());
+        return;
+    }
     let refused = wait_until(
         "the late reset to be refused",
         Duration::from_secs(5),
@@ -562,4 +597,35 @@ fn u8_a_supervisor_whose_start_time_differs_is_not_signalled() {
     assert!(text(&output).contains("start time"), "{}", text(&output));
     assert!(alive(run.supervisor), "the supervisor was signalled");
     assert_eq!(state(run.supervisor), Some('T'));
+}
+
+/// The other route on a child's name acts on the whole run, since only the
+/// supervisor knows which processes are the child's; the run's name is
+/// latched too, and a reset of the run lets it continue.
+#[test]
+fn u9_a_hold_on_a_child_by_the_other_route_stops_the_whole_run() {
+    let env = Env::new("child");
+    let run = env.start("child");
+    let agent = agent_procs(&run);
+    let child = format!("{}/alpha", run.name);
+    env.stop(run.supervisor);
+    let output = env.killhook(&["hold", &child, "--reason", "look at it"]);
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output));
+    assert!(text(&output).contains("whole run"), "{}", text(&output));
+    assert!(agent.iter().all(|p| state(*p) == Some('T')));
+    assert_eq!(env.latch(&run.name).as_deref(), Some("severed"));
+    assert_eq!(env.latch(&child).as_deref(), Some("severed"));
+
+    env.resume(run.supervisor);
+    sleep(Duration::from_secs(1));
+    let output = env.killhook(&["reset", &run.name, "--reason", "carry on"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    wait_until("the agent to run again", Duration::from_secs(5), || {
+        agent
+            .iter()
+            .all(|p| alive(*p) && state(*p) != Some('T'))
+            .then_some(())
+    });
+    assert_eq!(env.latch(&run.name), None);
+    assert_eq!(env.latch(&child), None);
 }

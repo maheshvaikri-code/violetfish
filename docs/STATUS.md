@@ -225,10 +225,15 @@ Issue #63: when a run's supervisor did not answer, `hold` and `kill` gave up aft
 - **Found while building.** In observed tracking, the first version of the hold route also stopped a `ps` the supervisor had started. The supervisor, once resumed, waited on it for ever, holding its lock. The route now leaves the supervisor's children other than the agent alone.
 
   Separately, in systemd mode a process being killed could no longer be found by its marker but was still alive. So "nothing left" now also requires every process found before acting to be gone by its pid and start time.
-- **Changed test.** `s4i_a_command_whose_record_is_refused_exits_non_zero_and_says_why` (`m2.rs`) asserted that a refused `reset` exits 1. D-98 gives a refusal its own status, 7, so it asserts 7. Its other assertions are unchanged.
-- **Tested** by eight new tests in `m9.rs` and one in `m2.rs`. On Aroora (Ubuntu 26.04.1, kernel 7.0.0-48-generic) on 19 December 2026, all nine failed before the change and pass after it, in 5 rounds each in subreaper, observed and systemd modes.
 
-  Full check the same day, with the schema from killhook/killhook at `c96f616`: fmt and clippy clean, 221 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, `m7.rs`, `m8.rs` and `m9.rs` with `KILLHOOK_SYSTEMD=1` passed in each of 3 rounds, and probes with `--with-sudo` 66 passed and 0 failed. Every report the command wrote validated against the schema, through the S3 check.
+  CI on macOS then found three more:
+  - **A refused order took the other route.** After the received line, `vf` set a new read timeout. macOS refuses that with EINVAL once the supervisor has replied and closed the connection, and `vf` took the error for no answer. The error is now ignored and the reply read.
+  - **Late records are lost on macOS.** macOS drops a connection its sender closed before it was accepted, so a late record is never read there. That left a run stopped by the hold route frozen after a reset, because the supervisor still showed it running. A reset that removes a `held` or `severed` latch on the run now continues the run's processes whatever the supervisor's own state.
+  - **A child's name.** Only the supervisor knows which processes are a child's. So the other route acts on the whole run and latches the run's name too.
+- **Changed test.** `s4i_a_command_whose_record_is_refused_exits_non_zero_and_says_why` (`m2.rs`) asserted that a refused `reset` exits 1. D-98 gives a refusal its own status, 7, so it asserts 7. Its other assertions are unchanged.
+- **Tested** by nine new tests in `m9.rs` and one in `m2.rs`. On Aroora (Ubuntu 26.04.1, kernel 7.0.0-48-generic) on 19 December 2026, the first nine failed before the change, and all ten pass after it, in 5 rounds each in subreaper, observed and systemd modes. On macOS the late-record checks test what the system keeps; that runs only in CI.
+
+  Full check the same day, with the schema from killhook/killhook at `c96f616`: fmt and clippy clean, 226 passed and 0 failed in each of 5 rounds per tracking mode (with item T merged in), selfcheck 12 ok, `m7.rs`, `m8.rs` and `m9.rs` with `KILLHOOK_SYSTEMD=1` passed in each of 3 rounds, and probes with `--with-sudo` 66 passed and 0 failed. Every report the command wrote validated against the schema, through the S3 check.
 - **Not tested.**
   - A supervisor that is hung rather than stopped: the tests stop it with SIGSTOP.
   - A run whose anchor is gone, not stopped, with an orphan that dropped the marker: the command cannot find it (design, Not covered).

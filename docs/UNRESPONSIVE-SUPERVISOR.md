@@ -6,6 +6,11 @@ Built on 19 December 2026 as designed (STATUS, item U). Two details were added w
 - In observed tracking, the supervisor's children other than the agent's own process are its `ps` helpers, and are left out. A helper stopped mid-reading would leave the supervisor waiting on it for ever.
 - A process found before acting counts as left until it is gone by its pid and start time, not only until it can no longer be found by its marker.
 
+CI on macOS then showed three more things, handled the same day:
+- **Late records are lost on macOS.** macOS drops a connection its sender closed before the supervisor accepted it. There, a late record is never read, so it is neither applied nor logged. On Linux it is read, and handled as part b says. A late reset is therefore never applied on either system.
+- **A reset continues a run held by the other route.** If the supervisor never read the hold, it still shows the run as running. So a reset that removes a `held` or `severed` latch on the run continues the run's processes even when the supervisor's own state is `running`.
+- **A child's name acts on the whole run.** Only the supervisor knows which processes are a child's. So when the target is a child, the other route acts on the whole run and latches the run's name `severed` as well, and only a reset of the run lets it continue.
+
 ## What happens today
 
 These results come from a check on Aroora on 18 December 2026, at c572857. One contained run's supervisor was stopped with SIGSTOP, and `reset`, `hold` and `kill` were sent to the run one after another.

@@ -131,9 +131,10 @@ pub fn deliver(run: &Run, request: &Value, received: Duration, answer: Duration)
         if !is_received(&first) {
             return Ok(first);
         }
-        writer
-            .set_read_timeout(Some(answer))
-            .map_err(|e| (true, e.to_string()))?;
+        // macOS refuses a new timeout with EINVAL once the supervisor has
+        // replied and closed the connection; its reply is still there to
+        // read, so the error is not an answer.
+        let _ = writer.set_read_timeout(Some(answer));
         read_reply(&mut reader).map_err(|e| (true, e.to_string()))
     };
     match attempt() {

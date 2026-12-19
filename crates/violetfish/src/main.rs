@@ -970,6 +970,26 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
         for note in &outcome.notes {
             eprintln!("{}: {note}", run.name);
         }
+        // Only the supervisor knows which processes are a child's, so the
+        // other route acted on the whole run: its name is latched too, and
+        // only a reset of the run lets it continue.
+        if !covers(&target, &run.name) {
+            latch::set(
+                &paths,
+                &Latch {
+                    name: run.name.clone(),
+                    state: NameState::Severed,
+                    order: id.clone(),
+                    reason: reason.clone(),
+                    at: rfc3339(issued_ms),
+                },
+            )?;
+            eprintln!(
+                "{}: {target} is a child of this run, and only its supervisor knows which processes are the child's: the whole run was {}, and is latched as severed",
+                run.name,
+                if level == "kill" { "ended" } else { "stopped" }
+            );
+        }
         eprintln!(
             "{}: result severed, because its supervisor could not confirm it. The supervisor may still apply the order until {}; `vf killhook report {id}` will show it",
             run.name,
