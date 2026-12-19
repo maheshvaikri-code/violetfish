@@ -80,8 +80,8 @@ vf killhook reset anl://alex/coder        --reason "fixed"
 ```
 
 - The agent can write only its project folder and a private home, can read only those plus system locations and paths you allow, and gets only the environment variables you name.
-- `hold` freezes it. `kill` ends every process it started.
-- A killed or held name cannot run again until you reset it.
+- `hold` freezes it. `kill` ends every process it started. If the run's supervisor does not answer within 2 seconds, `vf` reaches the run's processes itself, reports the result as `severed`, and exits with a status of its own (6) when nothing is left running; anything it could not stop is listed as residual, with status 5. See `docs/CLI.md` for every exit status.
+- A killed or held name cannot run again until you reset it. A `reset` whose outcome is unknown changes nothing.
 - Every order produces a report: what stopped, how long it took, and anything that could not be confirmed stopped.
 - A model proxy enforces a budget per run and holds an agent that repeats the same call.
 - Decoy strings (Linux only): a request through the proxy that carries one of the operator's decoys is refused, and the run is held.

@@ -1269,7 +1269,7 @@ fn s4i_a_command_whose_record_is_refused_exits_non_zero_and_says_why() {
 
     let output = env.killhook(&["reset", &name, "--reason", "let it go"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(output.status.code(), Some(7), "{stderr}");
     assert!(stderr.contains("superseded"), "{stderr}");
     assert_eq!(env.run_status().unwrap()["state"], "held");
     let reset = env
@@ -1431,4 +1431,46 @@ fn t4_an_invalid_target_is_refused_as_invalid() {
         "does not cover this run",
     );
     assert_running(&env);
+}
+
+// ---- U: a hold arriving after a kill (D-96) ----
+
+#[test]
+fn u_a_hold_after_a_kill_is_refused_and_never_reported_held() {
+    let env = Env::new("u-hold-after-kill");
+    env.start("u-hold-after-kill", "sh", "children.sh");
+    env.wait_for_run();
+    let (alpha, alpha_pids) = env.wait_for_child("/alpha", 3);
+    let output = env.killhook(&["kill", &alpha, "--reason", "alpha misbehaved"]);
+    assert!(output.status.success(), "{output:?}");
+    wait_dead(&alpha_pids);
+
+    // vf refuses at once, and leaves the latch as it is.
+    let output = env.killhook(&["hold", &alpha, "--reason", "look at it"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("already killed"), "{stderr}");
+    let status = env.killhook(&["status", "--json"]);
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let latch = status["latches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["name"] == alpha.as_str())
+        .cloned()
+        .expect("the latch is gone");
+    assert_eq!(latch["state"], "killed", "{latch}");
+
+    // The supervisor refuses it too, sent straight to its socket.
+    let (identity, _) = sign::load_or_create_identity(&env.paths()).unwrap();
+    let hold = order(&alpha, "hold", &identity.kid, now_ms(), now_ms());
+    let reply = env.send(&json!({ "op": "order", "jws": identity.sign(&hold) }));
+    assert_refused(&env, &reply, &hold, &identity.kid, "already killed");
+    assert_eq!(reply["latched"], true, "{reply}");
+    assert_eq!(env.child_state(&alpha).as_deref(), Some("killed"));
+    assert!(
+        !env.reports().iter().any(|r| r["result"] == "held"),
+        "{:?}",
+        env.reports()
+    );
 }
