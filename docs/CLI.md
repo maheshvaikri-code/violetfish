@@ -145,7 +145,7 @@ Orders and resets are signed. A supervisor acts on one only if the signing key i
 
 Keys live under the state directory, which a contained agent cannot reach.
 
-A supervisor acts on an order or reset only if it has the members the draft defines for it and no others; `ext` is allowed, if it is an object whose member names are reversed domain names, and what it holds is ignored. It checks this after the signature, the key and its role. When it refuses a record that has passed those, it writes a `refused` entry to the audit log with the record's `id`, the signing key (`signer`) and the reason (D-90).
+A supervisor acts on an order or reset only if it has the members the draft defines for it and no others; `ext` is allowed, if it is an object whose member names are reversed domain names, and what it holds is ignored. It checks this after the signature, the key and its role, and then what the members say: the issuer type (`operator` for a reset), the target, the level (`kill` or `hold`), the stage an order requires, and the issue time (D-91). A record refused for any of these leaves no trace in the run's state. When it refuses a record that has passed those, it writes a `refused` entry to the audit log with the record's `id`, the signing key (`signer`) and the reason (D-90).
 
 ## Environment
 

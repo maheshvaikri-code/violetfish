@@ -14,7 +14,7 @@ use crate::scope::{self, FileScope};
 use crate::sign::{self, Role};
 use crate::track::{self, Mode, Tracker};
 use crate::util::{now_ms, now_rfc3339, parse_rfc3339, rfc3339};
-use killhook_proto::{covers, Level, NameState, PROTOCOL_VERSION};
+use killhook_proto::{covers, is_anl_prefix, Level, NameState, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
@@ -458,6 +458,29 @@ fn defined_members(payload: &Value, kind: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The issuer types the draft defines (Section 5), and the stages an order
+/// may require (Section 7.1).
+const ISSUER_TYPES: [&str; 5] = ["operator", "rule", "parent", "warden", "external"];
+const STAGES: [&str; 4] = ["issued", "delivered", "applied", "confirmed"];
+
+/// Refuses an issuer type the draft does not define, and a reset that an
+/// operator did not issue: only an operator may reset (Section 9).
+fn issuer_type(payload: &Value, kind: &str) -> Result<(), String> {
+    let issuer = payload["issued_by"]["type"].as_str();
+    if kind == "reset" && issuer != Some("operator") {
+        return Err(
+            "reset's issuer type must be \"operator\": only an operator may reset".to_string(),
+        );
+    }
+    if !issuer.is_some_and(|issuer| ISSUER_TYPES.contains(&issuer)) {
+        return Err(format!(
+            "{kind}'s issuer type is not one the draft defines: {}",
+            shown(issuer.unwrap_or_default())
+        ));
+    }
+    Ok(())
+}
+
 /// A name of a member of `ext`, as the schema's pattern
 /// `^[a-z0-9-]+(\.[a-z0-9-]+)+$` gives it: two or more labels of lower-case
 /// letters, digits and hyphens, joined by dots.
@@ -502,6 +525,32 @@ fn check(
     };
     if reason.trim().is_empty() {
         return Err(format!("{kind} has an empty reason"));
+    }
+    // What each member says, before anything is recorded for the record:
+    // a refused record leaves its id unused and the run's epoch as it was
+    // (D-91).
+    issuer_type(&payload, kind)?;
+    if !is_anl_prefix(target) {
+        return Err(format!(
+            "{kind} target is not a valid name or prefix: {}",
+            shown(target)
+        ));
+    }
+    if kind == "order" {
+        match text("level").and_then(Level::parse) {
+            Some(Level::Kill | Level::Hold) => {}
+            Some(_) => return Err("this level is not implemented yet".to_string()),
+            None => return Err("unknown level".to_string()),
+        }
+        if !text("require").is_some_and(|stage| STAGES.contains(&stage)) {
+            return Err(
+                "order's require is not a stage: issued, delivered, applied or confirmed"
+                    .to_string(),
+            );
+        }
+    }
+    if text("issued_at").and_then(parse_rfc3339).is_none() {
+        return Err(format!("{kind}'s issued_at is not an RFC 3339 time"));
     }
     let now = now_ms();
     let expires = text("expires_at")
@@ -577,6 +626,7 @@ fn apply_order(shared: &Shared, request: &Value) -> Value {
         Ok(order) => order,
         Err(message) => return refuse(&message),
     };
+    // The level was checked before the order was accepted (D-91).
     let level = match order.payload["level"].as_str().and_then(Level::parse) {
         Some(level @ (Level::Kill | Level::Hold)) => level,
         Some(_) => {
