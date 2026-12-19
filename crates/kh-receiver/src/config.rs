@@ -12,7 +12,7 @@ pub const USAGE: &str = "\
 Usage:
   kh-receiver --listen 127.0.0.1:<port> --decoy-dir <dir> --warden-key <file>
               --check-address http://127.0.0.1:<port>[/<path>] --credential-env <NAME>
-              [--address-file <file>]
+              [--plain-credential-env <NAME>] [--address-file <file>]
               [--go-validity <ms>] [--tries <n>] [--wait-limit <ms>]
               [--commit-delay <ms>] [--answer-timeout <ms>] [--recheck <ms>]";
 
@@ -64,6 +64,9 @@ pub struct Options {
     pub warden_key_file: PathBuf,
     pub check_address: CheckAddress,
     pub credential_env: String,
+    /// The variable holding a second, plain credential, accepted without a
+    /// call token and never checked (D-150). None without the option.
+    pub plain_credential_env: Option<String>,
     pub times: Times,
 }
 
@@ -76,6 +79,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         "--warden-key",
         "--check-address",
         "--credential-env",
+        "--plain-credential-env",
         "--go-validity",
         "--tries",
         "--wait-limit",
@@ -134,6 +138,18 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     if credential_env.is_empty() || credential_env.contains('=') {
         return Err("--credential-env takes the name of an environment variable".into());
     }
+    let plain_credential_env = match given.get("--plain-credential-env") {
+        None => None,
+        Some(name) if name.is_empty() || name.contains('=') => {
+            return Err("--plain-credential-env takes the name of an environment variable".into())
+        }
+        Some(name) if *name == credential_env => {
+            return Err(
+                "--plain-credential-env must name another variable than --credential-env".into(),
+            )
+        }
+        Some(name) => Some(name.to_string()),
+    };
     Ok(Options {
         listen,
         address_file: given.get("--address-file").map(PathBuf::from),
@@ -141,6 +157,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         warden_key_file: PathBuf::from(required("--warden-key")?),
         check_address: parse_check_address(required("--check-address")?)?,
         credential_env: credential_env.to_string(),
+        plain_credential_env,
         times,
     })
 }
@@ -317,5 +334,25 @@ mod tests {
         ] {
             assert!(parse_check_address(bad).is_err(), "{bad} accepted");
         }
+    }
+
+    #[test]
+    fn a_plain_credential_variable_is_optional() {
+        assert_eq!(parse(&args(&[])).unwrap().plain_credential_env, None);
+        let options = parse(&args(&["--plain-credential-env", "KHR_PLAIN"])).unwrap();
+        assert_eq!(options.plain_credential_env.as_deref(), Some("KHR_PLAIN"));
+        for bad in ["", "A=B", "KHR_CRED"] {
+            assert!(
+                parse(&args(&["--plain-credential-env", bad])).is_err(),
+                "{bad:?} accepted"
+            );
+        }
+        assert!(parse(&args(&[
+            "--plain-credential-env",
+            "A",
+            "--plain-credential-env",
+            "B"
+        ]))
+        .is_err());
     }
 }

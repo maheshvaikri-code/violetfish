@@ -71,6 +71,28 @@ impl Receiver {
                 ))
             }
         };
+        // The plain credential (D-150): never the registered one, so that a
+        // call made with the registered credential is always checked.
+        let plain = match &options.plain_credential_env {
+            None => None,
+            Some(variable) => match std::env::var(variable) {
+                Ok(value) if value.is_empty() => {
+                    return Err(format!("the plain credential variable {variable} is empty"))
+                }
+                Ok(value) if same_secret(value.as_bytes(), credential.as_bytes()) => {
+                    return Err(format!(
+                        "the plain credential in {variable} is the registered credential: \
+                         they must differ"
+                    ))
+                }
+                Ok(value) => Some(value),
+                Err(_) => {
+                    return Err(format!(
+                        "the plain credential variable {variable} is not set"
+                    ))
+                }
+            },
+        };
         let lines = decoy_dir(&options.decoy_dir)?.join(LINES_FILE);
         let key_file = &options.warden_key_file;
         let key = std::fs::read_to_string(key_file)
@@ -91,6 +113,7 @@ impl Receiver {
             shared: Arc::new(Shared {
                 key,
                 credential,
+                plain,
                 check: options.check_address,
                 times: options.times,
                 lines,
@@ -121,6 +144,14 @@ impl Receiver {
     }
 }
 
+/// What a request was admitted as.
+enum Admitted {
+    /// A call under the commit check, with its verified token.
+    Call(CallToken),
+    /// A call made with the plain credential (D-150).
+    Plain,
+}
+
 /// How a call ended, as recorded for retries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Finish {
@@ -140,6 +171,9 @@ struct Seen {
 struct Shared {
     key: WardenKey,
     credential: String,
+    /// A second credential, accepted without a call token and never
+    /// checked (D-150).
+    plain: Option<String>,
     check: CheckAddress,
     times: Times,
     lines: PathBuf,
@@ -198,7 +232,8 @@ impl Shared {
             Err(ReadError::TooLarge) => return refuse(&mut stream, 413, "the body is too large"),
         };
         match self.admit(&request) {
-            Ok(token) => self.carry_out(stream, &request, token),
+            Ok(Admitted::Call(token)) => self.carry_out(stream, &request, token),
+            Ok(Admitted::Plain) => self.append_plain(stream, &request),
             Err((status, message)) => {
                 log(&format!("refused a call: {message}"));
                 refuse(&mut stream, status, &message);
@@ -206,28 +241,33 @@ impl Shared {
         }
     }
 
-    /// Admits a call: the credential, the action, and a call token that
-    /// verifies under the registered key (draft Section 8.7).
-    fn admit(&self, request: &Request) -> Result<CallToken, (u16, String)> {
+    /// Admits a call: the credential, the action, and, for the registered
+    /// credential, a call token that verifies under the registered key
+    /// (draft Section 8.7). The plain credential needs no token (D-150).
+    fn admit(&self, request: &Request) -> Result<Admitted, (u16, String)> {
         let authorization = request.header("authorization").map_err(|e| (401, e))?;
         let credential = authorization
             .and_then(|value| value.split_once(' '))
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
             .map(|(_, credential)| credential.trim());
-        match credential {
-            Some(c) if same_secret(c.as_bytes(), self.credential.as_bytes()) => {}
-            _ => {
-                return Err((
-                    401,
-                    "the call does not carry this receiver's credential".into(),
-                ))
-            }
+        let is =
+            |secret: &str| credential.is_some_and(|c| same_secret(c.as_bytes(), secret.as_bytes()));
+        let plain = self.plain.as_deref().is_some_and(is);
+        if !plain && !is(&self.credential) {
+            return Err((
+                401,
+                "the call does not carry this receiver's credential".into(),
+            ));
         }
         if request.path() != "/append" {
             return Err((404, "the only action is POST /append".into()));
         }
         if request.method != "POST" {
             return Err((405, "the only action is POST /append".into()));
+        }
+        if plain {
+            // Not a call under the commit check: any token is not read.
+            return Ok(Admitted::Plain);
         }
         let token = request
             .header(CALL_TOKEN_HEADER)
@@ -236,7 +276,7 @@ impl Shared {
         let token = wire::verify_call_token(token, &self.key)
             .map_err(|e| (403, format!("the call token does not verify: {e}")))?;
         match token.class {
-            Class::Pending | Class::Final => Ok(token),
+            Class::Pending | Class::Final => Ok(Admitted::Call(token)),
             Class::Leased | Class::Compensable => {
                 Err((501, "only pending and final calls are implemented".into()))
             }
@@ -415,21 +455,43 @@ impl Shared {
     /// Appends `body` as a line if `valid_until` has not passed; None if it
     /// has. After a go, a failed write is indeterminate, never aborted
     /// (draft Section 8.6).
+    /// Appends `body` to the lines file as one line. The caller holds
+    /// `self.append`.
+    fn write_line(&self, body: &[u8]) -> std::io::Result<()> {
+        let mut line = body.to_vec();
+        if !line.ends_with(b"\n") {
+            line.push(b'\n');
+        }
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.lines)
+            .and_then(|mut file| file.write_all(&line))
+    }
+
+    /// A call made with the plain credential (D-150): appended at once,
+    /// with no check and no outcome, and no retry detection, since it has
+    /// no call identifier.
+    fn append_plain(&self, mut stream: TcpStream, request: &Request) {
+        let written = {
+            let _whole_lines = lock(&self.append);
+            self.write_line(&request.body)
+        };
+        match written {
+            Ok(()) => respond(&mut stream, 200, &json!({"result": "appended"})),
+            Err(e) => {
+                log(&format!("a plain call's append failed: {e}"));
+                refuse(&mut stream, 500, "the append failed");
+            }
+        }
+    }
+
     fn append_within(&self, body: &[u8], valid_until: Instant) -> Option<Finish> {
         let _whole_lines = lock(&self.append);
         if Instant::now() >= valid_until {
             return None;
         }
-        let mut line = body.to_vec();
-        if !line.ends_with(b"\n") {
-            line.push(b'\n');
-        }
-        let written = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.lines)
-            .and_then(|mut file| file.write_all(&line));
-        Some(match written {
+        Some(match self.write_line(body) {
             Ok(()) => Finish::Committed,
             Err(e) => {
                 log(&format!("the append failed after a go: {e}"));

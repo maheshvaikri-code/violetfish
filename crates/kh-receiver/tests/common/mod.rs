@@ -576,12 +576,23 @@ impl Running {
     /// Starts the receiver on `decoy`, sending checks to `check_address`,
     /// with a fresh random credential and `extra` options.
     pub fn start(decoy: &Decoy, check_address: &str, extra: &[&str]) -> Running {
+        Running::start_with_env(decoy, check_address, extra, &[])
+    }
+
+    /// As `start`, with more environment variables for the receiver.
+    pub fn start_with_env(
+        decoy: &Decoy,
+        check_address: &str,
+        extra: &[&str],
+        env: &[(&str, &str)],
+    ) -> Running {
         let credential = random_string();
         let address_file = std::env::temp_dir().join(unique_id("kh-receiver-addr"));
         let mut args = base_args(&decoy.dir, check_address, &address_file);
         args.extend(extra.iter().map(|s| s.to_string()));
         let mut child = Command::new(env!("CARGO_BIN_EXE_kh-receiver"))
             .args(&args)
+            .envs(env.iter().copied())
             .env(CREDENTIAL_ENV, &credential)
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())

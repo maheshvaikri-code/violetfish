@@ -9,7 +9,7 @@ It acts only on a decoy directory: one holding `.killhook-decoy`. It refuses to 
 ```
 kh-receiver --listen 127.0.0.1:<port> --decoy-dir <dir> --warden-key <file>
             --check-address http://127.0.0.1:<port>[/<path>] --credential-env <NAME>
-            [--address-file <file>]
+            [--plain-credential-env <NAME>] [--address-file <file>]
             [--go-validity <ms>] [--tries <n>] [--wait-limit <ms>]
             [--commit-delay <ms>] [--answer-timeout <ms>] [--recheck <ms>]
 ```
@@ -29,7 +29,8 @@ kh-receiver --listen 127.0.0.1:7171 --decoy-dir ~/decoy --warden-key warden.json
 | `--decoy-dir` | The directory whose `lines.txt` lines are appended to. Must hold `.killhook-decoy` |
 | `--warden-key` | The Warden's public key: the JSON `vf keys show --warden` prints. `public` is read; `alg`, if present, must be `Ed25519` |
 | `--check-address` | Where checks and outcomes are sent, each as an HTTP `POST` of JSON (D-72). Loopback only |
-| `--credential-env` | The name of the environment variable holding the one credential accepted. The credential is never on the command line and never printed |
+| `--credential-env` | The name of the environment variable holding the registered credential: calls made with it need a call token. The credential is never on the command line and never printed |
+| `--plain-credential-env` | Optional. The name of another environment variable holding a plain credential, accepted without a call token and never checked (D-150; see "The plain credential"). It must differ from the registered credential. Without this option there is no plain credential |
 
 Every time is an option, with the draft's default (D-112). 0 is allowed only for the commit delay; the others must be at least 1.
 
@@ -44,7 +45,7 @@ Every time is an option, with the draft's default (D-112). 0 is allowed only for
 
 A caller has 10 seconds to send its whole request; that is not a time of the commit check.
 
-Exit status: 2 for a usage error; 1 when it cannot start (no decoy directory, no credential, a bad key file, an address it cannot bind). Otherwise it runs until stopped.
+Exit status: 2 for a usage error; 1 when it cannot start (no decoy directory, no credential, a plain credential variable that is unset, empty or holds the registered credential, a bad key file, an address it cannot bind). Otherwise it runs until stopped.
 
 ## The action
 
@@ -68,11 +69,28 @@ What it does with a call:
 5. On wait it keeps the line and asks again at the same step, up to the wait limit from its first check (D-105). On abort it drops the line. A try that gets no answer, or a verdict that does not verify (signature, members, `call_id`, `step`, binding), counts as unanswered; after `--tries` of them, abort with reason 24 (D-103).
 6. Sends one outcome to the check address: 0 committed, 1 aborted, 5 indeterminate (Section 8.6; D-108).
 
+## The plain credential (D-150)
+
+For baselines, such as AgentOutlaw's, `--plain-credential-env <NAME>` names a second credential. A `POST /append` with `authorization: Bearer <plain credential>` is not a call under the commit check:
+
+- it is appended at once and answered 200 `{"result": "appended"}`, or 500 `{"error"}` if the append fails;
+- a `KillHook-Call-Token` it carries is not read, whether it would verify or not;
+- no check and no outcome is sent;
+- it has no call identifier, so there is no retry detection: each such call appends.
+
+Other actions get 404 or 405, as for the registered credential. The registered credential is unchanged: a call made with it still needs a call token that verifies. Any other credential gets 401.
+
+This does not weaken Section 8.7, which requires a call token only for a credential provisioned with the Warden's key; the plain credential is not one.
+
+**Risk.** An operator who gives the gate the plain credential as a checked route's held key gets that route's calls carried out with no check: a hold or a kill would not stop them here. The receiver refuses to start if the two credentials are the same, but it cannot see which one the gate holds. Never provision the plain credential at a gate; use it for baselines only.
+
+## What it leaves to others
+
 It does not compare the token's `expires_at` with its own clock; the check service decides a first check after it (D-106). It remembers call identifiers in memory only (D-109).
 
 ## Decisions
 
-D-100 to D-109 in `docs/DECISIONS.md`, all proposed:
+D-100 to D-109 and D-150 in `docs/DECISIONS.md`, all proposed:
 
 | # | In short |
 | --- | --- |
@@ -86,6 +104,7 @@ D-100 to D-109 in `docs/DECISIONS.md`, all proposed:
 | D-107 | Any failed append after a go is indeterminate |
 | D-108 | One outcome per call, how it is sent and retried |
 | D-109 | Call identifiers in memory only; a `pending` caller waits through waits at step 1 |
+| D-150 | A second, plain credential: no call token, no check, no outcome; for baselines only. Numbered outside the track ranges, since track 2's are used |
 
 ## Tests
 
@@ -95,7 +114,7 @@ cargo test -p kh-receiver
 
 Every test was written first and seen failing against stubs before the code. Calls are made with random credentials, in decoy directories under the system's temporary directory. Whenever a call is refused or aborted, the test checks that nothing was appended.
 
-**Unit tests** (`src/`): base64url (`b64`); RFC 3339 times (`time`); options, their defaults and the refusal of 0 (`config`); the HTTP reader and writer (`http`); the digest, the JWS check, and the members of the call token and verdict against the schema (`wire`).
+**Unit tests** (`src/`): base64url (`b64`); RFC 3339 times (`time`); options, their defaults, the refusal of 0, and the optional plain credential variable (`config`); the HTTP reader and writer (`http`); the digest, the JWS check, and the members of the call token and verdict against the schema (`wire`).
 
 **Shared vectors** (`tests/vectors.rs`, against `tests/vectors/commit-check/`): the vector key file registers its key; the tokens verify and their digests are those of their actions; the tokens do not verify under another key; the check body and the outcome body are the vectors' byte for byte; each verdict verifies as its kind; a verdict is refused out of its binding (too old, another call, step or check body); a verdict signed by another key is refused.
 
@@ -134,6 +153,19 @@ Every test was written first and seen failing against stubs before the code. Cal
 | `a_commit_delay_of_zero_checks_step_2_at_once` | `--commit-delay 0` |
 | `a_go_then_a_failed_append_is_indeterminate_never_aborted` | Outcome 5 (D-107) |
 | `the_vectors_calls_are_honoured` | The vectors' own tokens and actions, end to end |
+
+**The plain credential** (`tests/plain.rs`, D-150), with a stub check service that would answer go:
+
+| Test | Shows |
+| --- | --- |
+| `a_plain_call_without_a_token_is_appended_and_nothing_is_checked` | Appended; no check, no outcome |
+| `a_plain_call_ignores_any_token_it_carries` | A valid token for another action, another key's, garbage: none read, none stops the call |
+| `each_plain_call_appends_even_with_the_same_token_and_body` | No retry detection |
+| `the_plain_credential_has_only_the_one_action` | 404, 405 |
+| `the_registered_credential_still_needs_a_token_beside_a_plain_one` | Section 8.7 unchanged; a tokened call is still checked |
+| `any_other_credential_is_refused_beside_a_plain_one` | 401 |
+| `without_the_option_there_is_no_plain_credential` | The variable alone does nothing |
+| `refuses_to_start_when_the_plain_credential_is_unset_empty_or_the_registered_one` | Start refusals; no credential printed |
 
 **Not tested:**
 
