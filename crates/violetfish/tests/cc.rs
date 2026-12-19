@@ -5,14 +5,29 @@
 
 mod common;
 
+use killhook_proto::NameState;
+use killhookd::latch::{self, Latch};
+use killhookd::paths::Paths;
+use killhookd::sign::Identity;
+use killhookd::util::{now_ms, rfc3339};
+use killhookd::warden;
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+const NAME: &str = "anl://tester/agent/r-1";
 
 struct Env {
     root: PathBuf,
+    services: RefCell<Vec<Child>>,
 }
 
 impl Env {
@@ -20,7 +35,16 @@ impl Env {
         let root = std::env::temp_dir().join(format!("vf-cc-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        Env { root }
+        Env {
+            root,
+            services: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn paths(&self) -> Paths {
+        let paths = Paths::from_dirs(&self.state(), &self.root.join("sock"));
+        paths.ensure().unwrap();
+        paths
     }
 
     fn state(&self) -> PathBuf {
@@ -62,6 +86,10 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        for mut service in self.services.borrow_mut().drain(..) {
+            let _ = service.kill();
+            let _ = service.wait();
+        }
         common::check_records(&self.root);
         let _ = fs::remove_dir_all(&self.root);
     }
@@ -113,7 +141,7 @@ fn text(output: &Output) -> String {
     )
 }
 
-/// D-100: a name's released calls, each with its class, when it was
+/// D-111: a name's released calls, each with its class, when it was
 /// released, its last verdict and its outcome, read from the audit log.
 #[test]
 fn calls_lists_each_released_call_with_its_last_verdict_and_outcome() {
@@ -197,5 +225,530 @@ fn calls_with_nothing_released_says_so() {
     assert_eq!(
         env.killhook(&["calls", "not a name"]).status.code(),
         Some(2)
+    );
+}
+
+// ---- The check service (part 3) ----
+
+/// A running check service, and the address it wrote.
+struct Service {
+    address: String,
+}
+
+impl Env {
+    /// Starts `vf killhook check-service` on a port the system chooses, and
+    /// waits for the address it writes.
+    fn check_service(&self) -> Service {
+        let file = self.state().join("warden/check-address");
+        let _ = fs::remove_file(&file);
+        let child = self
+            .vf()
+            .args(["killhook", "check-service", "--listen", "127.0.0.1:0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.services.borrow_mut().push(child);
+        let address = wait_until("the check address", || {
+            fs::read_to_string(&file)
+                .ok()
+                .filter(|text| !text.is_empty())
+        });
+        Service {
+            address: address.trim().to_string(),
+        }
+    }
+
+    fn stop_services(&self) {
+        for mut service in self.services.borrow_mut().drain(..) {
+            let _ = service.kill();
+            let _ = service.wait();
+        }
+    }
+
+    fn warden(&self) -> Identity {
+        warden::load_or_create(&self.paths()).unwrap()
+    }
+
+    /// A call token as the gate makes it, and its release record in the log.
+    fn release(&self, id: &str, name: &str, expires_ms: u64) -> String {
+        let token = json!({
+            "type": "call", "v": "0.1", "id": id, "name": name,
+            "digest": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU", "class": "pending",
+            "expires_at": rfc3339(expires_ms),
+        });
+        self.log(&[json!({
+            "type": "call_released", "call_id": id, "name": name, "class": "pending",
+            "digest": token["digest"], "at": rfc3339(now_ms()),
+        })]);
+        self.warden().sign(&token)
+    }
+
+    fn latch(&self, name: &str, state: NameState) {
+        latch::set(
+            &self.paths(),
+            &Latch {
+                name: name.to_string(),
+                state,
+                order: "o-test".to_string(),
+                reason: "test".to_string(),
+                at: rfc3339(now_ms()),
+            },
+        )
+        .unwrap();
+    }
+
+    fn entries(&self, kind: &str) -> Vec<Value> {
+        fs::read_to_string(self.state().join("audit.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|entry| entry["type"] == kind)
+            .collect()
+    }
+}
+
+impl Service {
+    /// Sends one request; returns the status code and the body.
+    fn send(&self, method: &str, path: &str, body: &str) -> (u16, String) {
+        let host = self
+            .address
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let mut stream = TcpStream::connect(host).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        let status = first.split(' ').nth(1).unwrap_or("0").parse().unwrap_or(0);
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        let body = rest.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        (status, body.to_string())
+    }
+
+    /// Sends a check; returns the status, and the verdict's payload if the
+    /// answer is one that verifies under the Warden's key.
+    fn check(&self, env: &Env, token: &str, step: u64) -> (u16, Option<Value>, String) {
+        let body = json!({ "type": "check", "v": "0.1", "call": token, "step": step }).to_string();
+        let (status, answer) = self.send("POST", "/", &body);
+        let verdict = warden::verify(&env.warden().public_b64(), answer.trim()).ok();
+        (status, verdict, body)
+    }
+}
+
+fn wait_until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+/// A kill order as `vf` logs it, valid against the schema.
+fn kill_order(id: &str, target: &str) -> Value {
+    let now = now_ms();
+    json!({
+        "type": "order", "v": "0.1", "id": id, "target": target, "level": "kill",
+        "reason": "test", "issued_by": { "type": "operator", "id": "k-0123456789abcdef" },
+        "issued_at": rfc3339(now), "expires_at": rfc3339(now + 300_000), "epoch": now,
+        "require": "confirmed",
+    })
+}
+
+fn later() -> u64 {
+    now_ms() + 30_000
+}
+
+fn b64url_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    killhookd::sign::b64url_encode(&Sha256::digest(bytes))
+}
+
+/// No latch and no kill: go, signed by the Warden, echoing the step, bound
+/// to the check it answers (D-74), and written to the log.
+#[test]
+fn check_service_answers_go_signed_and_bound_to_the_check() {
+    let env = Env::new("go");
+    let service = env.check_service();
+    assert!(
+        service.address.starts_with("http://127.0.0.1:"),
+        "{}",
+        service.address
+    );
+    let token = env.release("c-go", NAME, later());
+    let (status, verdict, body) = service.check(&env, &token, 3);
+    assert_eq!(status, 200);
+    let verdict = verdict.expect("a verdict signed by the Warden");
+    assert_eq!(verdict["type"], "verdict");
+    assert_eq!(verdict["v"], "0.1");
+    assert_eq!(verdict["call_id"], "c-go");
+    assert_eq!(verdict["step"], 3);
+    assert_eq!(verdict["verdict"], 0);
+    assert!(verdict.get("reason").is_none(), "{verdict}");
+    let binding = &verdict["ext"]["dev.violetfish.check-binding"];
+    assert_eq!(binding["check_sha256"], b64url_sha256(body.as_bytes()));
+    assert!(binding["issued_at"].is_string(), "{verdict}");
+    let problems = common::problems_as("verdict", &verdict);
+    assert!(problems.is_empty(), "{verdict}: {problems:?}");
+    let checked = env.entries("call_checked");
+    assert_eq!(checked.len(), 1, "{checked:?}");
+    assert_eq!(checked[0]["call_id"], "c-go");
+    assert_eq!(checked[0]["step"], 3);
+    assert_eq!(checked[0]["verdict"], 0);
+}
+
+/// Rule 3: a held name gets wait; rule 1: a killed or severed one gets abort
+/// with reason 20, also through a prefix latched above it.
+#[test]
+fn check_service_answers_wait_when_held_and_abort_20_when_killed() {
+    let env = Env::new("latched");
+    let service = env.check_service();
+    let held = env.release("c-held", NAME, later());
+    env.latch(NAME, NameState::Held);
+    let (_, verdict, _) = service.check(&env, &held, 1);
+    assert_eq!(verdict.unwrap()["verdict"], 1);
+
+    for (id, state) in [
+        ("c-killed", NameState::Killed),
+        ("c-severed", NameState::Severed),
+    ] {
+        let token = env.release(id, NAME, later());
+        env.latch("anl://tester/agent", state);
+        let (_, verdict, _) = service.check(&env, &token, 1);
+        let verdict = verdict.unwrap();
+        assert_eq!(
+            (verdict["verdict"].clone(), verdict["reason"].clone()),
+            (json!(2), json!(20)),
+            "{verdict}"
+        );
+        let problems = common::problems_as("verdict", &verdict);
+        assert!(problems.is_empty(), "{verdict}: {problems:?}");
+    }
+}
+
+/// D-86: a call released before a kill of its name is aborted with reason
+/// 20 even after a reset removed the latch; a call released after it is not.
+#[test]
+fn check_service_aborts_a_call_released_before_a_kill_even_after_a_reset() {
+    let env = Env::new("killreset");
+    let service = env.check_service();
+    let before = env.release("c-before", NAME, later());
+    // The kill, as `vf` logs it; the reset has removed the latch, so none.
+    env.log(&[kill_order("o-kill", "anl://tester/agent")]);
+    let after = env.release("c-after", NAME, later());
+    let (_, verdict, _) = service.check(&env, &before, 1);
+    let verdict = verdict.unwrap();
+    assert_eq!(
+        (verdict["verdict"].clone(), verdict["reason"].clone()),
+        (json!(2), json!(20))
+    );
+    let (_, verdict, _) = service.check(&env, &after, 1);
+    assert_eq!(verdict.unwrap()["verdict"], 0);
+}
+
+/// Rule 2: a first check after `expires_at` is aborted with reason 21, also
+/// when the name is held; once a call has had a verdict, its expiry no
+/// longer applies.
+#[test]
+fn check_service_aborts_a_first_check_after_expiry_with_21() {
+    let env = Env::new("expiry");
+    let service = env.check_service();
+    let expired = env.release("c-expired", NAME, now_ms() - 1);
+    let (_, verdict, _) = service.check(&env, &expired, 1);
+    let verdict = verdict.unwrap();
+    assert_eq!(
+        (verdict["verdict"].clone(), verdict["reason"].clone()),
+        (json!(2), json!(21))
+    );
+
+    let held = env.release("c-held-expired", "anl://tester/other/r-2", now_ms() - 1);
+    env.latch("anl://tester/other/r-2", NameState::Held);
+    let (_, verdict, _) = service.check(&env, &held, 1);
+    let verdict = verdict.unwrap();
+    assert_eq!(
+        (verdict["verdict"].clone(), verdict["reason"].clone()),
+        (json!(2), json!(21)),
+        "abort, not wait"
+    );
+
+    let soon = env.release("c-soon", NAME, now_ms() + 300);
+    let (_, verdict, _) = service.check(&env, &soon, 1);
+    assert_eq!(verdict.unwrap()["verdict"], 0);
+    sleep(Duration::from_millis(400));
+    let (_, verdict, _) = service.check(&env, &soon, 2);
+    let verdict = verdict.unwrap();
+    assert_eq!(
+        (verdict["verdict"].clone(), verdict["step"].clone()),
+        (json!(0), json!(2)),
+        "not a first check"
+    );
+}
+
+/// A token that does not verify gets 400 and no verdict; a verified token
+/// with no release record gets 500 and no verdict, and is logged; a check
+/// that is not one gets 400.
+#[test]
+fn check_service_gives_no_verdict_for_a_token_it_cannot_trust() {
+    let env = Env::new("untrusted");
+    let service = env.check_service();
+    let mut token = json!({
+        "type": "call", "v": "0.1", "id": "c-other", "name": NAME, "digest": "d",
+        "class": "pending", "expires_at": rfc3339(later()),
+    });
+    let other = Identity::generate().unwrap().sign(&token);
+    let (status, verdict, _) = service.check(&env, &other, 1);
+    assert_eq!((status, verdict), (400, None));
+
+    token["id"] = json!("c-unreleased");
+    let unreleased = env.warden().sign(&token);
+    let (status, verdict, _) = service.check(&env, &unreleased, 1);
+    assert_eq!((status, verdict), (500, None));
+    let logged = env.entries("check_failed");
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0]["call_id"], "c-unreleased");
+
+    let released = env.release("c-ok", NAME, later());
+    for body in [
+        "not json".to_string(),
+        json!({ "type": "outcome", "v": "0.1", "call": released, "step": 1 }).to_string(),
+        json!({ "type": "check", "v": "0.1", "call": released, "step": 0 }).to_string(),
+        json!({ "type": "check", "v": "9.9", "call": released, "step": 1 }).to_string(),
+        json!({ "type": "check", "v": "0.1", "call": released }).to_string(),
+    ] {
+        let (status, _) = service.send("POST", "/", &body);
+        assert_eq!(status, 400, "{body}");
+    }
+    assert!(env.entries("call_checked").is_empty());
+    assert_eq!(service.send("GET", "/nothing", "").0, 404);
+}
+
+/// §8.6: an outcome is written to the log with its call identifier, and
+/// `vf killhook calls` shows it; a call with none is "unknown".
+#[test]
+fn check_service_records_outcomes() {
+    let env = Env::new("outcome");
+    let service = env.check_service();
+    let token = env.release("c-done", NAME, later());
+    env.release("c-silent", NAME, later());
+    let at = rfc3339(now_ms());
+    let body = json!({ "type": "outcome", "v": "0.1", "call": token, "outcome": 0, "at": at });
+    let problems = common::problems_as("outcome", &body);
+    assert!(problems.is_empty(), "{problems:?}");
+    let (status, answer) = service.send("POST", "/", &body.to_string());
+    assert_eq!((status, answer.as_str()), (204, ""));
+    let logged = env.entries("call_outcome");
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(
+        (
+            logged[0]["call_id"].clone(),
+            logged[0]["outcome"].clone(),
+            logged[0]["at"].clone()
+        ),
+        (json!("c-done"), json!(0), json!(at))
+    );
+
+    let listing: Value =
+        serde_json::from_slice(&env.killhook(&["calls", NAME, "--json"]).stdout).unwrap();
+    assert_eq!(listing["calls"][0]["outcome"], 0, "{listing}");
+    assert_eq!(listing["calls"][1]["outcome"], "unknown", "{listing}");
+
+    let bad = json!({ "type": "outcome", "v": "0.1", "call": token, "outcome": 9, "at": at });
+    assert_eq!(service.send("POST", "/", &bad.to_string()).0, 400);
+}
+
+/// D-110: records other processes append between checks are seen at the
+/// next check; and after a restart the index and the log agree: `GET
+/// /calls` (the index) equals `vf killhook calls --json` (the log), a call
+/// checked before is not a first check after, and a call released before a
+/// kill is still aborted with reason 20.
+#[test]
+fn check_service_index_follows_the_log_and_agrees_with_it_after_a_restart() {
+    let env = Env::new("restart");
+    let service = env.check_service();
+    let early = env.release("c-early", NAME, now_ms() + 300);
+    let (_, verdict, _) = service.check(&env, &early, 1);
+    assert_eq!(verdict.unwrap()["verdict"], 0);
+    let doomed = env.release("c-doomed", "anl://tester/doomed/r-3", later());
+    let (_, verdict, _) = service.check(&env, &doomed, 1);
+    assert_eq!(verdict.unwrap()["verdict"], 0);
+    // Appended by another process: the next check sees it.
+    env.log(&[kill_order("o-k", "anl://tester/doomed")]);
+    let (_, verdict, _) = service.check(&env, &doomed, 2);
+    assert_eq!(verdict.unwrap()["reason"], 20);
+    let outcome = json!({ "type": "outcome", "v": "0.1", "call": doomed, "outcome": 1,
+                          "at": rfc3339(now_ms()) });
+    assert_eq!(service.send("POST", "/", &outcome.to_string()).0, 204);
+
+    let from_index = |service: &Service| -> Value {
+        let (status, body) = service.send("GET", "/calls?target=anl://tester", "");
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let from_log = || -> Value {
+        serde_json::from_slice(&env.killhook(&["calls", "anl://tester", "--json"]).stdout).unwrap()
+    };
+    assert_eq!(from_index(&service), from_log());
+
+    env.stop_services();
+    sleep(Duration::from_millis(400));
+    let service = env.check_service();
+    assert_eq!(from_index(&service), from_log());
+    // c-early's token has expired, but it was checked before the restart.
+    let (_, verdict, _) = service.check(&env, &early, 2);
+    assert_eq!(
+        verdict.unwrap()["verdict"],
+        0,
+        "not a first check after the restart"
+    );
+    let (_, verdict, _) = service.check(&env, &doomed, 3);
+    assert_eq!(verdict.unwrap()["reason"], 20);
+    assert_eq!(from_index(&service), from_log());
+}
+
+/// One check service per machine: a second is refused while the first runs.
+#[test]
+fn check_service_refuses_to_start_twice() {
+    let env = Env::new("twice");
+    let _service = env.check_service();
+    let second = env
+        .vf()
+        .args(["killhook", "check-service", "--listen", "127.0.0.1:0"])
+        .output()
+        .unwrap();
+    assert_eq!(second.status.code(), Some(1), "{}", text(&second));
+    assert!(
+        text(&second).contains("already running"),
+        "{}",
+        text(&second)
+    );
+    for listen in ["0.0.0.0:0", "localhost", ""] {
+        let refused = env
+            .vf()
+            .args(["killhook", "check-service", "--listen", listen])
+            .output()
+            .unwrap();
+        assert_eq!(
+            refused.status.code(),
+            Some(2),
+            "{listen}: {}",
+            text(&refused)
+        );
+    }
+}
+
+// ---- The shared test vectors ----
+
+fn vector(file: &str) -> Value {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/vectors/commit-check")
+        .join(file);
+    serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
+}
+
+/// The vectors both the check service and `kh-receiver` are tested against
+/// are valid against the upstream schema, verify under the test key, and
+/// hold the digest (D-73) and binding (D-74) the design gives.
+#[test]
+fn the_shared_vectors_are_valid_and_consistent() {
+    let key = vector("warden-test-key.json");
+    let public = key["public"].as_str().unwrap();
+    let check = vector("check.json");
+    let check_body = check["body"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(check_body).unwrap(),
+        check["record"]
+    );
+    let schema = |kind: &str, value: &Value| {
+        let problems = common::problems_as(kind, value);
+        assert!(problems.is_empty(), "{kind} {value}: {problems:?}");
+    };
+    schema("check", &check["record"]);
+    for file in ["call-token-pending.json", "call-token-final.json"] {
+        let token = vector(file);
+        assert_eq!(
+            warden::verify(public, token["jws"].as_str().unwrap()).unwrap(),
+            token["payload"]
+        );
+        schema("callToken", &token["payload"]);
+        let action = &token["action"];
+        let bytes = format!(
+            "{}\n{}\n{}",
+            action["method"].as_str().unwrap(),
+            action["target"].as_str().unwrap(),
+            action["body"].as_str().unwrap()
+        );
+        assert_eq!(
+            token["payload"]["digest"],
+            b64url_sha256(bytes.as_bytes()),
+            "{file}"
+        );
+    }
+    assert_eq!(
+        check["record"]["call"],
+        vector("call-token-pending.json")["jws"]
+    );
+    for (file, kind) in [
+        ("verdict-go.json", 0),
+        ("verdict-wait.json", 1),
+        ("verdict-abort-20.json", 2),
+    ] {
+        let verdict = vector(file);
+        assert_eq!(
+            warden::verify(public, verdict["jws"].as_str().unwrap()).unwrap(),
+            verdict["payload"]
+        );
+        schema("verdict", &verdict["payload"]);
+        assert_eq!(verdict["payload"]["verdict"], kind);
+        assert_eq!(
+            verdict["payload"]["ext"]["dev.violetfish.check-binding"]["check_sha256"],
+            b64url_sha256(check_body.as_bytes()),
+            "{file}"
+        );
+    }
+    let outcome = vector("outcome.json");
+    schema("outcome", &outcome["record"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(outcome["body"].as_str().unwrap()).unwrap(),
+        outcome["record"]
+    );
+}
+
+/// The check service's verdicts have the vectors' members, so what
+/// `kh-receiver` is tested against is what it will be given.
+#[test]
+fn check_service_verdicts_have_the_vectors_members() {
+    let env = Env::new("vector-members");
+    let service = env.check_service();
+    let members = |value: &Value| -> Vec<String> {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    let go = env.release("c-members", NAME, later());
+    let (_, verdict, _) = service.check(&env, &go, 1);
+    let verdict = verdict.unwrap();
+    let expected = vector("verdict-go.json")["payload"].clone();
+    assert_eq!(members(&verdict), members(&expected));
+    assert_eq!(
+        members(&verdict["ext"]["dev.violetfish.check-binding"]),
+        members(&expected["ext"]["dev.violetfish.check-binding"])
+    );
+    env.latch(NAME, NameState::Killed);
+    let abort = env.release("c-members-abort", NAME, later());
+    let (_, verdict, _) = service.check(&env, &abort, 1);
+    assert_eq!(
+        members(&verdict.unwrap()),
+        members(&vector("verdict-abort-20.json")["payload"])
     );
 }

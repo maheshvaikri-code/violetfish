@@ -81,6 +81,7 @@ Usage:
   violetfish killhook reset  <name or prefix> --reason <text>
   violetfish killhook report [--json]
   violetfish killhook calls  <name or prefix> [--json]
+  violetfish killhook check-service --listen 127.0.0.1:<port>
   violetfish keys init | show [--warden] | list
   violetfish keys enrol <file> --role stop|reset [--role ...]
   violetfish keys revoke <kid>
@@ -1292,6 +1293,26 @@ fn calls(args: &[String]) -> Result<u8, Failure> {
     Ok(0)
 }
 
+/// Runs the commit check's check address until stopped (D-78, D-110).
+fn check_service(args: &[String]) -> Result<u8, Failure> {
+    let listen = match args {
+        [option, address] if option == "--listen" => address,
+        _ => return Err(usage("`check-service` takes --listen 127.0.0.1:<port>")),
+    };
+    let listen: std::net::SocketAddr = listen
+        .parse()
+        .map_err(|_| usage(format!("`{listen}` is not an address and port")))?;
+    if !listen.ip().is_loopback() {
+        return Err(usage(format!(
+            "`{listen}` is not a loopback address: the check service listens on loopback only"
+        )));
+    }
+    let paths = Paths::resolve()?;
+    paths.ensure()?;
+    killhookd::check::serve(&paths, listen)?;
+    Ok(0)
+}
+
 /// The name §8.5 gives a reason for abort.
 fn reason_name(reason: u8) -> &'static str {
     match reason {
@@ -1525,6 +1546,7 @@ fn killhook(args: &[String]) -> Result<u8, Failure> {
         "reset" => reset(rest),
         "report" => report(rest),
         "calls" => calls(rest),
+        "check-service" => check_service(rest),
         other => Err(usage(format!("unknown operation `{other}`"))),
     }
 }
