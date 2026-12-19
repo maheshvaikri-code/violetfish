@@ -13,6 +13,8 @@
 //! (D-54). An agent that does not use the base-URL variables is not metered.
 
 use crate::decoy::Decoys;
+use crate::paths::Paths;
+use crate::sign::Identity;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
@@ -184,17 +186,93 @@ impl std::fmt::Debug for HeldKey {
 /// The value to send upstream for one request header: the held key where
 /// the agent sent its placeholder in the header its provider reads the key
 /// from, otherwise the header as the agent wrote it.
+/// On a route that is not checked. Kept for the unit tests written for it.
+#[cfg(test)]
 fn held_value<'a>(held: &'a [HeldKey], route: &str, name: &str, value: &'a str) -> Cow<'a, str> {
+    held_value_on(held, route, false, name, value)
+}
+
+/// `held_value`, also on a checked route of the commit check's gate.
+fn held_value_on<'a>(
+    held: &'a [HeldKey],
+    route: &str,
+    checked: bool,
+    name: &str,
+    value: &'a str,
+) -> Cow<'a, str> {
     let find = |token: &str| held.iter().find(|h| h.placeholder == token);
     let replaced = match (route, name) {
         ("anthropic", "x-api-key") => find(value).map(|h| Cow::Borrowed(h.key.as_str())),
-        ("openai", "authorization") => value
+        // A checked route's receiving system takes its credential where the
+        // gate puts a held key, as a bearer token (part 1).
+        (_, "authorization") if route == "openai" || checked => value
             .strip_prefix("Bearer ")
             .and_then(find)
             .map(|h| Cow::Owned(format!("Bearer {}", h.key))),
         _ => None,
     };
     replaced.unwrap_or(Cow::Borrowed(value))
+}
+
+/// An action class the gate releases calls of (draft §8.3, D-79).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Pending,
+    Final,
+}
+
+impl Class {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Class::Pending => "pending",
+            Class::Final => "final",
+        }
+    }
+}
+
+/// Parses `<route>=<class>` for `--check`. Only `pending` and `final` are
+/// built; `leased` and `compensable` are refused (D-79), and so are the two
+/// providers' routes, which check no tokens (D-76).
+pub fn parse_check(text: &str) -> Result<(String, Class), String> {
+    let (route, class) = text
+        .split_once('=')
+        .ok_or_else(|| format!("--check {text}: expected <route>=<class>"))?;
+    if route == "anthropic" || route == "openai" {
+        return Err(format!(
+            "--check {route}: that provider does not check call tokens, so the check would promise what it cannot do (D-76)"
+        ));
+    }
+    match class {
+        "pending" => Ok((route.to_string(), Class::Pending)),
+        "final" => Ok((route.to_string(), Class::Final)),
+        "leased" | "compensable" => Err(format!(
+            "--check {text}: the {class} class is not implemented (D-79)"
+        )),
+        other => Err(format!(
+            "--check {text}: `{other}` is not an action class: pending or final"
+        )),
+    }
+}
+
+/// The draft's default for a final call's hold at the gate, and how long a
+/// call token may wait to be first presented (D-80, D-112).
+pub const DEFAULT_FINAL_HOLD_MS: u64 = 500;
+pub const DEFAULT_TOKEN_EXPIRY_MS: u64 = 30_000;
+
+/// What the gate needs to release a checked call: the Warden's key, the
+/// run's name, and where the latches and the audit log are.
+#[derive(Clone)]
+pub struct Gate {
+    pub key: Arc<Identity>,
+    pub name: String,
+    pub paths: Paths,
+}
+
+/// Never prints the key.
+impl std::fmt::Debug for Gate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Gate({} for {})", self.key.kid, self.name)
+    }
 }
 
 /// What the operator asked of the proxy for one run.
@@ -210,6 +288,15 @@ pub struct Config {
     /// Decoy strings: a request that carries one is refused and holds the
     /// run (D-63 to D-69).
     pub decoys: Option<Decoys>,
+    /// Routes whose calls the commit check's gate releases, with their
+    /// action class (`docs/COMMIT-CHECK.md`, part 1).
+    pub checks: Vec<(String, Class)>,
+    /// How long a final call is held at the gate before release (D-80).
+    pub final_hold_ms: u64,
+    /// How long after release a call token may first be presented.
+    pub token_expiry_ms: u64,
+    /// Set by the supervisor when `checks` is not empty.
+    pub gate: Option<Gate>,
 }
 
 impl Config {
@@ -802,6 +889,75 @@ fn percent_decoded(text: &str) -> Vec<u8> {
 }
 
 /// Headers that belong to one connection and are not passed on.
+/// The header field that carries a call token over HTTP (§8.4).
+const CALL_TOKEN: &str = "killhook-call-token";
+
+/// Releases one call on a checked route: holds a final call for the final
+/// hold; refuses it if the run is held or killed; signs its call token;
+/// logs its release. Returns the token, or why the call is refused.
+fn release(
+    state: &State,
+    gate: &Gate,
+    class: Class,
+    request: &Request,
+    url: &str,
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    if class == Class::Final && state.config.final_hold_ms > 0 {
+        thread::sleep(Duration::from_millis(state.config.final_hold_ms));
+    }
+    match crate::latch::blocking(&gate.paths, &gate.name) {
+        Ok(None) => {}
+        Ok(Some(latch)) => {
+            return Err(format!(
+                "{} is {}, so this call was not released",
+                latch.name,
+                latch.state.as_str()
+            ))
+        }
+        Err(e) => {
+            return Err(format!(
+                "the latches cannot be read ({e}), so this call was not released"
+            ))
+        }
+    }
+    // The request target as the receiving system receives it (D-73).
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let target = after_scheme.find('/').map_or("/", |at| &after_scheme[at..]);
+    let mut action = Vec::new();
+    action.extend_from_slice(request.method.as_bytes());
+    action.push(b'\n');
+    action.extend_from_slice(target.as_bytes());
+    action.push(b'\n');
+    action.extend_from_slice(&request.body);
+    let digest = crate::sign::b64url_encode(&Sha256::digest(&action));
+    let id = crate::names::new_record_id("c");
+    let now = crate::util::now_ms();
+    let token = json!({
+        "type": "call",
+        "v": killhook_proto::PROTOCOL_VERSION,
+        "id": id,
+        "name": gate.name,
+        "digest": digest,
+        "class": class.as_str(),
+        "expires_at": crate::util::rfc3339(now + state.config.token_expiry_ms),
+    });
+    // Logged before the call leaves: the check service relies on it.
+    crate::audit::append(
+        &gate.paths,
+        &json!({
+            "type": "call_released",
+            "call_id": id,
+            "name": gate.name,
+            "class": class.as_str(),
+            "digest": digest,
+            "at": crate::util::rfc3339(now),
+        }),
+    )
+    .map_err(|e| format!("the release could not be logged ({e}), so this call was not released"))?;
+    Ok(gate.key.sign(&token))
+}
+
 const HOP_BY_HOP: [&str; 9] = [
     "connection",
     "keep-alive",
@@ -909,6 +1065,33 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         return answered;
     }
 
+    // The commit check's gate: a call on a checked route leaves with a
+    // call token, after its release is logged (part 1).
+    let class = state
+        .config
+        .checks
+        .iter()
+        .find(|(checked, _)| checked == route)
+        .map(|(_, class)| *class);
+    let token = match (class, &state.config.gate) {
+        (Some(class), Some(gate)) => match release(state, gate, class, &request, &url) {
+            Ok(token) => Some(token),
+            Err(message) => {
+                if model_call {
+                    state.meter.lock().unwrap().complete(
+                        &state.config,
+                        hash,
+                        false,
+                        None,
+                        model.as_deref(),
+                    );
+                }
+                return respond_json(&mut writer, "403 Forbidden", "killhook_refused", &message);
+            }
+        },
+        _ => None,
+    };
+
     let mut builder = ureq::http::Request::builder()
         .method(request.method.as_str())
         .uri(&url);
@@ -916,12 +1099,15 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         let skip = HOP_BY_HOP.contains(&name.as_str())
             || matches!(
                 name.as_str(),
-                "host" | "content-length" | "accept-encoding" | "expect"
+                "host" | "content-length" | "accept-encoding" | "expect" | CALL_TOKEN
             );
         if !skip {
-            let value = held_value(&state.config.held_keys, route, name, value);
+            let value = held_value_on(&state.config.held_keys, route, class.is_some(), name, value);
             builder = builder.header(name, value.as_ref());
         }
+    }
+    if let Some(token) = &token {
+        builder = builder.header(CALL_TOKEN, token.as_str());
     }
     // Ask for an uncompressed answer so that usage can be read from it.
     builder = builder.header("accept-encoding", "identity");
@@ -965,7 +1151,12 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     );
     for (name, value) in response.headers() {
         let name = name.as_str();
-        if HOP_BY_HOP.contains(&name) || (name == "content-length" && !no_body) {
+        // The agent never sees a call token (§8.4), not even one a
+        // receiving system sends back.
+        if HOP_BY_HOP.contains(&name)
+            || name == CALL_TOKEN
+            || (name == "content-length" && !no_body)
+        {
             continue;
         }
         if let Ok(value) = value.to_str() {
