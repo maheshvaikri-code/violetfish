@@ -209,6 +209,14 @@ The commit check's check address (`docs/COMMIT-CHECK.md`, part 3): one per machi
 
 It keeps an index of the audit log in memory, built when it starts and brought up to date before each request from what was appended since (D-110). On start it says how many bytes of the log it read and how long that took.
 
+## The build identifier
+
+`violetfish --version` ends with the build identifier, which `violetfish` and `killhookd` compare before one starts the other (D-55). It is:
+- **built in a git checkout:** the commit, with `-dirty-` and a hash when there are uncommitted changes;
+- **built from an archive made by `git archive`:** the commit it was made from (D-160);
+- **built anywhere else:** `v` and the version, such as `v0.1.0`;
+- **`KILLHOOK_BUILD_ID` set at build time:** its value, in place of all of these.
+
 ## Planned siblings
 
 | Command | Purpose | Milestone |

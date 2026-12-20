@@ -74,6 +74,8 @@ Usage:
                           [--prices <file>] [--loop-limit <n>|off]
                           [--upstream <name>=<url>]...
                           [--upstream-key <route>=<place>[,<place>]]...
+                          [--check <route>=pending|final]...
+                          [--final-hold <ms>] [--token-expiry <ms>]
                           -- <command> [args...]
   violetfish killhook child --label <label> -- <command> [args...]
   violetfish killhook status [<name or prefix>] [--json]
@@ -1879,6 +1881,41 @@ mod tests {
             "sh"
         ]))
         .is_err());
+    }
+
+    /// Every option `run` accepts is in the usage text, so that a reader of
+    /// `vf killhook run`'s usage, a person or a program, learns what this
+    /// build can do. Read from `parse_run`'s own source, so a new option
+    /// cannot be left out. `--backend` and `--on-daemon-loss` are refused as
+    /// not implemented, so they are not listed.
+    #[test]
+    fn every_option_run_accepts_is_in_the_usage_text() {
+        let source = include_str!("main.rs");
+        let start = source.find("fn parse_run(").unwrap();
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let mut options = Vec::new();
+        for (at, _) in body.match_indices("\"--") {
+            let rest = &body[at + 1..];
+            let name = &rest[..rest.find('"').unwrap()];
+            let after = rest[name.len() + 1..].trim_start();
+            let before = body[..at].trim_end();
+            let accepted =
+                after.starts_with("=>") || after.starts_with('|') || before.ends_with("key ==");
+            if accepted && name.len() > 2 && !options.contains(&name) {
+                options.push(name);
+            }
+        }
+        assert!(options.contains(&"--check"), "{options:?}");
+        assert!(options.contains(&"--observed"), "{options:?}");
+        let run =
+            &USAGE[USAGE.find("killhook run").unwrap()..USAGE.find("killhook child").unwrap()];
+        let missing: Vec<&&str> = options
+            .iter()
+            .filter(|o| !["--backend", "--on-daemon-loss"].contains(o))
+            .filter(|o| !run.contains(&format!("[{o}")) && !run.contains(&format!("{o} ")))
+            .collect();
+        assert!(missing.is_empty(), "not in the usage text: {missing:?}");
     }
 
     /// D-140, D-141: a key's places on an added route, and a key's routes.
