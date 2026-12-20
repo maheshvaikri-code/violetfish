@@ -1,0 +1,40 @@
+name: examples
+
+# Item W: each framework example, run as its README shows, against the
+# stub model (examples/demo.sh). The framework versions are pinned in each
+# example's requirements.txt, so a framework release cannot break a job
+# silently: a new version is taken only by changing the pin.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  example:
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [langgraph, agent-framework]
+    name: example (${{ matrix.example }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      EXAMPLE: ${{ matrix.example }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # Contained runs need Landlock ABI 6 (kernel 6.12 or later).
+      - run: uname -sr
+      - run: cargo build --release -p violetfish
+      # The system's Python, under /usr, which a contained run may read.
+      - name: The example's virtual environment, with its pinned versions
+        run: |
+          python3 --version
+          python3 -m venv "examples/$EXAMPLE/.venv"
+          "examples/$EXAMPLE/.venv/bin/pip" install -q -r "examples/$EXAMPLE/requirements.txt"
+          "examples/$EXAMPLE/.venv/bin/pip" freeze
+      - name: The example, as its README shows
+        run: VF="$PWD/target/release/violetfish" sh examples/demo.sh "examples/$EXAMPLE"

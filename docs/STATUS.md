@@ -258,6 +258,30 @@ Draft Section 8, built as designed in `docs/COMMIT-CHECK.md` and merged in #67 (
   - The anchor's and the other route's `calls` with released calls in them.
   - macOS, where `--check` is refused.
 
+## Framework examples, 20 December 2026 (item W, D-161)
+
+Two unmodified framework agents run under VioletFish, each beside the framework's own way to stop a run (`examples/`):
+
+| Example | Framework, pinned | Its own stop | Checked against |
+| --- | --- | --- | --- |
+| `examples/langgraph` | LangGraph 1.3.5, `langchain` 1.7.0 (`create_agent`) | Graceful drain (`RunControl.request_drain()`) | The stub model |
+| `examples/agent-framework` | Microsoft Agent Framework 1.29.0, `agent-framework-openai` 1.19.1 | Cancelling the task that runs `agent.run()` | The stub model |
+
+- **What each framework documents.** Each example's README cites each documented way its framework stops a run, read on 20 December 2026. All of them act inside the agent's process, on its loop, and none reaches a process the agent's tools started. In both, a sync tool already running is not interrupted.
+- **What the demo shows.** In both, the helpers the agent's tools started go on writing after the framework's own stop has ended the app. Under VioletFish:
+  - a hold stops the agent and every helper at once, and a reset lets them go on;
+  - a kill ends them all;
+  - the report says so;
+  - the model key, held by the proxy, appears in no output.
+- **Tested.** `examples/demo.sh` plays out both ways for an example, and fails if either differs from its README. CI runs it for each example on every push and pull request (`.github/workflows/examples.yml`).
+  - The framework's own stop was checked in WSL for both examples on 20 December 2026: the run to its end, the stop, and the helpers outliving it.
+  - The run under VioletFish has not been run by hand: WSL cannot contain a run, and Aroora was off. CI is its first run.
+- **Not tested.**
+  - A local or real model in place of the stub.
+  - Async tools, which the frameworks' own stops can cancel.
+  - Workflows and multi-agent orchestrations.
+  - Temporal and A2A, which are not in this item.
+
 ## `kh-receiver` for AgentOutlaw's last experiment, 20 December 2026 (D-156 to D-158)
 
 The owner asked for three changes, ahead of item V part 3, because they block the paper's last experiment.
