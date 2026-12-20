@@ -2406,13 +2406,28 @@ mod tests {
         assert_eq!(proxy.stats()["tripped"], "budget of 2 calls reached");
     }
 
+    /// A loopback port held for the whole test, where nothing answers: each
+    /// connection is closed at once, unread, so the proxy gets no response.
+    /// The listener stays bound, so no other test can take the port, as one
+    /// dropped after binding could be (issue #78). A socket bound without
+    /// listening would do on Linux, but on macOS a connection to it hangs.
+    fn closed_port() -> (TcpListener, u16) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = listener.try_clone().unwrap();
+        thread::spawn(move || {
+            for connection in held.incoming() {
+                drop(connection);
+            }
+        });
+        (listener, port)
+    }
+
     /// The 502 for an unreachable upstream names the route only: the URL
     /// may hold a key (D-140).
     #[test]
     fn an_unreachable_upstream_is_named_by_its_route_only() {
-        let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
+        let (_held, port) = closed_port();
         let (proxy, _trips) = Proxy::start(Config {
             upstreams: vec![("gemini".into(), format!("http://127.0.0.1:{port}"))],
             key_places: vec![("gemini".into(), vec![Place::Query("key".into())])],

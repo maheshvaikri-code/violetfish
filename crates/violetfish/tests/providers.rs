@@ -1230,14 +1230,46 @@ fn v10_a_kill_during_a_stream_stops_it() {
 
 // ---- V-11: an unreachable upstream with a key in its query ----
 
+/// A loopback port held bound but never listening, for as long as the
+/// returned socket is kept: a connection to it is refused, and no other
+/// process can take it, as one dropped after binding could be (issue #78).
+fn closed_port() -> (std::os::fd::OwnedFd, u16) {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let last = std::io::Error::last_os_error;
+    // SAFETY: plain socket calls on a descriptor owned here, with address
+    // structures of the size given.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0, "socket: {}", last());
+        let socket = std::os::fd::OwnedFd::from_raw_fd(fd);
+        let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        let bound = libc::bind(
+            socket.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            len,
+        );
+        assert_eq!(bound, 0, "bind: {}", last());
+        let mut got: libc::sockaddr_in = std::mem::zeroed();
+        let mut got_len = len;
+        let named = libc::getsockname(
+            socket.as_raw_fd(),
+            (&raw mut got).cast::<libc::sockaddr>(),
+            &mut got_len,
+        );
+        assert_eq!(named, 0, "getsockname: {}", last());
+        (socket, u16::from_be(got.sin_port))
+    }
+}
+
 /// V-11: the 502 for an unreachable upstream does not repeat its URL, which
 /// holds the key.
 #[test]
 fn v11_an_unreachable_route_with_a_query_key_shows_no_key() {
     let env = Env::new("v11");
-    let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let dead = closed.local_addr().unwrap().port();
-    drop(closed);
+    let (_held, dead) = closed_port();
     let query = PROVIDERS.iter().find(|p| p.label == "geminiquery").unwrap();
     // The Gemini route moved to a port nobody listens on.
     let plan = [plain(query, "dead", "dead")];
