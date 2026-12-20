@@ -158,9 +158,11 @@ fn a_plain_pending_call_is_prepared_held_for_the_commit_delay_then_committed_unc
         s.decoy.nothing_appended(),
         "committed before the commit delay"
     );
-    assert!(common::wait_until(Duration::from_secs(5), || !s
-        .decoy
-        .nothing_appended()));
+    // The line itself, not the file: the receiver makes the file, then
+    // writes the line, and the file read between the two is empty (#82).
+    assert!(common::wait_until(Duration::from_secs(5), || {
+        s.decoy.lines() == "held, then kept\n"
+    }));
     assert!(sent.elapsed() >= Duration::from_millis(800));
     assert_eq!(s.decoy.lines(), "held, then kept\n");
     s.assert_check_service_untouched();
