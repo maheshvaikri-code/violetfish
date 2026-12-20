@@ -1,0 +1,2 @@
+# git archive writes the commit into this file (D-160).
+crates/killhookd/build-commit export-subst

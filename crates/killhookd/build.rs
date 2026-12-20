@@ -4,6 +4,8 @@
 //! * In a git checkout: the commit, and when there are uncommitted changes
 //!   `-dirty-` and a hash of them, so two different dirty builds of one
 //!   commit differ.
+//! * From an archive made by `git archive`: the commit it was made from,
+//!   which git writes into `build-commit` (`export-subst`, D-160).
 //! * Elsewhere (a packaged release): `v` and the version.
 //! * `KILLHOOK_BUILD_ID` at build time overrides both.
 //!
@@ -47,6 +49,15 @@ fn identify(root: &Path) -> Option<String> {
     Some(format!("{head}-dirty-{:016x}", hasher.finish()))
 }
 
+/// The commit `git archive` wrote into `build-commit`, if it did: outside
+/// an archive the file still holds its `$Format` placeholder.
+fn archived(manifest: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(manifest.join("build-commit")).ok()?;
+    let commit = text.trim();
+    let hex = commit.len() >= 12 && commit.bytes().all(|b| b.is_ascii_hexdigit());
+    hex.then(|| commit[..12].to_string())
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=KILLHOOK_BUILD_ID");
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -66,6 +77,7 @@ fn main() {
         .ok()
         .filter(|id| !id.is_empty())
         .or_else(|| identify(&root))
+        .or_else(|| archived(&manifest))
         .unwrap_or_else(|| format!("v{}", std::env::var("CARGO_PKG_VERSION").unwrap()));
     println!("cargo:rustc-env=KILLHOOK_BUILD_ID={id}");
 }
