@@ -894,7 +894,7 @@ mod gate_support {
                     "--env",
                     "KH_OUT",
                     "--key-env",
-                    "RECEIVER_KEY",
+                    "RECEIVER_KEY@recv",
                 ])
                 .args(options)
                 .arg("--")
@@ -1136,7 +1136,7 @@ mod gate_support {
                 "--env",
                 "KH_LOG",
                 "--key-env",
-                "RECEIVER_KEY",
+                "RECEIVER_KEY@recv",
                 "--upstream",
                 &upstream,
                 "--check",
@@ -1303,6 +1303,89 @@ mod gate_support {
             .unwrap();
         assert_ne!(output.status.code(), Some(0));
         assert!(text(&output).contains("--key-env"), "{}", text(&output));
+    }
+
+    /// D-149: `--check` needs a held key scoped to its route. A provider's
+    /// own key, whose route is its default, and a key named for another
+    /// route do not count.
+    #[test]
+    fn gate_check_needs_a_held_key_scoped_to_its_route() {
+        let env = Env::new("gate-scope");
+        let _service = env.check_service();
+        let receiver = Receiver::start();
+        let upstream = format!("recv={}", receiver.url());
+        for keys in [
+            &["--key-env", "OPENAI_API_KEY"][..],
+            &["--key-env", "OTHER_KEY@anthropic"],
+        ] {
+            let output = env
+                .vf()
+                .env("OPENAI_API_KEY", "test-openai-4d1e")
+                .env("OTHER_KEY", "test-other-77b0")
+                .args(["killhook", "run", "--name", "scope", "--workspace"])
+                .arg(env.work())
+                .args(["--upstream", &upstream, "--check", "recv=final"])
+                .args(keys)
+                .args(["--", "true"])
+                .output()
+                .unwrap();
+            assert_ne!(output.status.code(), Some(0), "{keys:?}");
+            assert!(
+                text(&output).contains("@recv"),
+                "{keys:?}: {}",
+                text(&output)
+            );
+            assert!(receiver.seen().is_empty());
+        }
+    }
+
+    /// D-149: with two held keys, the placeholder of the one not scoped to
+    /// the checked route reaches the receiving system as written: no real
+    /// key goes there. Also for a provider's own key with its default route.
+    #[test]
+    fn gate_sends_no_real_key_for_another_keys_placeholder() {
+        for (label, var, scope) in [
+            ("other", "OTHER_KEY", "OTHER_KEY@anthropic"),
+            ("openai", "OPENAI_API_KEY", "OPENAI_API_KEY"),
+        ] {
+            let env = Env::new(&format!("gate-otherkey-{label}"));
+            let _service = env.check_service();
+            let receiver = Receiver::start();
+            let upstream = format!("recv={}", receiver.url());
+            let secret = format!("test-{label}-secret-{}", std::process::id());
+            let child = env
+                .gated(
+                    label,
+                    &[
+                        "--upstream",
+                        &upstream,
+                        "--check",
+                        "recv=final",
+                        "--final-hold",
+                        "0",
+                        "--key-env",
+                        scope,
+                    ],
+                    &["recv", "a line", "", var],
+                )
+                .env(var, &secret)
+                .spawn()
+                .unwrap();
+            env.services.borrow_mut().push(child);
+            wait_until("the call", || (!env.agent_log().is_empty()).then_some(()));
+            let seen = receiver.seen();
+            assert_eq!(seen.len(), 1, "{label}");
+            let (_, _, headers, _) = &seen[0];
+            assert_eq!(
+                header(headers, "authorization"),
+                [format!("Bearer killhook-held-{var}").as_str()],
+                "{label}"
+            );
+            let all = format!("{seen:?}");
+            assert!(!all.contains(&secret), "{label}: the key went to the route");
+            assert!(!all.contains(KEY), "{label}: the receiver's key went too");
+            env.end_runs();
+        }
     }
 }
 

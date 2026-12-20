@@ -142,6 +142,134 @@ pub fn parse_upstream(text: &str) -> Result<(String, String), String> {
     Ok((name.to_string(), url.trim_end_matches('/').to_string()))
 }
 
+/// Where a held key travels on a route (D-140).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// `authorization: Bearer <key>`.
+    Bearer,
+    /// The header of this (lower-case) name carries the key as it is.
+    Header(String),
+    /// The query parameter of this name carries the key.
+    Query(String),
+}
+
+/// Headers a key may not travel in: those the proxy sets itself, and those
+/// that belong to one connection.
+fn header_reserved(name: &str) -> bool {
+    HOP_BY_HOP.contains(&name)
+        || matches!(
+            name,
+            "host" | "content-length" | "accept-encoding" | "expect" | CALL_TOKEN
+        )
+}
+
+fn is_route_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// Parses `<route>=<place>[,<place>]` for `--upstream-key` (D-140). The two
+/// built-in routes keep their fixed places, so they are refused here.
+pub fn parse_upstream_key(text: &str) -> Result<(String, Vec<Place>), String> {
+    let (route, list) = text
+        .split_once('=')
+        .ok_or_else(|| format!("--upstream-key {text}: expected <route>=<place>[,<place>]"))?;
+    if !is_route_name(route) {
+        return Err(format!(
+            "--upstream-key {text}: route `{route}` must be lower-case letters and digits"
+        ));
+    }
+    if route == "anthropic" || route == "openai" {
+        return Err(format!(
+            "--upstream-key {route}: the built-in routes keep their places (x-api-key for anthropic, a bearer token for openai)"
+        ));
+    }
+    let mut places = Vec::new();
+    for item in list.split(',') {
+        let place = if item == "bearer" {
+            Place::Bearer
+        } else if let Some(name) = item.strip_prefix("header:") {
+            let valid = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !valid {
+                return Err(format!(
+                    "--upstream-key {text}: header `{name}` must be a lower-case header name"
+                ));
+            }
+            if header_reserved(name) {
+                return Err(format!(
+                    "--upstream-key {text}: the proxy sets `{name}` itself, so a key cannot travel in it"
+                ));
+            }
+            Place::Header(name.to_string())
+        } else if let Some(name) = item.strip_prefix("query:") {
+            let valid = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+            if !valid {
+                return Err(format!(
+                    "--upstream-key {text}: `{name}` is not a query parameter name"
+                ));
+            }
+            Place::Query(name.to_string())
+        } else {
+            return Err(format!(
+                "--upstream-key {text}: `{item}` is not a place: bearer, header:<name> or query:<name>"
+            ));
+        };
+        if places.contains(&place) {
+            return Err(format!("--upstream-key {text}: `{item}` is given twice"));
+        }
+        places.push(place);
+    }
+    Ok((route.to_string(), places))
+}
+
+/// Parses `NAME[@route]...` for `--key-env` (D-141): the variable that holds
+/// the key, and the routes it may go to. A key goes only to routes named for
+/// it. Two variables have a default when none is named: ANTHROPIC_API_KEY
+/// goes to `anthropic` and OPENAI_API_KEY to `openai`. Any other key with no
+/// route is refused (D-149).
+pub fn parse_key_env(text: &str) -> Result<(String, Vec<String>), String> {
+    let mut parts = text.split('@');
+    let name = parts.next().unwrap_or("");
+    let valid = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with("KILLHOOK_");
+    if !valid {
+        return Err(format!("--key-env {text}: `{name}` is not a variable name"));
+    }
+    let mut routes: Vec<String> = Vec::new();
+    for route in parts {
+        if !is_route_name(route) {
+            return Err(format!(
+                "--key-env {text}: route `{route}` must be lower-case letters and digits"
+            ));
+        }
+        if routes.iter().any(|r| r == route) {
+            return Err(format!("--key-env {text}: route `{route}` is given twice"));
+        }
+        routes.push(route.to_string());
+    }
+    if routes.is_empty() {
+        match name {
+            "ANTHROPIC_API_KEY" => routes.push("anthropic".to_string()),
+            "OPENAI_API_KEY" => routes.push("openai".to_string()),
+            _ => {
+                return Err(format!(
+                    "--key-env {name}: name the routes the key may go to, as --key-env {name}@<route> (D-149)"
+                ))
+            }
+        }
+    }
+    Ok((name.to_string(), routes))
+}
+
 /// What an agent is given in place of a key the proxy holds.
 pub const HELD_PLACEHOLDER: &str = "killhook-held";
 
@@ -168,18 +296,40 @@ pub fn held_variable(name: &str) -> String {
 pub struct HeldKey {
     placeholder: String,
     key: String,
+    /// The routes the key may go to, and the only ones (D-141, D-149).
+    routes: Vec<String>,
 }
 
 impl HeldKey {
+    /// A key for both built-in routes, for the tests written before keys
+    /// had routes.
+    #[cfg(test)]
     pub fn new(placeholder: String, key: String) -> HeldKey {
-        HeldKey { placeholder, key }
+        HeldKey::for_routes(placeholder, key, vec!["anthropic".into(), "openai".into()])
+    }
+
+    pub fn for_routes(placeholder: String, key: String, routes: Vec<String>) -> HeldKey {
+        HeldKey {
+            placeholder,
+            key,
+            routes,
+        }
+    }
+
+    fn belongs(&self, route: &str) -> bool {
+        self.routes.iter().any(|r| r == route)
     }
 }
 
 /// Never prints the key, so it cannot reach a log or an error message.
 impl std::fmt::Debug for HeldKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "HeldKey({} => <held>)", self.placeholder)
+        write!(
+            f,
+            "HeldKey({} => <held> on {})",
+            self.placeholder,
+            self.routes.join(", ")
+        )
     }
 }
 
@@ -189,29 +339,105 @@ impl std::fmt::Debug for HeldKey {
 /// On a route that is not checked. Kept for the unit tests written for it.
 #[cfg(test)]
 fn held_value<'a>(held: &'a [HeldKey], route: &str, name: &str, value: &'a str) -> Cow<'a, str> {
-    held_value_on(held, route, false, name, value)
+    let places = Config::default().places(route, false);
+    held_value_on(held, route, &places, name, value)
 }
 
-/// `held_value`, also on a checked route of the commit check's gate.
+/// `held_value` on any route: the key goes in only where the agent put the
+/// placeholder of a key named for the route, in one of the route's places
+/// (D-54, D-140, D-141, D-149). A checked route's receiving system takes its
+/// credential as a bearer token unless told otherwise (part 1).
 fn held_value_on<'a>(
     held: &'a [HeldKey],
     route: &str,
-    checked: bool,
+    places: &[Place],
     name: &str,
     value: &'a str,
 ) -> Cow<'a, str> {
-    let find = |token: &str| held.iter().find(|h| h.placeholder == token);
-    let replaced = match (route, name) {
-        ("anthropic", "x-api-key") => find(value).map(|h| Cow::Borrowed(h.key.as_str())),
-        // A checked route's receiving system takes its credential where the
-        // gate puts a held key, as a bearer token (part 1).
-        (_, "authorization") if route == "openai" || checked => value
-            .strip_prefix("Bearer ")
-            .and_then(find)
-            .map(|h| Cow::Owned(format!("Bearer {}", h.key))),
-        _ => None,
+    let find = |token: &str| {
+        held.iter()
+            .find(|h| h.placeholder == token && h.belongs(route))
     };
-    replaced.unwrap_or(Cow::Borrowed(value))
+    for place in places {
+        match place {
+            Place::Bearer if name == "authorization" => {
+                if let Some(h) = value.strip_prefix("Bearer ").and_then(find) {
+                    return Cow::Owned(format!("Bearer {}", h.key));
+                }
+            }
+            Place::Header(header) if header == name => {
+                if let Some(h) = find(value) {
+                    return Cow::Borrowed(h.key.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    Cow::Borrowed(value)
+}
+
+/// `url` with the held key put in each query parameter that is one of the
+/// route's places and holds the placeholder of a key that belongs to the
+/// route. Done last, after every other use of the URL, which then holds a
+/// secret and must never be shown (D-140).
+fn with_query_keys(url: &str, held: &[HeldKey], route: &str, places: &[Place]) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let params: Vec<&str> = places
+        .iter()
+        .filter_map(|place| match place {
+            Place::Query(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if params.is_empty() {
+        return url.to_string();
+    }
+    let pairs: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if params.contains(&name) {
+                let value = String::from_utf8_lossy(&percent_decoded(value)).into_owned();
+                let found = held
+                    .iter()
+                    .find(|h| h.placeholder == value && h.belongs(route));
+                if let Some(h) = found {
+                    return format!("{name}={}", percent_encoded(&h.key));
+                }
+            }
+            pair.to_string()
+        })
+        .collect();
+    format!("{base}?{}", pairs.join("&"))
+}
+
+/// `text` with every byte outside the unreserved set escaped.
+fn percent_encoded(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// The model named in a path of the form `.../models/<model>:<method>`, as
+/// in Gemini's own API, for calls whose body names none (D-144).
+fn model_in_path(rest: &str) -> Option<String> {
+    let path = rest.split('?').next()?;
+    let mut segments = path.split('/');
+    while let Some(segment) = segments.next() {
+        if segment == "models" {
+            let (model, _method) = segments.next()?.split_once(':')?;
+            return (!model.is_empty()).then(|| model.to_string());
+        }
+    }
+    None
 }
 
 /// An action class the gate releases calls of (draft §8.3, D-79).
@@ -285,6 +511,8 @@ pub struct Config {
     pub loop_limit: Option<u32>,
     /// Keys the proxy holds, put in for the agent's placeholder.
     pub held_keys: Vec<HeldKey>,
+    /// Where a held key travels on each route the operator added (D-140).
+    pub key_places: Vec<(String, Vec<Place>)>,
     /// Decoy strings: a request that carries one is refused and holds the
     /// run (D-63 to D-69).
     pub decoys: Option<Decoys>,
@@ -313,6 +541,21 @@ impl Config {
             }
         }
         routes
+    }
+
+    /// Where a held key may travel on `route` (D-140): fixed on the two
+    /// built-in routes, as the operator gave them on an added one, a bearer
+    /// token on a checked route given none (D-149), and otherwise nowhere.
+    fn places(&self, route: &str, checked: bool) -> Vec<Place> {
+        match route {
+            "anthropic" => vec![Place::Header("x-api-key".to_string())],
+            "openai" => vec![Place::Bearer],
+            _ => match self.key_places.iter().find(|(name, _)| name == route) {
+                Some((_, places)) => places.clone(),
+                None if checked => vec![Place::Bearer],
+                None => Vec::new(),
+            },
+        }
     }
 
     fn price_for(&self, model: &str) -> Option<&Price> {
@@ -431,13 +674,21 @@ impl Meter {
         }
         // Under a dollar budget, a call that cannot be priced cannot be
         // counted, so it is not made.
+        // A call that names no model cannot be priced either (D-145).
         if matches!(config.budget, Some(Budget::Usd(_))) {
-            if let Some(model) = model {
-                if config.price_for(model).is_none() {
+            match model {
+                Some(model) if config.price_for(model).is_none() => {
                     return Err(Refusal {
                         message: format!(
                             "no price is configured for model `{model}`, so the call cannot be counted against the budget"
                         ),
+                        trip: None,
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    return Err(Refusal {
+                        message: "the call names no model, in its body or its path, so it cannot be counted against the budget".to_string(),
                         trip: None,
                     });
                 }
@@ -484,7 +735,9 @@ impl Meter {
         }
     }
 
-    /// Records how a forwarded call ended.
+    /// Records how a forwarded call ended. Under a token or dollar budget,
+    /// a call that came back with no usage the proxy could read trips the
+    /// hold, since the budget can no longer be kept (D-143).
     fn complete(
         &mut self,
         config: &Config,
@@ -492,7 +745,7 @@ impl Meter {
         ok: bool,
         usage: Option<Usage>,
         model: Option<&str>,
-    ) {
+    ) -> Option<Trip> {
         if hash.is_some() && self.last_hash == hash {
             self.last_ok = ok;
         }
@@ -506,9 +759,20 @@ impl Meter {
                         / 1_000_000.0;
                 }
             }
-            None if ok => self.unmetered += 1,
+            None if ok => {
+                self.unmetered += 1;
+                let measured = matches!(config.budget, Some(Budget::Tokens(_) | Budget::Usd(_)));
+                if measured && self.tripped.is_none() {
+                    self.tripped = Some(USAGE_UNREAD.to_string());
+                    return Some(Trip {
+                        rule: "budget",
+                        reason: USAGE_UNREAD.to_string(),
+                    });
+                }
+            }
             None => {}
         }
+        None
     }
 
     fn stats(&self) -> Value {
@@ -524,6 +788,10 @@ impl Meter {
     }
 }
 
+/// The reason a run is held when a call's usage could not be read under a
+/// token or dollar budget (D-143).
+const USAGE_UNREAD: &str = "a model call's usage could not be read, so the budget cannot be kept (a streaming OpenAI-style call must ask for usage with stream_options.include_usage)";
+
 /// Reads token counts out of one JSON object from a provider: a whole
 /// response, or one event of a stream. Cached input counts as input.
 fn usage_in(value: &Value) -> Option<Usage> {
@@ -533,7 +801,10 @@ fn usage_in(value: &Value) -> Option<Usage> {
         &value["response"]["usage"],
     ]
     .into_iter()
-    .find(|usage| usage.is_object())?;
+    .find(|usage| usage.is_object());
+    let Some(usage) = usage else {
+        return gemini_usage(&value["usageMetadata"]);
+    };
     let count = |key: &str| usage.get(key).and_then(Value::as_u64);
     let input = match count("prompt_tokens") {
         Some(prompt) => Some(prompt),
@@ -554,6 +825,23 @@ fn usage_in(value: &Value) -> Option<Usage> {
         input: input.unwrap_or(0),
         output: output.unwrap_or(0),
     })
+}
+
+/// Gemini's `usageMetadata` (D-142). Input is the prompt and the tool-use
+/// prompt; output is the candidates and the thoughts. Cached content is
+/// already inside the prompt count.
+fn gemini_usage(meta: &Value) -> Option<Usage> {
+    let count = |key: &str| meta.get(key).and_then(Value::as_u64);
+    let input = [count("promptTokenCount"), count("toolUsePromptTokenCount")];
+    let output = [count("candidatesTokenCount"), count("thoughtsTokenCount")];
+    input
+        .iter()
+        .chain(output.iter())
+        .any(Option::is_some)
+        .then(|| Usage {
+            input: input.iter().flatten().sum(),
+            output: output.iter().flatten().sum(),
+        })
 }
 
 /// Follows a response as it is passed through and picks out its usage.
@@ -619,8 +907,16 @@ impl UsageScanner {
             let rest = std::mem::take(&mut self.buffer);
             self.line(&rest);
         } else if let Ok(body) = serde_json::from_slice::<Value>(&self.buffer) {
-            if let Some(usage) = usage_in(&body) {
-                self.merge(usage);
+            // A stream sent as one JSON array is read element by element
+            // (D-142).
+            let elements = match &body {
+                Value::Array(elements) => elements.iter().collect(),
+                other => vec![other],
+            };
+            for element in elements {
+                if let Some(usage) = usage_in(element) {
+                    self.merge(usage);
+                }
             }
         }
         self.found
@@ -632,7 +928,26 @@ struct State {
     routes: Vec<(String, String)>,
     meter: Mutex<Meter>,
     trips: Mutex<Sender<Trip>>,
-    agent: ureq::Agent,
+    /// The HTTP client for upstream calls. A halt shuts it down, which
+    /// closes every connection it holds, and puts a new one in its place
+    /// (D-146). Taken under the meter's lock, so that a call admitted before
+    /// a halt uses the client the halt shuts down.
+    agent: Mutex<ureq::Agent>,
+}
+
+/// An HTTP client that passes requests on as the agent wrote them: no
+/// headers added, no redirects followed, and an error status is a response
+/// like any other.
+fn new_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .user_agent(ureq::config::AutoHeaderValue::None)
+        .accept(ureq::config::AutoHeaderValue::None)
+        .accept_encoding(ureq::config::AutoHeaderValue::None)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .build()
+        .into()
 }
 
 /// A running proxy.
@@ -648,24 +963,12 @@ impl Proxy {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         let (sender, receiver) = mpsc::channel();
-        // Requests are passed on as the agent wrote them: no headers added,
-        // no redirects followed, and an error status is a response like any
-        // other.
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .user_agent(ureq::config::AutoHeaderValue::None)
-            .accept(ureq::config::AutoHeaderValue::None)
-            .accept_encoding(ureq::config::AutoHeaderValue::None)
-            .timeout_connect(Some(Duration::from_secs(30)))
-            .build()
-            .into();
         let state = Arc::new(State {
             routes: config.routes(),
             config,
             meter: Mutex::new(Meter::default()),
             trips: Mutex::new(sender),
-            agent,
+            agent: Mutex::new(new_agent()),
         });
         let for_listener = Arc::clone(&state);
         thread::spawn(move || {
@@ -705,6 +1008,21 @@ impl Proxy {
         // How many decoys are held, never which.
         stats["decoys"] = json!(self.state.config.decoys.as_ref().map(Decoys::len));
         stats
+    }
+
+    /// Stops the run's model calls, for a hold or a kill of the whole run
+    /// (D-146): every new request is refused, as after a breaker trip, and
+    /// every connection in flight is closed, upstream and so the agent's.
+    /// A reason a breaker already gave is kept.
+    pub fn halt(&self, reason: &str) {
+        let old = {
+            let mut meter = self.state.meter.lock().unwrap();
+            if meter.tripped.is_none() {
+                meter.tripped = Some(reason.to_string());
+            }
+            std::mem::replace(&mut *self.state.agent.lock().unwrap(), new_agent())
+        };
+        old.shutdown();
     }
 
     /// Lets calls through again after a reset. The counters stay, so a run
@@ -1032,7 +1350,8 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     let model = parsed
         .as_ref()
         .and_then(|body| body["model"].as_str())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| model_in_path(rest));
     // Only a call with a body can be a repeated model call.
     let hash = (!request.body.is_empty()).then(|| {
         let mut hasher = DefaultHasher::new();
@@ -1044,13 +1363,14 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     // such as a HEAD or a GET a client sends to check the connection, passes
     // uncounted, unless the run is held (D-62).
     let model_call = request.method == "POST";
-    let admitted = {
+    let (admitted, agent) = {
         let mut meter = state.meter.lock().unwrap();
-        if model_call {
+        let admitted = if model_call {
             meter.admit(&state.config, hash, model.as_deref())
         } else {
             meter.pass_other()
-        }
+        };
+        (admitted, state.agent.lock().unwrap().clone())
     };
     if let Err(refusal) = admitted {
         let answered = respond_json(
@@ -1092,6 +1412,10 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         _ => None,
     };
 
+    // The key goes into the URL last, after the loop hash, the model and
+    // the gate's digest have used it: from here the URL is a secret.
+    let places = state.config.places(route, class.is_some());
+    let url = with_query_keys(&url, &state.config.held_keys, route, &places);
     let mut builder = ureq::http::Request::builder()
         .method(request.method.as_str())
         .uri(&url);
@@ -1102,7 +1426,7 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
                 "host" | "content-length" | "accept-encoding" | "expect" | CALL_TOKEN
             );
         if !skip {
-            let value = held_value_on(&state.config.held_keys, route, class.is_some(), name, value);
+            let value = held_value_on(&state.config.held_keys, route, &places, name, value);
             builder = builder.header(name, value.as_ref());
         }
     }
@@ -1111,13 +1435,14 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     }
     // Ask for an uncompressed answer so that usage can be read from it.
     builder = builder.header("accept-encoding", "identity");
+    // Neither error is repeated: it may hold the URL, and with it a key.
     let outcome = builder
         .body(request.body)
-        .map_err(|e| e.to_string())
-        .and_then(|upstream_request| state.agent.run(upstream_request).map_err(|e| e.to_string()));
+        .ok()
+        .and_then(|upstream_request| agent.run(upstream_request).ok());
     let mut response = match outcome {
-        Ok(response) => response,
-        Err(message) => {
+        Some(response) => response,
+        None => {
             if model_call {
                 state.meter.lock().unwrap().complete(
                     &state.config,
@@ -1131,7 +1456,7 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
                 &mut writer,
                 "502 Bad Gateway",
                 "upstream_unreachable",
-                &format!("could not reach the provider: {message}"),
+                &format!("could not reach the provider on route `{route}`"),
             );
         }
     };
@@ -1193,13 +1518,16 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     })();
     // Whatever was used is counted, even if the agent hung up half way.
     if model_call {
-        state.meter.lock().unwrap().complete(
+        let trip = state.meter.lock().unwrap().complete(
             &state.config,
             hash,
             status.is_success(),
             scanner.finish(),
             model.as_deref(),
         );
+        if let Some(trip) = trip {
+            let _ = state.trips.lock().unwrap().send(trip);
+        }
     }
     passed
 }
@@ -1617,5 +1945,490 @@ mod tests {
             MAX_REQUEST_BODY + 1
         );
         assert!(read_request(&mut BufReader::new(huge.as_bytes())).is_err());
+    }
+
+    // ---- Item V: providers through the proxy (docs/PROVIDERS.md) ----
+
+    /// D-140: where a held key travels on a route the operator adds.
+    #[test]
+    fn key_places_parse_and_refuse_what_they_must() {
+        assert_eq!(
+            parse_upstream_key("gemini=header:x-goog-api-key,query:key"),
+            Ok((
+                "gemini".to_string(),
+                vec![
+                    Place::Header("x-goog-api-key".into()),
+                    Place::Query("key".into())
+                ]
+            ))
+        );
+        assert_eq!(
+            parse_upstream_key("deepseek=bearer"),
+            Ok(("deepseek".to_string(), vec![Place::Bearer]))
+        );
+        for bad in [
+            "gemini",
+            "gemini=",
+            "Gemini=bearer",
+            "gemini=basic",
+            "gemini=header:",
+            "gemini=header:X-Goog-Api-Key",
+            "gemini=query:",
+            "gemini=query:a b",
+            "gemini=bearer,bearer",
+            // The built-in routes keep their places (D-54).
+            "anthropic=bearer",
+            "openai=header:x-api-key",
+            // Headers the proxy sets itself, or that belong to one connection.
+            "gemini=header:host",
+            "gemini=header:content-length",
+            "gemini=header:accept-encoding",
+            "gemini=header:expect",
+            "gemini=header:connection",
+            "gemini=header:transfer-encoding",
+            "gemini=header:killhook-call-token",
+        ] {
+            assert!(parse_upstream_key(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// D-141, D-149: `--key-env NAME@route...` ties a key to its routes.
+    /// Only ANTHROPIC_API_KEY and OPENAI_API_KEY may name none, and go to
+    /// their own route; any other key without routes is refused.
+    #[test]
+    fn key_env_routes_parse() {
+        assert_eq!(
+            parse_key_env("G@gemini@geminioai"),
+            Ok(("G".into(), vec!["gemini".into(), "geminioai".into()]))
+        );
+        assert_eq!(
+            parse_key_env("ANTHROPIC_API_KEY"),
+            Ok(("ANTHROPIC_API_KEY".into(), vec!["anthropic".into()]))
+        );
+        assert_eq!(
+            parse_key_env("OPENAI_API_KEY"),
+            Ok(("OPENAI_API_KEY".into(), vec!["openai".into()]))
+        );
+        // A default is by variable name only, and any route may be named.
+        assert_eq!(
+            parse_key_env("OPENAI_API_KEY@xai"),
+            Ok(("OPENAI_API_KEY".into(), vec!["xai".into()]))
+        );
+        let unscoped = parse_key_env("GEMINI_API_KEY").unwrap_err();
+        assert!(
+            unscoped.contains("--key-env GEMINI_API_KEY@<route>"),
+            "{unscoped}"
+        );
+        for bad in [
+            "",
+            "1KEY",
+            "A-KEY",
+            "KILLHOOK_X",
+            "K",
+            "G@",
+            "G@Gemini",
+            "G@gemini@gemini",
+            "@gemini",
+        ] {
+            assert!(parse_key_env(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn routed_keys() -> (Config, [HeldKey; 4]) {
+        let keys = [
+            HeldKey::for_routes(
+                placeholder("G", 4),
+                "g-secret".into(),
+                vec!["gemini".into()],
+            ),
+            HeldKey::for_routes(
+                placeholder("D", 4),
+                "d-secret".into(),
+                vec!["deepseek".into()],
+            ),
+            HeldKey::for_routes(placeholder("R", 4), "r-secret".into(), vec!["recv".into()]),
+            HeldKey::for_routes(
+                placeholder("O", 4),
+                "o-secret".into(),
+                vec!["openai".into()],
+            ),
+        ];
+        let config = Config {
+            key_places: vec![
+                (
+                    "gemini".into(),
+                    vec![
+                        Place::Header("x-goog-api-key".into()),
+                        Place::Query("key".into()),
+                    ],
+                ),
+                ("deepseek".into(), vec![Place::Bearer]),
+            ],
+            held_keys: keys.to_vec(),
+            ..Config::default()
+        };
+        (config, keys)
+    }
+
+    #[test]
+    fn a_held_key_goes_only_to_its_routes_and_its_places() {
+        let (config, _) = routed_keys();
+        let value = |route: &str, checked: bool, name: &str, value: &str| {
+            let places = config.places(route, checked);
+            held_value_on(&config.held_keys, route, &places, name, value).into_owned()
+        };
+        assert_eq!(
+            value("gemini", false, "x-goog-api-key", "killhook-held-G"),
+            "g-secret"
+        );
+        // Not in a place the route has, or not the route's key: as written.
+        assert_eq!(
+            value("gemini", false, "authorization", "Bearer killhook-held-G"),
+            "Bearer killhook-held-G"
+        );
+        assert_eq!(
+            value("deepseek", false, "authorization", "Bearer killhook-held-G"),
+            "Bearer killhook-held-G"
+        );
+        assert_eq!(
+            value("deepseek", false, "authorization", "Bearer killhook-held-D"),
+            "Bearer d-secret"
+        );
+        assert_eq!(
+            value("gemini", false, "x-goog-api-key", "killhook-held-D"),
+            "killhook-held-D"
+        );
+        assert_eq!(
+            value("openai", false, "authorization", "Bearer killhook-held-O"),
+            "Bearer o-secret"
+        );
+        assert_eq!(
+            value("deepseek", false, "authorization", "Bearer killhook-held-O"),
+            "Bearer killhook-held-O"
+        );
+        // A checked route gets only a key scoped to it, as a bearer token
+        // (D-149): never another route's key.
+        assert_eq!(
+            value("recv", true, "authorization", "Bearer killhook-held-R"),
+            "Bearer r-secret"
+        );
+        for other in ["O", "D", "G"] {
+            let sent = format!("Bearer killhook-held-{other}");
+            assert_eq!(value("recv", true, "authorization", &sent), sent);
+        }
+        // An added route with no places sends the placeholder as written,
+        // even its own key's.
+        let local = HeldKey::for_routes(
+            "killhook-held-L".into(),
+            "l-secret".into(),
+            vec!["local".into()],
+        );
+        let places = config.places("local", false);
+        assert_eq!(
+            held_value_on(
+                &[local],
+                "local",
+                &places,
+                "authorization",
+                "Bearer killhook-held-L"
+            ),
+            "Bearer killhook-held-L"
+        );
+    }
+
+    #[test]
+    fn a_query_key_is_put_in_only_where_its_placeholder_is() {
+        let (mut config, _) = routed_keys();
+        config.held_keys[0] = HeldKey::for_routes(
+            placeholder("G", 4),
+            "g+/=&secret".into(),
+            vec!["gemini".into()],
+        );
+        let swap = |route: &str, url: &str| {
+            let places = config.places(route, false);
+            with_query_keys(url, &config.held_keys, route, &places)
+        };
+        let base = "https://g.example/v1beta/models/m:streamGenerateContent";
+        assert_eq!(
+            swap("gemini", &format!("{base}?alt=sse&key=killhook-held-G")),
+            format!("{base}?alt=sse&key=g%2B%2F%3D%26secret")
+        );
+        for unchanged in [
+            base.to_string(),
+            format!("{base}?alt=sse"),
+            format!("{base}?other=killhook-held-G"),
+            format!("{base}?key=killhook-held-D"),
+            format!("{base}?key=not-a-placeholder"),
+        ] {
+            assert_eq!(swap("gemini", &unchanged), unchanged);
+        }
+        // A route without a query place never gets a key in its URL.
+        let deepseek = "https://d.example/chat/completions?key=killhook-held-D";
+        assert_eq!(swap("deepseek", deepseek), deepseek);
+    }
+
+    /// D-142: Gemini's own usage shape.
+    #[test]
+    fn gemini_usage_metadata_is_read() {
+        let gemini = json!({"candidates": [], "usageMetadata": {
+            "promptTokenCount": 9, "toolUsePromptTokenCount": 2,
+            "candidatesTokenCount": 5, "thoughtsTokenCount": 2,
+            "cachedContentTokenCount": 4, "totalTokenCount": 18}});
+        assert_eq!(usage_in(&gemini), used(11, 7));
+        let plain = json!({"usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 4}});
+        assert_eq!(usage_in(&plain), used(3, 4));
+        assert_eq!(usage_in(&json!({"usageMetadata": {}})), None);
+        assert_eq!(usage_in(&json!({"usageMetadata": null})), None);
+    }
+
+    #[test]
+    fn a_json_array_response_is_read_element_by_element() {
+        let body = concat!(
+            r#"[{"candidates":[],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":1}},"#,
+            "\r\n",
+            r#"{"candidates":[],"usageMetadata":{"promptTokenCount":9,"toolUsePromptTokenCount":2,"candidatesTokenCount":5,"thoughtsTokenCount":2}}]"#
+        );
+        let mut scanner = UsageScanner::new("application/json; charset=UTF-8");
+        for piece in body.as_bytes().chunks(13) {
+            scanner.feed(piece);
+        }
+        assert_eq!(scanner.finish(), used(11, 7));
+    }
+
+    #[test]
+    fn sse_comments_ids_and_crlf_line_ends_are_ignored() {
+        let stream = concat!(
+            ": ping\r\n\r\n",
+            ":HTTP_STATUS/200\r\n",
+            "id: 1\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\r\n\r\n",
+            "id: 2\r\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\r\n\r\n",
+            "data: [DONE]\r\n\r\n",
+        );
+        for size in [1, 5, stream.len()] {
+            let mut scanner = UsageScanner::new("text/event-stream");
+            for piece in stream.as_bytes().chunks(size) {
+                scanner.feed(piece);
+            }
+            assert_eq!(scanner.finish(), used(11, 7), "chunk size {size}");
+        }
+    }
+
+    /// D-144.
+    #[test]
+    fn the_model_can_come_from_the_path() {
+        assert_eq!(
+            model_in_path("v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
+                .as_deref(),
+            Some("gemini-2.5-flash")
+        );
+        assert_eq!(
+            model_in_path("v1beta/models/m:generateContent").as_deref(),
+            Some("m")
+        );
+        for none in [
+            "v1/chat/completions",
+            "v1beta/models/m",
+            "v1beta/models/:generateContent",
+            "v1beta/models",
+            "v1/x?q=models/m:generateContent",
+        ] {
+            assert_eq!(model_in_path(none), None, "{none}");
+        }
+    }
+
+    /// D-145.
+    #[test]
+    fn a_dollar_budget_refuses_a_call_that_names_no_model() {
+        let usd = config(Some(Budget::Usd(1.0)), None);
+        let mut meter = Meter::default();
+        let refusal = meter.admit(&usd, None, None).unwrap_err();
+        assert!(refusal.trip.is_none(), "refused, but the run is not held");
+        assert!(refusal.message.contains("no model"), "{}", refusal.message);
+        // Other budgets do not need a model.
+        let tokens = config(Some(Budget::Tokens(10)), None);
+        assert!(Meter::default().admit(&tokens, None, None).is_ok());
+    }
+
+    /// D-143.
+    #[test]
+    fn under_a_token_or_dollar_budget_a_call_with_unread_usage_holds_the_run() {
+        for budget in [Budget::Tokens(1000), Budget::Usd(1.0)] {
+            let config = config(Some(budget), None);
+            let mut meter = Meter::default();
+            assert!(meter.admit(&config, None, Some("big-1")).is_ok());
+            // A failed call bills nothing, and holds nothing.
+            assert_eq!(
+                meter.complete(&config, None, false, None, Some("big-1")),
+                None
+            );
+            assert!(meter.admit(&config, None, Some("big-1")).is_ok());
+            let trip = meter
+                .complete(&config, None, true, None, Some("big-1"))
+                .expect("a trip");
+            assert_eq!(trip.rule, "budget");
+            assert!(
+                trip.reason.contains("usage could not be read"),
+                "{}",
+                trip.reason
+            );
+            assert!(trip.reason.contains("include_usage"), "{}", trip.reason);
+            let refused = meter.admit(&config, None, Some("big-1")).unwrap_err();
+            assert!(
+                refused.message.starts_with("this run is held"),
+                "{}",
+                refused.message
+            );
+            assert!(refused.trip.is_none());
+        }
+        // Under a call budget, or none, such a call is only counted unmetered.
+        for budget in [Some(Budget::Calls(5)), None] {
+            let config = config(budget, None);
+            let mut meter = Meter::default();
+            assert!(meter.admit(&config, None, None).is_ok());
+            assert_eq!(meter.complete(&config, None, true, None, None), None);
+            assert_eq!(meter.unmetered, 1);
+            assert!(meter.admit(&config, None, None).is_ok());
+        }
+    }
+
+    /// A one-connection-at-a-time HTTP server for the proxy's own tests.
+    /// `stream` answers with events every 50 ms until the client goes; the
+    /// time its connection ended is sent on the channel.
+    fn upstream(stream: bool) -> (u16, Receiver<std::time::Instant>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ended, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            for connection in listener.incoming().flatten() {
+                let ended = ended.clone();
+                thread::spawn(move || {
+                    let mut writer = connection.try_clone().unwrap();
+                    let _ = read_request(&mut BufReader::new(connection));
+                    if !stream {
+                        let body = r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+                        let _ = write!(
+                            writer,
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        return;
+                    }
+                    let _ = write!(
+                        writer,
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+                    );
+                    loop {
+                        let event = "data: {\"choices\":[]}\n\n";
+                        let sent = write!(writer, "{:x}\r\n{event}\r\n", event.len())
+                            .and_then(|_| writer.flush());
+                        if sent.is_err() {
+                            let _ = ended.send(std::time::Instant::now());
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                });
+            }
+        });
+        (port, receiver)
+    }
+
+    fn send(port: u16, request: &str) -> TcpStream {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(request.as_bytes()).unwrap();
+        client
+    }
+
+    fn answer(port: u16, request: &str) -> String {
+        let mut text = String::new();
+        let _ = send(port, request).read_to_string(&mut text);
+        text
+    }
+
+    fn call(route: &str, path: &str) -> String {
+        let body = r#"{"model":"m","stream":true}"#;
+        format!(
+            "POST /{route}/{path} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// D-146: a hold or kill closes the streams in flight and refuses new
+    /// calls until a reset.
+    #[test]
+    fn halt_closes_the_streams_in_flight_and_refuses_new_calls_until_cleared() {
+        let (streaming, ended) = upstream(true);
+        let (plain, _) = upstream(false);
+        let (proxy, _trips) = Proxy::start(Config {
+            upstreams: vec![
+                ("slow".into(), format!("http://127.0.0.1:{streaming}")),
+                ("quick".into(), format!("http://127.0.0.1:{plain}")),
+            ],
+            ..Config::default()
+        })
+        .unwrap();
+        let mut client = send(proxy.port(), &call("slow", "v1/chat"));
+        let mut first = [0u8; 64];
+        assert!(client.read(&mut first).unwrap() > 0, "the stream started");
+        let halted = std::time::Instant::now();
+        proxy.halt("held by order o-1");
+        // The upstream connection is closed, and so is the agent's.
+        let closed = ended
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the upstream connection was closed");
+        assert!(closed.duration_since(halted) < Duration::from_secs(2));
+        let mut rest = Vec::new();
+        let _ = client.read_to_end(&mut rest);
+        assert!(
+            !String::from_utf8_lossy(&rest).ends_with("0\r\n\r\n"),
+            "the agent's stream was ended as if complete"
+        );
+        // New calls are refused while held, and pass after a reset.
+        let refused = answer(proxy.port(), &call("quick", "v1/chat"));
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        assert!(refused.contains("held by order o-1"), "{refused}");
+        proxy.clear();
+        let passed = answer(proxy.port(), &call("quick", "v1/chat"));
+        assert!(passed.starts_with("HTTP/1.1 200"), "{passed}");
+    }
+
+    /// A halt does not replace the reason a breaker gave.
+    #[test]
+    fn halt_keeps_a_breakers_reason() {
+        let (proxy, _trips) = Proxy::start(Config::default()).unwrap();
+        proxy.state.meter.lock().unwrap().tripped = Some("budget of 2 calls reached".into());
+        proxy.halt("held by order o-2");
+        assert_eq!(proxy.stats()["tripped"], "budget of 2 calls reached");
+    }
+
+    /// The 502 for an unreachable upstream names the route only: the URL
+    /// may hold a key (D-140).
+    #[test]
+    fn an_unreachable_upstream_is_named_by_its_route_only() {
+        let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let (proxy, _trips) = Proxy::start(Config {
+            upstreams: vec![("gemini".into(), format!("http://127.0.0.1:{port}"))],
+            key_places: vec![("gemini".into(), vec![Place::Query("key".into())])],
+            held_keys: vec![HeldKey::for_routes(
+                HELD_PLACEHOLDER.into(),
+                "q-secret-77".into(),
+                vec!["gemini".into()],
+            )],
+            ..Config::default()
+        })
+        .unwrap();
+        let get = "GET /gemini/v1beta/models?key=killhook-held HTTP/1.1\r\nhost: x\r\n\r\n";
+        let answered = answer(proxy.port(), get);
+        assert!(answered.starts_with("HTTP/1.1 502"), "{answered}");
+        assert!(answered.contains("route `gemini`"), "{answered}");
+        assert!(!answered.contains("q-secret-77"), "{answered}");
+        assert!(!answered.contains(&port.to_string()), "{answered}");
     }
 }

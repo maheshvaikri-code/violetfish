@@ -206,6 +206,8 @@ Examples (placeholders only):
 
 `--key-env NAME@<route>[@<route>…]` ties a key to the routes named. A key with no `@` applies to `anthropic` and `openai` only, as today.
 
+*As decided by the owner on 19 December 2026 (D-149): a key goes only to the routes named for it. Only `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` may name none, and go to their own route. Any other key with no route is refused at start. No key without a route goes to a checked route of the commit check.*
+
 The proxy swaps in a key only on a route it belongs to. A placeholder sent on any other route goes upstream as written, and the provider refuses it.
 
 Why: today either held key can be swapped in on either built-in route. With routes the operator adds, that would let the agent send, say, the Gemini key to the DeepSeek route, or to a local server whose request log it can read. Tying keys to routes keeps each key going only to the provider it was issued by. The placeholder names (`killhook-held`, `killhook-held-NAME`) do not change.

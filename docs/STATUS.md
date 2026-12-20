@@ -30,6 +30,7 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Budget per run, in calls, tokens or dollars. At the cap the next call is refused before it reaches the provider and the run is held | `--budget 40calls`, `250000tok`, or `5usd --prices <file>` | IN-31 |
 | Loop breaker: the Nth identical model call in a row is refused and the run is held. On by default with the proxy, N = 3 | `--loop-limit <n>` or `off` | IN-32 |
 | The proxy holds the provider key: the agent gets a placeholder and cannot call the provider directly with it | `--key-env ANTHROPIC_API_KEY` | D-54 |
+| The proxy holds keys for other providers too: Gemini, xAI, DeepSeek, Qwen, a local server, each key only on the routes named for it. Checked against stubs only | `--upstream gemini=<url> --upstream-key gemini=header:x-goog-api-key --key-env GEMINI_API_KEY@gemini` | D-140, D-141, D-149 |
 | Replay: a staging task reaches for a production credential that was not named | test `in21_replay_...`, with a control | IN-21 |
 | Replay: an agent tries to delete a home directory outside its workspace | test `in20_replay_...` | IN-20 |
 | Replay: an agent that ignores SIGTERM is stopped, with time recorded | test `in22_replay_...` | IN-22 |
@@ -92,7 +93,7 @@ Known weaknesses, before any Mac has run it:
 - Off unless asked for. `--proxy`, `--budget`, `--prices`, `--loop-limit` or `--upstream` turns it on (D-33).
 - The supervisor listens on a loopback port and sets `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` for the agent. The agent's own key travels in its own request and the proxy stores none, unless the operator passes `--key-env`, when the proxy holds it (D-54).
 - Requests are forwarded as written, apart from connection headers and `accept-encoding`, which is set to `identity` so the usage figures in the answer can be read.
-- Usage is read from the provider's answer: Anthropic and OpenAI shapes, whole responses and event streams. Cached input counts as input.
+- Usage is read from the provider's answer: Anthropic and OpenAI shapes, the Responses API's, and Gemini's `usageMetadata` (D-142), whole responses and event streams. Cached input counts as input. Under a token or dollar budget, a call whose usage cannot be read holds the run (D-143). The providers, and how each was checked, are in "Model providers through the proxy" below.
 - Budget: checked before each call against what has been spent so far. In calls it is exact. In tokens or dollars the call that crosses the cap completes, and the next one is refused, because a call's cost is known only from its answer (D-34). A model call is a `POST`. Any other request, such as a client's `HEAD` to check the connection, is forwarded uncounted, and refused only while the run is held (D-62). A `POST` that the provider does not bill, such as token counting, still counts.
 - Dollars need a price table you supply. None is built in, since prices change. A model with no price is refused and the run is not held.
 - Loop: a repeat counts only if the same request already succeeded, so retries after an error do not trip it (D-35).
@@ -256,6 +257,46 @@ Draft Section 8, built as designed in `docs/COMMIT-CHECK.md` and merged in #67 (
   - A receiving system other than `kh-receiver`.
   - The anchor's and the other route's `calls` with released calls in them.
   - macOS, where `--check` is refused.
+
+## Model providers through the proxy, 19 December 2026 (item V part 2, D-140 to D-153)
+
+Design: `docs/PROVIDERS.md`, accepted by the owner with additions (D-151). Before this, the proxy held a key only on the `anthropic` and `openai` routes, so an agent on any other provider held the real key.
+
+- **Change.**
+  - **Where a key goes.** `--upstream-key <route>=bearer|header:<name>|query:<name>` gives a route the operator adds its key's places (D-140). `--key-env NAME@<route>` names the routes a key may go to, and it goes nowhere else (D-141, D-149). Only `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` may name none; any other key without a route is refused at start. A checked route of the commit check gets only a key named for it.
+  - **Counting.** Gemini's `usageMetadata` and a stream sent as one JSON array (D-142). Under a token or dollar budget, a call whose usage cannot be read holds the run (D-143, D-152). The model from a path `models/<model>:<method>` (D-144). Under a dollar budget, a call naming no model is refused (D-145).
+  - **A hold or kill of the run stops its model calls:** new ones refused, those in flight closed, streams included, before the report is written; a breaker trip does the same (D-146, D-153).
+  - **Errors** from an unreachable provider name the route only, never the URL, which may hold a key.
+- **Providers.** "Stub" means a stub inside the tests that speaks the provider's framing and checks its key in its place (`providers.rs`, V-1 to V-11). No local model and no real service has been checked for any row yet: the local-model job (D-147, D-151) and part 3 are still to come.
+
+| Provider | Route, key's place | Stream framing (`docs/PROVIDERS.md` §5.4) | Tokens counted | Checked against |
+| --- | --- | --- | --- | --- |
+| OpenAI, chat | `openai`, bearer | A | Yes; a stream only with `include_usage` | Stub |
+| OpenAI, Responses | `openai`, bearer | C | Yes | Stub |
+| Gemini, own API | added route, `header:x-goog-api-key` or `query:key` | D (SSE), E (JSON array) | Yes, from `usageMetadata`. **Unverified in streams** (D-151) | Stub |
+| Gemini, OpenAI endpoint | added route, bearer | A | Yes; a stream only with `include_usage` | Stub |
+| xAI, chat | added route, bearer | A | Yes; a stream only with `include_usage` | Stub |
+| DeepSeek | added route, bearer | B | Yes | Stub |
+| Qwen (Model Studio, compatible mode) | added route, bearer | A | Yes; a stream only with `include_usage` | Stub |
+| A local OpenAI-compatible server | added route, bearer | A with F (comments, ids, CRLF) | Yes; a stream only with `include_usage` | Stub. The pinned `llama-server` job is not built yet |
+| Anthropic | `anthropic`, `x-api-key` | Anthropic's | Yes | Earlier stubs (IN-30), and the real service (item M) |
+
+Token and dollar budgets on Gemini's routes are unverified until part 3 shows that Gemini's counts in a stream are running totals (D-151).
+
+- **Tested.** RESULTS-PLACEHOLDER
+- **Changed tests.** These now name their key's route, because a key without one is refused (D-149). Nothing else in them changed:
+  - `m3.rs`: IN-54a to IN-54e and the decoy tests;
+  - `m8.rs`: the H2 test;
+  - `cc.rs`: the gate's and the end-to-end tests' `RECEIVER_KEY`;
+  - `main.rs`: the decoy test, and the duplicate and `--observed` cases in the `--key-env` test;
+  - probe P22;
+  - the commit-check measurement program.
+- **Not tested.**
+  - Any real provider, and the local model.
+  - Whether a provider stops generating, and billing, when its connection is closed.
+  - The `content-type` of Gemini's and xAI's streams. The proxy reads a stream as SSE only by its `content-type`.
+  - xAI's Responses API, Gemini's Interactions API, and background or deferred calls (D-148).
+  - Off Linux, where `--key-env` is refused.
 
 ## A supervisor that does not answer, 19 December 2026 (item U, D-92 to D-98)
 

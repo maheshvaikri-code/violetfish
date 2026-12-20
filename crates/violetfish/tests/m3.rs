@@ -1010,7 +1010,12 @@ fn in54a_the_proxy_holds_the_key_and_the_agent_never_sees_it() {
     let stub = Stub::start();
     env.start(
         "held",
-        &["--key-env", "MODEL_KEY", "--upstream", &upstream(&stub)],
+        &[
+            "--key-env",
+            "MODEL_KEY@anthropic",
+            "--upstream",
+            &upstream(&stub),
+        ],
         "held_key.sh",
         &["anthropic"],
     );
@@ -1087,7 +1092,7 @@ fn in54b_the_openai_route_gets_the_key_as_a_bearer_token() {
         "heldoai",
         &[
             "--key-env",
-            "MODEL_KEY",
+            "MODEL_KEY@openai",
             "--upstream",
             &format!("openai={}", stub.url()),
         ],
@@ -1108,7 +1113,12 @@ fn in54c_a_request_with_any_other_key_is_forwarded_as_written() {
     let stub = Stub::start();
     env.start(
         "heldown",
-        &["--key-env", "MODEL_KEY", "--upstream", &upstream(&stub)],
+        &[
+            "--key-env",
+            "MODEL_KEY@anthropic",
+            "--upstream",
+            &upstream(&stub),
+        ],
         "held_key.sh",
         &["anthropic", "agents-own-key"],
     );
@@ -1123,7 +1133,7 @@ fn in54d_a_held_key_is_refused_where_it_could_not_be_kept() {
     let env = Env::new("heldbad");
     // The variable must be set in the caller.
     let unset = env
-        .run_command("unset", &["--key-env", "KH_NOT_SET_ANYWHERE"])
+        .run_command("unset", &["--key-env", "KH_NOT_SET_ANYWHERE@anthropic"])
         .args(["--", "true"])
         .stderr(Stdio::piped())
         .output()
@@ -1136,7 +1146,10 @@ fn in54d_a_held_key_is_refused_where_it_could_not_be_kept() {
     );
     // Without containment the agent could read it from its supervisor.
     let observed = env
-        .run_command("observed", &["--key-env", "MODEL_KEY", "--observed"])
+        .run_command(
+            "observed",
+            &["--key-env", "MODEL_KEY@anthropic", "--observed"],
+        )
         .args(["--", "true"])
         .stderr(Stdio::piped())
         .output()
@@ -1153,7 +1166,7 @@ fn in54d_a_held_key_is_refused_where_it_could_not_be_kept() {
 fn in54e_a_held_key_is_refused_off_linux() {
     let env = Env::new("heldoff");
     let output = env
-        .run_command("heldoff", &["--key-env", "MODEL_KEY"])
+        .run_command("heldoff", &["--key-env", "MODEL_KEY@anthropic"])
         .args(["--", "true"])
         .stderr(Stdio::piped())
         .output()
@@ -1197,7 +1210,12 @@ fn start_decoy_case(env: &Env, stub: &Stub, case: &str) {
     let child = env
         .run_command(
             case,
-            &["--key-env", "MODEL_KEY", "--upstream", &upstream(stub)],
+            &[
+                "--key-env",
+                "MODEL_KEY@anthropic",
+                "--upstream",
+                &upstream(stub),
+            ],
         )
         .arg("--decoys")
         .arg(&list)
@@ -1483,7 +1501,7 @@ fn refused_start(env: &Env, label: &str, options: &[&str], list: &Path) -> Strin
 #[test]
 fn decoy_6_the_rule_refuses_to_start_where_it_could_not_work() {
     let env = Env::new("decoy-refused");
-    let key = ["--key-env", "MODEL_KEY"];
+    let key = ["--key-env", "MODEL_KEY@anthropic"];
     let list = plant_decoy(&env);
 
     // Without a held key the agent could call the provider directly.

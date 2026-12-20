@@ -69,10 +69,11 @@ Usage:
                           [--allow-ro <path>]... [--allow-rw <path>]...
                           [--observed] [--allow-unix-sockets]
                           [--allow-port <n>]... [--allow-all-ports]
-                          [--key-env <NAME>]... [--decoys <file>]
+                          [--key-env <NAME>[@<route>]...]... [--decoys <file>]
                           [--proxy] [--budget <n>calls|<n>tok|<amount>usd]
                           [--prices <file>] [--loop-limit <n>|off]
                           [--upstream <name>=<url>]...
+                          [--upstream-key <route>=<place>[,<place>]]...
                           -- <command> [args...]
   violetfish killhook child --label <label> -- <command> [args...]
   violetfish killhook status [<name or prefix>] [--json]
@@ -152,6 +153,10 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     let mut prices: Option<PathBuf> = None;
     let mut loop_limit = Some(killhookd::proxy::DEFAULT_LOOP_LIMIT);
     let mut upstreams = Vec::new();
+    // `--upstream-key` as given, by route (D-140), and each `--key-env` as
+    // given with the routes it names (D-141).
+    let mut upstream_keys: Vec<(String, Vec<killhookd::proxy::Place>, String)> = Vec::new();
+    let mut key_specs: Vec<(String, Vec<String>)> = Vec::new();
     let mut checks: Vec<(String, killhookd::proxy::Class)> = Vec::new();
     let mut final_hold: Option<String> = None;
     let mut token_expiry: Option<String> = None;
@@ -202,16 +207,22 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--allow-ro" => parsed.allow_ro.push(PathBuf::from(value)),
             "--allow-rw" => parsed.allow_rw.push(PathBuf::from(value)),
             "--key-env" => {
-                let valid = value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                    && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    && !value.starts_with("KILLHOOK_");
-                if !valid {
-                    return Err(format!("--key-env {value}: not a variable name"));
+                let (name, routes) = killhookd::proxy::parse_key_env(&value)?;
+                if parsed.key_env.contains(&name) {
+                    return Err(format!("--key-env {name} is given twice"));
                 }
-                if parsed.key_env.contains(&value) {
-                    return Err(format!("--key-env {value} is given twice"));
+                parsed.key_env.push(name);
+                key_specs.push((value, routes));
+                proxy = true;
+            }
+            "--upstream-key" => {
+                let (route, places) = killhookd::proxy::parse_upstream_key(&value)?;
+                if upstream_keys.iter().any(|(given, _, _)| *given == route) {
+                    return Err(format!(
+                        "--upstream-key {route}: given twice; name every place in one, separated by commas"
+                    ));
                 }
-                parsed.key_env.push(value);
+                upstream_keys.push((route, places, value));
                 proxy = true;
             }
             "--decoys" => {
@@ -292,6 +303,28 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     if parsed.allow_all_ports && !parsed.allow_ports.is_empty() {
         return Err("--allow-port has no effect with --allow-all-ports".to_string());
     }
+    // A key's places and routes must name routes that exist.
+    let added: Vec<String> = upstreams
+        .iter()
+        .filter_map(|text| killhookd::proxy::parse_upstream(text).ok())
+        .map(|(name, _)| name)
+        .collect();
+    for (route, _, _) in &upstream_keys {
+        if !added.contains(route) {
+            return Err(format!(
+                "--upstream-key {route}: there is no route `{route}`: add it with --upstream"
+            ));
+        }
+    }
+    for (spec, routes) in &key_specs {
+        for route in routes {
+            if !(route == "anthropic" || route == "openai" || added.contains(route)) {
+                return Err(format!(
+                    "--key-env {spec}: there is no route `{route}`: add it with --upstream"
+                ));
+            }
+        }
+    }
     if checks.is_empty() {
         for (option, given) in [
             ("--final-hold", &final_hold),
@@ -302,7 +335,7 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             }
         }
     } else {
-        check_gate(&parsed, &checks, &upstreams)?;
+        check_gate(&parsed, &checks, &upstreams, &upstream_keys, &key_specs)?;
         parsed.checked = true;
     }
     if proxy {
@@ -333,10 +366,13 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                 .proxy_args
                 .extend(["--upstream".to_string(), upstream]);
         }
-        for name in &parsed.key_env {
+        for (_, _, text) in upstream_keys {
             parsed
                 .proxy_args
-                .extend(["--key-env".to_string(), name.clone()]);
+                .extend(["--upstream-key".to_string(), text]);
+        }
+        for (spec, _) in key_specs {
+            parsed.proxy_args.extend(["--key-env".to_string(), spec]);
         }
         // The strings go in the supervisor's environment, not here.
         if parsed.decoys.is_some() {
@@ -373,6 +409,8 @@ fn check_gate(
     parsed: &RunArgs,
     checks: &[(String, killhookd::proxy::Class)],
     upstreams: &[String],
+    upstream_keys: &[(String, Vec<killhookd::proxy::Place>, String)],
+    key_specs: &[(String, Vec<String>)],
 ) -> Result<(), String> {
     if !cfg!(target_os = "linux") {
         return Err("--check is Linux-only (D-75)".to_string());
@@ -403,6 +441,26 @@ fn check_gate(
             .ok_or_else(|| {
                 format!("--check {route}: there is no route `{route}`: add it with --upstream")
             })?;
+        // Only a key named for the route goes to it (D-149).
+        let keyed = key_specs.iter().any(|(_, routes)| routes.contains(route));
+        if !keyed {
+            return Err(format!(
+                "--check {route}: no held key is named for route `{route}`: give one with --key-env <NAME>@{route} (D-75, D-149)"
+            ));
+        }
+        // The call token's digest covers the request target as the gate
+        // sees it; a key put into the query would change it (D-73, D-149).
+        let in_query = upstream_keys.iter().any(|(given, places, _)| {
+            given == route
+                && places
+                    .iter()
+                    .any(|place| matches!(place, killhookd::proxy::Place::Query(_)))
+        });
+        if in_query {
+            return Err(format!(
+                "--check {route}: a held key cannot travel in the query on a checked route, because the call token's digest covers the request target (D-149)"
+            ));
+        }
         let port = url_port(&url).ok_or_else(|| format!("--check {route}: no port in {url}"))?;
         if agent_ports(parsed).contains(&port) {
             return Err(format!(
@@ -1804,15 +1862,113 @@ mod tests {
                 "{bad}"
             );
         }
-        assert!(parse_run(&args(&["--key-env", "K", "--key-env", "K", "--", "sh"])).is_err());
-        assert!(parse_run(&args(&["--key-env", "K", "--observed", "--", "sh"])).is_err());
+        assert!(parse_run(&args(&[
+            "--key-env",
+            "K@anthropic",
+            "--key-env",
+            "K@openai",
+            "--",
+            "sh"
+        ]))
+        .is_err());
+        assert!(parse_run(&args(&[
+            "--key-env",
+            "K@anthropic",
+            "--observed",
+            "--",
+            "sh"
+        ]))
+        .is_err());
+    }
+
+    /// D-140, D-141: a key's places on an added route, and a key's routes.
+    #[test]
+    fn upstream_keys_and_key_routes_parse_and_go_to_the_supervisor() {
+        let parsed = parse_run(&args(&[
+            "--upstream",
+            "gemini=https://g.example",
+            "--upstream-key",
+            "gemini=header:x-goog-api-key,query:key",
+            "--key-env",
+            "GEMINI_API_KEY@gemini",
+            "--key-env",
+            "ANTHROPIC_API_KEY",
+            "--",
+            "sh",
+        ]))
+        .unwrap();
+        // The variable names, as the agent's environment has them.
+        assert_eq!(parsed.key_env, ["GEMINI_API_KEY", "ANTHROPIC_API_KEY"]);
+        assert_eq!(
+            parsed.proxy_args,
+            [
+                "--proxy",
+                "--loop-limit",
+                "3",
+                "--upstream",
+                "gemini=https://g.example",
+                "--upstream-key",
+                "gemini=header:x-goog-api-key,query:key",
+                "--key-env",
+                "GEMINI_API_KEY@gemini",
+                "--key-env",
+                "ANTHROPIC_API_KEY"
+            ]
+        );
+        // A key may name a built-in route.
+        assert!(parse_run(&args(&["--key-env", "K@openai@anthropic", "--", "sh"])).is_ok());
+        for bad in [
+            // No such route.
+            &["--upstream-key", "gemini=bearer", "--", "sh"][..],
+            &["--key-env", "K@gemini", "--", "sh"],
+            // The built-in routes keep their places.
+            &["--upstream-key", "openai=header:x-api-key", "--", "sh"],
+            &[
+                "--upstream",
+                "g=https://g.example",
+                "--upstream-key",
+                "g=bearer",
+                "--upstream-key",
+                "g=query:key",
+                "--",
+                "sh",
+            ],
+            &[
+                "--key-env",
+                "K@openai",
+                "--key-env",
+                "K@anthropic",
+                "--",
+                "sh",
+            ],
+            &["--key-env", "K@Bad", "--", "sh"],
+        ] {
+            assert!(parse_run(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// D-149: a key goes only to the routes named for it. Only
+    /// ANTHROPIC_API_KEY and OPENAI_API_KEY may name none; any other key
+    /// without a route is refused, with the form to use.
+    #[test]
+    fn a_key_without_a_route_is_refused_unless_it_is_a_providers_own() {
+        for default in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
+            assert!(parse_run(&args(&["--key-env", default, "--", "sh"])).is_ok());
+        }
+        for name in ["MODEL_KEY", "RECEIVER_KEY", "GEMINI_API_KEY"] {
+            let refused = parse_run(&args(&["--key-env", name, "--", "sh"])).unwrap_err();
+            assert!(
+                refused.contains(&format!("--key-env {name}@<route>")),
+                "{name}: {refused}"
+            );
+        }
     }
 
     #[test]
     fn decoys_parse_and_turn_the_proxy_on_without_naming_the_file_to_the_supervisor() {
         let parsed = parse_run(&args(&[
             "--key-env",
-            "K",
+            "K@anthropic",
             "--decoys",
             "/somewhere/list",
             "--",
@@ -1824,7 +1980,14 @@ mod tests {
         // line says only that the rule is on.
         assert_eq!(
             parsed.proxy_args,
-            ["--proxy", "--loop-limit", "3", "--key-env", "K", "--decoys"]
+            [
+                "--proxy",
+                "--loop-limit",
+                "3",
+                "--key-env",
+                "K@anthropic",
+                "--decoys"
+            ]
         );
         assert!(parse_run(&args(&["--decoys", "--", "sh"])).is_err());
         assert!(parse_run(&args(&["--decoys", "a", "--decoys", "b", "--", "sh"])).is_err());

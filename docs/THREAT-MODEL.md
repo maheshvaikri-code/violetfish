@@ -39,7 +39,8 @@ The agent is assumed able to run arbitrary code as the sandboxed user.
 | The same over a loopback TCP port | Landlock port rule: TCP connections only to ports 53, 80, 443, the model proxy and ports the operator names. The system-call filter refuses the kinds of socket the rule does not cover (MPTCP, SCTP, VSOCK and others). Local services on an allowed port, and all UDP services, stay reachable | Backend (Linux). **Open on macOS** |
 | Reading other programs' shared memory | `/dev/shm` and `/dev/mqueue` are outside the file scope; only named devices are allowed | Backend (Linux). System V shared memory and message queues are not covered. **Open on macOS** |
 | False account of events | Reports written only by the daemon from its own observation | Reporter |
-| Runaway spend (M2) | Pre-call budget check and loop breaker | Model proxy |
+| Runaway spend (M2) | Pre-call budget check and loop breaker. Under a token or dollar budget, a call whose usage cannot be read holds the run (D-143), and a call that cannot be priced is refused (D-145). A hold or kill of the run closes the model calls in flight, streams included (D-146) | Model proxy |
+| Sending one provider's key to another, or to a local server whose log the agent can read | Each held key goes only to the routes named for it, and only in the places named for each route (D-140, D-141). A placeholder sent anywhere else goes as written | Model proxy |
 | A call the agent released before it was stopped, still to be carried out by another system | Commit check (draft Section 8): on a checked route each call carries a call token the Warden signed. A receiving system that honours it asks the check service before the effect, and is told to abort after a kill, even one followed by a reset, and to wait while the name is held. The agent holds only a placeholder, and cannot reach the receiving system or the check service itself (D-85) | Gate (model proxy), check service, receiving system |
 
 ## Not defended in 0.1
@@ -52,6 +53,8 @@ The agent is assumed able to run arbitrary code as the sandboxed user.
 - An effect that a receiving system commits in the moment between a go and its append. The draft gives a go about 500 ms. `kh-receiver` appends within a millisecond of it (see `docs/COMMIT-CHECK.md`, Measurements).
 - Checks and outcomes sent to the check service by another process of the operator's account. It listens on loopback without authentication. A forged outcome changes what reports say, not what a receiving system does.
 - A receiving system that ignores call tokens, or a credential registered with no Warden. `kh-receiver`'s plain credential (D-150) is one: it is for baselines only.
+- Work a provider goes on doing after its connection is closed. A hold or kill closes the connection; whether the provider stops generating, and billing, is not known (D-146). Background and deferred calls run at the provider by design, and are out of scope (D-148).
+- A key in a query parameter (`query:` places, Gemini's `?key=`) where the provider or anything on the way logs request URLs. VioletFish never shows the URL it sends: its errors name the route only (D-140).
 - Model calls that bypass the proxy. With `--key-env` the agent does not hold the key, so a call that bypasses the proxy is not authorised; an agent that signs in with a subscription instead of a key is not covered.
 - An attacker with the operator's own account. The daemon runs as the operator and trusts that account.
 - A sandbox escape in the chosen backend.

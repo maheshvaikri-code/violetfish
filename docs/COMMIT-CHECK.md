@@ -65,7 +65,7 @@ A new `run` option, `--check <route>=<class>`, marks an existing route as checke
 
 The agent never sees the token: the proxy adds it on the way out, and the response is passed back without it.
 
-A checked route needs a held key for that route. With `--observed`, or off Linux, the agent could read its supervisor's environment or KillHook's state directory, so `--check` is refused there, as `--key-env` is (D-54). Today a held key is put in only on the two providers' routes; on a checked route it goes in the `authorization` header, where the agent sent the placeholder.
+A checked route needs a held key for that route. With `--observed`, or off Linux, the agent could read its supervisor's environment or KillHook's state directory, so `--check` is refused there, as `--key-env` is (D-54). Today a held key is put in only on the two providers' routes; on a checked route it goes in the `authorization` header, where the agent sent the placeholder. *Since D-149 (19 December 2026), only a key named for the checked route, with `--key-env NAME@<route>`, goes there, and `--check` is refused without one.*
 
 `--check` on the `anthropic` or `openai` route is refused: those services do not check tokens, so the check would promise what it cannot do.
 
