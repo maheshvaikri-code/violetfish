@@ -300,6 +300,8 @@ Design: `docs/PROVIDERS.md`, accepted by the owner with additions (D-151). Befor
 
 Token and dollar budgets on Gemini's routes are unverified until part 3 shows that Gemini's counts in a stream are running totals (D-151).
 
+Part 3, the real services, is a runbook for the owner: `docs/PROVIDERS-RUNBOOK.md`, with its check `tests/real-providers/check.sh` (D-155). It was rehearsed against llama-server on Aroora on 19 December 2026. No real service has been checked yet.
+
 - **Tested** on Aroora (Ubuntu 26.04.1, kernel 7.0.0-48), on 8fe66c1:
   - `providers.rs`, V-1 to V-11, contained, against the stubs, in each tracking mode and under systemd;
   - unit tests in `proxy.rs` and `main.rs`;
