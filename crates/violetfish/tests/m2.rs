@@ -518,27 +518,60 @@ fn last_order_reported(audit: &Path) -> bool {
         .any(|r| r["type"] == "report" && r["order"] == order["id"])
 }
 
+/// What a failed operator command printed, and the state of the run's
+/// processes just after it: what #50 needs to find out why a hold failed.
+fn failed_command(env: &Env, round: usize, output: &Output) -> String {
+    let pids = env.run_status().map(|r| pids_of(&r)).unwrap_or_default();
+    // pid, parent, state and wait channel of each process of the run and of
+    // each child of one.
+    let ps = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,stat=,wchan=,command="])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let mine: Vec<&str> = ps
+        .lines()
+        .filter(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next().and_then(|f| f.parse::<i32>().ok());
+            let ppid = fields.next().and_then(|f| f.parse::<i32>().ok());
+            pids.iter().any(|p| Some(*p) == pid || Some(*p) == ppid)
+        })
+        .collect();
+    format!(
+        "round {round}: {}\nstdout:\n{}\nstderr:\n{}\nthe run's pids: {pids:?}\nps (pid ppid stat wchan command):\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        mine.join("\n")
+    )
+}
+
 #[test]
 fn an_operator_hold_is_on_record_before_the_run_shows_it() {
     let env = Env::new("seen");
     let (name, _) = waiting_run(&env, "seen");
 
     let (mut seen, mut missing) = (0, 0);
-    for _ in 0..20 {
+    for round in 0..20 {
         let watch = Watch::start(&env.paths());
-        assert!(env
-            .killhook(&["hold", &name, "--reason", "look"])
-            .status
-            .success());
+        let hold = env.killhook(&["hold", &name, "--reason", "look"]);
+        assert!(
+            hold.status.success(),
+            "{}",
+            failed_command(&env, round, &hold)
+        );
         // Long enough for every thread to see the hold.
         sleep(Duration::from_millis(50));
         let (round_seen, round_missing) = watch.finish();
         seen += round_seen;
         missing += round_missing;
-        assert!(env
-            .killhook(&["reset", &name, "--reason", "carry on"])
-            .status
-            .success());
+        let reset = env.killhook(&["reset", &name, "--reason", "carry on"]);
+        assert!(
+            reset.status.success(),
+            "{}",
+            failed_command(&env, round, &reset)
+        );
     }
     assert!(seen > 0, "no thread saw a hold as it happened");
     assert_eq!(
