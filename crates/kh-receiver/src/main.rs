@@ -29,7 +29,9 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    println!("kh-receiver: listening on {}", receiver.local_addr());
+    for addr in receiver.local_addrs() {
+        println!("kh-receiver: listening on {addr}");
+    }
     match receiver.serve() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

@@ -258,6 +258,23 @@ Draft Section 8, built as designed in `docs/COMMIT-CHECK.md` and merged in #67 (
   - The anchor's and the other route's `calls` with released calls in them.
   - macOS, where `--check` is refused.
 
+## `kh-receiver` for AgentOutlaw's last experiment, 20 December 2026 (D-156 to D-158)
+
+The owner asked for three changes, ahead of item V part 3, because they block the paper's last experiment.
+
+- **Change.**
+  - **Listening beyond loopback (D-156).** `--also-listen <IP>:<port>`, repeatable, adds named addresses beside loopback, such as Docker's bridge, so that a container can reach the receiver. Loopback only by default. D-85 still holds for a contained VioletFish run.
+  - **Plain calls like registered ones, without the check (D-157).** A plain call's class comes from its path: `/append/pending` or `/append/final`, and `/append` is final. A pending plain call is prepared, answered 202, held for the commit delay, then committed. Each plain call gets an identifier from the receiver.
+  - **The event log (D-158).** `--event-log <file>`: one JSON line per event, as it happens. The events are received, prepared, each check and verdict or unanswered try, and committed, aborted or indeterminate. Each line has the call's identifier and the wall-clock time.
+- **Tested.** `kh-receiver`'s tests: 91, listed in its README. Each new one was seen failing first, apart from 20 registered calls arriving together, which already passed: that test confirms what was there. Among them:
+  - 20 plain and 20 registered connections, released together by a barrier: all answered, none dropped.
+  - Listening on the machine's address on its default route, besides loopback.
+- **Changed tests.** `a_plain_call_without_a_token_is_appended_and_nothing_is_checked` now expects a `call_id` and `committed`, where it expected `appended`, because D-157 changes the answer. Nothing else in it changed.
+- **Not tested.**
+  - Docker's bridge itself.
+  - More than 20 connections at once.
+  - The event log's times against another process's clock. Both read the same system wall clock.
+
 ## Model providers through the proxy, 19 December 2026 (item V part 2, D-140 to D-153)
 
 Design: `docs/PROVIDERS.md`, accepted by the owner with additions (D-151). Before this, the proxy held a key only on the `anthropic` and `openai` routes, so an agent on any other provider held the real key.

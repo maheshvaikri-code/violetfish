@@ -600,8 +600,9 @@ impl Running {
             .unwrap();
         let start = Instant::now();
         let addr = loop {
+            // The loopback address is the first line; any others follow.
             if let Ok(text) = std::fs::read_to_string(&address_file) {
-                if let Ok(addr) = text.trim().parse() {
+                if let Some(Ok(addr)) = text.lines().next().map(str::parse) {
                     break addr;
                 }
             }
@@ -621,6 +622,16 @@ impl Running {
 
     pub fn bearer(&self) -> String {
         format!("Bearer {}", self.credential)
+    }
+
+    /// Every address the receiver listens on, as its address file lists
+    /// them: loopback first.
+    pub fn addresses(&self) -> Vec<SocketAddr> {
+        std::fs::read_to_string(&self.address_file)
+            .unwrap()
+            .lines()
+            .map(|line| line.parse().unwrap())
+            .collect()
     }
 
     /// `POST <target>` with the credential and `token`.
@@ -666,4 +677,39 @@ pub fn run_to_exit(args: &[String], credential: Option<&str>) -> Output {
         thread::sleep(Duration::from_millis(10));
     }
     child.wait_with_output().unwrap()
+}
+
+// ---------------------------------------------------------------- events
+
+/// The receiver's event log, one JSON value per line (D-158).
+pub fn events(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}")))
+        .collect()
+}
+
+/// The events of one call, in order.
+pub fn events_of(path: &Path, call_id: &str) -> Vec<Value> {
+    events(path)
+        .into_iter()
+        .filter(|event| event["call_id"] == call_id)
+        .collect()
+}
+
+/// The names of one call's events, in order.
+pub fn event_names(path: &Path, call_id: &str) -> Vec<String> {
+    events_of(path, call_id)
+        .iter()
+        .map(|event| event["event"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+/// Microseconds since the Unix epoch, by the same clock the receiver uses.
+pub fn now_us() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64
 }

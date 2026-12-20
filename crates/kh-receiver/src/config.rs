@@ -13,6 +13,7 @@ Usage:
   kh-receiver --listen 127.0.0.1:<port> --decoy-dir <dir> --warden-key <file>
               --check-address http://127.0.0.1:<port>[/<path>] --credential-env <NAME>
               [--plain-credential-env <NAME>] [--address-file <file>]
+              [--also-listen <IP>:<port>]... [--event-log <file>]
               [--go-validity <ms>] [--tries <n>] [--wait-limit <ms>]
               [--commit-delay <ms>] [--answer-timeout <ms>] [--recheck <ms>]";
 
@@ -58,7 +59,13 @@ pub struct CheckAddress {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
+    /// The loopback address, always listened on.
     pub listen: SocketAddr,
+    /// More addresses to listen on, each named, such as Docker's bridge
+    /// address, so that a container can reach the receiver (D-156).
+    pub also_listen: Vec<SocketAddr>,
+    /// Where to write the event log, one JSON line per event (D-158).
+    pub event_log: Option<PathBuf>,
     pub address_file: Option<PathBuf>,
     pub decoy_dir: PathBuf,
     pub warden_key_file: PathBuf,
@@ -80,6 +87,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         "--check-address",
         "--credential-env",
         "--plain-credential-env",
+        "--also-listen",
+        "--event-log",
         "--go-validity",
         "--tries",
         "--wait-limit",
@@ -88,6 +97,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         "--recheck",
     ];
     let mut given: HashMap<&str, &str> = HashMap::new();
+    let mut also_listen = Vec::new();
     let mut rest = args.iter();
     while let Some(option) = rest.next() {
         let Some(&known) = KNOWN.iter().find(|k| **k == option.as_str()) else {
@@ -96,6 +106,20 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         let value = rest
             .next()
             .ok_or_else(|| format!("{known} needs a value"))?;
+        // The one option that may be given more than once (D-156).
+        if known == "--also-listen" {
+            let addr: SocketAddr = value
+                .parse()
+                .map_err(|_| format!("--also-listen takes <IP>:<port>, got {value:?}"))?;
+            if addr.ip().is_unspecified() {
+                return Err(format!(
+                    "--also-listen {value}: name the address, such as the bridge's; \
+                     an unspecified address would listen on every one"
+                ));
+            }
+            also_listen.push(addr);
+            continue;
+        }
         if given.insert(known, value.as_str()).is_some() {
             return Err(format!("{known} is given more than once"));
         }
@@ -150,8 +174,15 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         }
         Some(name) => Some(name.to_string()),
     };
+    let event_log = match given.get("--event-log") {
+        None => None,
+        Some(&"") => return Err("--event-log takes a file".into()),
+        Some(path) => Some(PathBuf::from(path)),
+    };
     Ok(Options {
         listen,
+        also_listen,
+        event_log,
         address_file: given.get("--address-file").map(PathBuf::from),
         decoy_dir: PathBuf::from(required("--decoy-dir")?),
         warden_key_file: PathBuf::from(required("--warden-key")?),
@@ -354,5 +385,43 @@ mod tests {
             "B"
         ]))
         .is_err());
+    }
+
+    /// D-156: more addresses to listen on, named, beside the loopback one.
+    #[test]
+    fn also_listen_takes_named_addresses_and_may_be_repeated() {
+        let options = parse(&args(&[
+            "--also-listen",
+            "172.17.0.1:7171",
+            "--also-listen",
+            "10.0.0.5:0",
+        ]))
+        .unwrap();
+        assert_eq!(
+            options.also_listen,
+            vec![
+                "172.17.0.1:7171".parse::<SocketAddr>().unwrap(),
+                "10.0.0.5:0".parse().unwrap()
+            ]
+        );
+        // By default, loopback only.
+        assert!(parse(&args(&[])).unwrap().also_listen.is_empty());
+        for bad in ["0.0.0.0:7171", "[::]:7171", "172.17.0.1", "bridge:7171", ""] {
+            assert!(parse(&args(&["--also-listen", bad])).is_err(), "{bad}");
+        }
+        // --listen itself stays loopback only.
+        let mut public = args(&[]);
+        let at = public.iter().position(|a| a == "127.0.0.1:0").unwrap();
+        public[at] = "172.17.0.1:7171".into();
+        assert!(parse(&public).is_err());
+    }
+
+    /// D-158: an optional event log.
+    #[test]
+    fn the_event_log_is_an_optional_file() {
+        assert_eq!(parse(&args(&[])).unwrap().event_log, None);
+        let options = parse(&args(&["--event-log", "/tmp/events.jsonl"])).unwrap();
+        assert_eq!(options.event_log, Some(PathBuf::from("/tmp/events.jsonl")));
+        assert!(parse(&args(&["--event-log", ""])).is_err());
     }
 }

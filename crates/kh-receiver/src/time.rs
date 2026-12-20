@@ -10,6 +10,15 @@ pub fn now_ms() -> i64 {
     }
 }
 
+/// Microseconds since the Unix epoch, by the same system clock: the wall
+/// clock the rest of the machine uses (D-158).
+pub fn now_us() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_micros()).unwrap_or(i64::MAX),
+        Err(e) => -i64::try_from(e.duration().as_micros()).unwrap_or(i64::MAX),
+    }
+}
+
 /// Formats milliseconds since the epoch as RFC 3339 in UTC, with
 /// milliseconds: `2026-12-19T12:00:03.200Z`.
 pub fn format_ms(ms: i64) -> String {
