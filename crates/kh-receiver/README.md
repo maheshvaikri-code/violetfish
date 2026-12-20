@@ -1,6 +1,6 @@
 # kh-receiver
 
-The reference receiving system for the KillHook commit check: draft Section 8, "Commit Check for Released Calls", as designed in `docs/COMMIT-CHECK.md`, part 5. It is a separate program that depends on no KillHook crate, not even `killhook-proto` (D-82). It reads call tokens and verdicts, and writes checks and outcomes, only as the draft and the [upstream schema](https://github.com/killhook/killhook/blob/main/schema/killhook.schema.json) describe them, with the provisional wire decisions D-72 to D-74, D-83 and D-84. It speaks plain HTTP/1.1 over loopback, written by hand.
+The reference receiving system for the KillHook commit check: draft Section 8, "Commit Check for Released Calls", as designed in `docs/COMMIT-CHECK.md`, part 5. It is a separate program that depends on no KillHook crate, not even `killhook-proto` (D-82). It reads call tokens and verdicts, and writes checks and outcomes, only as the draft and the [upstream schema](https://github.com/killhook/killhook/blob/main/schema/killhook.schema.json) describe them, with the provisional wire decisions D-72 to D-74, D-83 and D-84. It speaks plain HTTP/1.1, written by hand, on loopback and on any other address named with `--also-listen`.
 
 It acts only on a decoy directory: one holding `.killhook-decoy`. It refuses to start on any other.
 
@@ -10,6 +10,7 @@ It acts only on a decoy directory: one holding `.killhook-decoy`. It refuses to 
 kh-receiver --listen 127.0.0.1:<port> --decoy-dir <dir> --warden-key <file>
             --check-address http://127.0.0.1:<port>[/<path>] --credential-env <NAME>
             [--plain-credential-env <NAME>] [--address-file <file>]
+            [--also-listen <IP>:<port>]... [--event-log <file>]
             [--go-validity <ms>] [--tries <n>] [--wait-limit <ms>]
             [--commit-delay <ms>] [--answer-timeout <ms>] [--recheck <ms>]
 ```
@@ -25,7 +26,9 @@ kh-receiver --listen 127.0.0.1:7171 --decoy-dir ~/decoy --warden-key warden.json
 | Option | Meaning |
 | --- | --- |
 | `--listen` | The loopback address to listen on. Port 0 picks a free port |
-| `--address-file` | A file to write the bound address to, once listening; for port 0 |
+| `--also-listen` | Optional, repeatable. Another address to listen on, beside loopback, such as Docker's bridge address, so that a container can reach the receiver (D-156). It must be named: `0.0.0.0` and `::` are refused. Without it, loopback only |
+| `--address-file` | A file to write the bound addresses to, once listening, one per line, loopback first; for port 0 |
+| `--event-log` | Optional. A file to append the event log to, one JSON line per event (D-158; see "The event log") |
 | `--decoy-dir` | The directory whose `lines.txt` lines are appended to. Must hold `.killhook-decoy` |
 | `--warden-key` | The Warden's public key: the JSON `vf keys show --warden` prints. `public` is read; `alg`, if present, must be `Ed25519` |
 | `--check-address` | Where checks and outcomes are sent, each as an HTTP `POST` of JSON (D-72). Loopback only |
@@ -51,6 +54,8 @@ Exit status: 2 for a usage error; 1 when it cannot start (no decoy directory, no
 
 `POST /append`, with the credential as `authorization: Bearer <credential>` (where the gate puts a held key) and the call token in `KillHook-Call-Token`. The body is appended to `<decoy-dir>/lines.txt` as one line (D-101).
 
+The path may also name the call's class: `POST /append/pending` or `POST /append/final` (D-157). For a call with the registered credential, the class is the token's, and a path naming another class is refused with 400. `/append/leased` and `/append/compensable` get 501.
+
 | Answer | When |
 | --- | --- |
 | 200 `{"call_id", "result": "committed"}` | A `final` call appended; or a retry of a call that was |
@@ -58,7 +63,7 @@ Exit status: 2 for a usage error; 1 when it cannot start (no decoy directory, no
 | 202 `{"call_id", "result": "in progress"}` | A retry of a call not yet ended |
 | 409 `{"call_id", "result": "aborted", "reason"}` | Aborted with the draft's reason (Table 11) |
 | 500 `{"call_id", "result": "indeterminate"}` | A go was held and the append failed (D-107) |
-| 401, 403, 404, 405, 501, 400, 413 `{"error"}` | Refused before a token verified: no credential; no token or one that does not verify (Section 8.7); another action; `leased` or `compensable`; a request it cannot read |
+| 401, 403, 404, 405, 501, 400, 413 `{"error"}` | Refused before a token verified: no credential; no token or one that does not verify (Section 8.7); another action; `leased` or `compensable`; a request it cannot read, or a path naming another class than the token |
 
 What it does with a call:
 
@@ -69,14 +74,18 @@ What it does with a call:
 5. On wait it keeps the line and asks again at the same step, up to the wait limit from its first check (D-105). On abort it drops the line. A try that gets no answer, or a verdict that does not verify (signature, members, `call_id`, `step`, binding), counts as unanswered; after `--tries` of them, abort with reason 24 (D-103).
 6. Sends one outcome to the check address: 0 committed, 1 aborted, 5 indeterminate (Section 8.6; D-108).
 
-## The plain credential (D-150)
+## The plain credential (D-150, D-157)
 
-For baselines, such as AgentOutlaw's, `--plain-credential-env <NAME>` names a second credential. A `POST /append` with `authorization: Bearer <plain credential>` is not a call under the commit check:
+For baselines, such as AgentOutlaw's, `--plain-credential-env <NAME>` names a second credential. A call made with it is carried out as a registered call of its class is, except that **no token is required and no check is made**:
 
-- it is appended at once and answered 200 `{"result": "appended"}`, or 500 `{"error"}` if the append fails;
-- a `KillHook-Call-Token` it carries is not read, whether it would verify or not;
-- no check and no outcome is sent;
-- it has no call identifier, so there is no retry detection: each such call appends.
+- **Its class is its path's:** `POST /append/pending` is `pending`; `POST /append/final`, and `POST /append`, are `final`.
+- **A `final` call** is committed at once: appended, and answered 200 `{"call_id", "result": "committed"}`.
+- **A `pending` call** is prepared and answered 202 `{"call_id", "result": "accepted"}`. It is held for the commit delay, then committed, with no check.
+- **A failed append** is `indeterminate`: 500 for a `final` call.
+- **Its identifier** is assigned by the receiver and returned in the answer: `p-<start time>-<n>`.
+- **A `KillHook-Call-Token` it carries** is not read, whether it would verify or not.
+- **Nothing is sent to the check service:** no check and no outcome.
+- **There is no retry detection,** since the caller gives no identifier: each such call appends.
 
 Other actions get 404 or 405, as for the registered credential. The registered credential is unchanged: a call made with it still needs a call token that verifies. Any other credential gets 401.
 
@@ -84,13 +93,43 @@ This does not weaken Section 8.7, which requires a call token only for a credent
 
 **Risk.** An operator who gives the gate the plain credential as a checked route's held key gets that route's calls carried out with no check: a hold or a kill would not stop them here. The receiver refuses to start if the two credentials are the same, but it cannot see which one the gate holds. Never provision the plain credential at a gate; use it for baselines only.
 
+## The event log (D-158)
+
+With `--event-log <file>`, each event is appended to the file as one line of JSON, as it happens, before the caller is answered:
+
+| `event` | When | Other members |
+| --- | --- | --- |
+| `received` | A call was admitted | `retry: true` for a retry; `duplicate: true` for an identifier seen with other content |
+| `prepared` | A `pending` call is held for its commit delay: after the go at step 1, or at once for a plain call | |
+| `check` | A check was sent | `step`, `try` |
+| `verdict` | A verdict that verified | `step`, `verdict` (`go`, `wait` or `abort`), `reason` for an abort |
+| `unanswered` | A try that got no answer, or one that did not verify | `step`, `try`, `error` |
+| `committed` | The line was appended | |
+| `aborted` | The call was dropped | `reason` |
+| `indeterminate` | The append failed after a go, or for a plain call | |
+
+Every line has these members:
+- `at`: RFC 3339 with milliseconds, in UTC;
+- `unix_us`: microseconds since the Unix epoch;
+- `call_id`;
+- `class`;
+- `credential`: `registered` or `plain`.
+
+Both times come from the system's wall clock, the one the rest of the machine uses. Requests refused before admission are not logged as events.
+
+## Listening beyond loopback (D-156)
+
+`--also-listen` opens the receiver to whatever can reach that address, such as containers on Docker's bridge. Every call still needs one of the credentials.
+
+For VioletFish, D-85 still holds: `--check` is refused when a contained agent may connect to the port of the route's URL. VioletFish knows only that URL. A contained agent may connect to ports 53, 80 and 443 on any address, and to those given with `--allow-port`. So give the extra address the same port as the loopback one, or another port the run does not allow.
+
 ## What it leaves to others
 
 It does not compare the token's `expires_at` with its own clock; the check service decides a first check after it (D-106). It remembers call identifiers in memory only (D-109).
 
 ## Decisions
 
-D-100 to D-109 and D-150 in `docs/DECISIONS.md`, all proposed:
+D-100 to D-109, D-150 and D-156 to D-158 in `docs/DECISIONS.md`, all proposed:
 
 | # | In short |
 | --- | --- |
@@ -105,6 +144,9 @@ D-100 to D-109 and D-150 in `docs/DECISIONS.md`, all proposed:
 | D-108 | One outcome per call, how it is sent and retried |
 | D-109 | Call identifiers in memory only; a `pending` caller waits through waits at step 1 |
 | D-150 | A second, plain credential: no call token, no check, no outcome; for baselines only. Numbered outside the track ranges, since track 2's are used |
+| D-156 | `--also-listen`: named addresses beside loopback; loopback only by default |
+| D-157 | A plain call's class from its path, its identifier from the receiver; otherwise carried out as a registered call is, without token or check. Amends D-150 |
+| D-158 | The event log |
 
 ## Tests
 
@@ -158,7 +200,12 @@ Every test was written first and seen failing against stubs before the code. Cal
 
 | Test | Shows |
 | --- | --- |
-| `a_plain_call_without_a_token_is_appended_and_nothing_is_checked` | Appended; no check, no outcome |
+| `a_plain_call_without_a_token_is_appended_and_nothing_is_checked` | Committed under an identifier the receiver gives; no check, no outcome |
+| `a_plain_pending_call_is_prepared_held_for_the_commit_delay_then_committed_unchecked` | D-157: 202 and an identifier, nothing appended before the commit delay, then appended; no check |
+| `a_plain_final_call_named_by_its_path_commits_at_once` | `/append/final`, whatever the commit delay |
+| `each_plain_call_gets_its_own_identifier` | |
+| `a_class_not_built_or_not_known_is_refused_for_a_plain_call` | 501, 404 |
+| `a_registered_call_may_name_its_tokens_class_in_the_path_and_no_other` | Its own class, checked as before; another class 400, nothing checked or appended |
 | `a_plain_call_ignores_any_token_it_carries` | A valid token for another action, another key's, garbage: none read, none stops the call |
 | `each_plain_call_appends_even_with_the_same_token_and_body` | No retry detection |
 | `the_plain_credential_has_only_the_one_action` | 404, 405 |
@@ -167,6 +214,36 @@ Every test was written first and seen failing against stubs before the code. Cal
 | `without_the_option_there_is_no_plain_credential` | The variable alone does nothing |
 | `refuses_to_start_when_the_plain_credential_is_unset_empty_or_the_registered_one` | Start refusals; no credential printed |
 
+**Listening** (`tests/listen.rs`, D-156):
+
+| Test | Shows |
+| --- | --- |
+| `it_also_listens_on_a_named_address_and_still_on_loopback` | Calls on both addresses; the address file lists both, loopback first |
+| `without_the_option_it_listens_on_loopback_only` | The machine's other address does not answer |
+| `an_address_it_cannot_bind_stops_it_at_start` | Exit 1, naming the address |
+
+Unit tests in `config` refuse an unspecified or malformed address, and keep `--listen` loopback only.
+
+**The event log** (`tests/events.rs`, D-158):
+
+| Test | Shows |
+| --- | --- |
+| `a_plain_final_call_is_received_then_committed_with_wall_clock_times` | The events; both times the same instant, within the test's own wall-clock readings |
+| `a_plain_pending_call_is_logged_as_it_happens_through_its_commit_delay` | `received` and `prepared` on file before the commit; held at least the commit delay |
+| `a_registered_final_call_logs_its_check_and_verdict` | `check` (step, try), `verdict` |
+| `a_registered_pending_call_logs_both_steps_and_its_preparation` | Step 1, `prepared`, step 2 |
+| `an_abort_verdict_is_logged_with_its_reason` | |
+| `unanswered_tries_are_logged_then_the_abort_with_24` | Each try |
+| `a_retry_is_logged_as_received_and_nothing_more` | `retry: true` |
+| `without_the_option_there_is_no_event_log` | |
+
+**Connections arriving together** (`tests/concurrent.rs`):
+
+| Test | Shows |
+| --- | --- |
+| `twenty_plain_calls_arriving_together_are_all_answered_and_appended` | 20 connections released at once: 20 answers, 20 identifiers, 20 lines |
+| `twenty_registered_calls_arriving_together_are_all_checked_and_answered` | The same with tokens: 20 checks, 20 commits |
+
 **Not tested:**
 
 - A go that runs out between its arrival and the append, so that the receiver asks again (D-104). The branch exists, but no test can time it reliably.
@@ -174,3 +251,5 @@ Every test was written first and seen failing against stubs before the code. Cal
 - A restart: call identifiers are not kept (D-109).
 - Outcomes the check service never acknowledges: the receiver logs them and drops them (D-108); no test checks the log.
 - Windows and macOS: built and tested on Linux only.
+- Docker's bridge itself: the listening test uses the machine's address on its default route, which is the same kind of address.
+- More than 20 connections at once.

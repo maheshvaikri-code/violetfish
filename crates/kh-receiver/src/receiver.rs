@@ -11,10 +11,11 @@
 //! One outcome is sent for each call (Section 8.6).
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -54,7 +55,8 @@ pub fn decoy_dir(dir: &Path) -> Result<PathBuf, String> {
 
 /// A receiver that has registered and is listening.
 pub struct Receiver {
-    listener: TcpListener,
+    /// The loopback listener first, then one for each `--also-listen`.
+    listeners: Vec<TcpListener>,
     shared: Arc<Shared>,
 }
 
@@ -99,18 +101,38 @@ impl Receiver {
             .map_err(|e| e.to_string())
             .and_then(|text| WardenKey::from_record(&text))
             .map_err(|e| format!("the Warden key {}: {e}", key_file.display()))?;
-        let listener = TcpListener::bind(options.listen)
-            .map_err(|e| format!("cannot listen on {}: {e}", options.listen))?;
-        let bound = listener.local_addr().map_err(|e| e.to_string())?;
+        // Loopback first, then each named address (D-156).
+        let mut listeners = Vec::new();
+        let mut bound = String::new();
+        for addr in std::iter::once(&options.listen).chain(&options.also_listen) {
+            let listener =
+                TcpListener::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+            let local = listener.local_addr().map_err(|e| e.to_string())?;
+            bound.push_str(&format!("{local}\n"));
+            listeners.push(listener);
+        }
+        let events = match &options.event_log {
+            None => None,
+            Some(path) => Some(Mutex::new(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .map_err(|e| format!("the event log {}: {e}", path.display()))?,
+            )),
+        };
         if let Some(file) = &options.address_file {
             let partial = file.with_extension("partial");
-            std::fs::write(&partial, format!("{bound}\n"))
+            std::fs::write(&partial, bound)
                 .and_then(|()| std::fs::rename(&partial, file))
                 .map_err(|e| format!("the address file {}: {e}", file.display()))?;
         }
         Ok(Receiver {
-            listener,
+            listeners,
             shared: Arc::new(Shared {
+                events,
+                plain_calls: AtomicU64::new(0),
+                started_ms: time::now_ms(),
                 key,
                 credential,
                 plain,
@@ -123,24 +145,44 @@ impl Receiver {
         })
     }
 
+    /// The loopback address.
     pub fn local_addr(&self) -> SocketAddr {
-        self.listener
+        self.listeners[0]
             .local_addr()
             .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)))
     }
 
-    /// Answers calls, each on its own thread, until the process ends.
+    /// Every address listened on, loopback first.
+    pub fn local_addrs(&self) -> Vec<SocketAddr> {
+        self.listeners
+            .iter()
+            .filter_map(|l| l.local_addr().ok())
+            .collect()
+    }
+
+    /// Answers calls on every address, each on its own thread, until the
+    /// process ends.
     pub fn serve(self) -> Result<(), String> {
-        for stream in self.listener.incoming() {
-            match stream {
-                Ok(stream) => {
-                    let shared = self.shared.clone();
-                    thread::spawn(move || shared.handle(stream));
-                }
-                Err(e) => log(&format!("accept: {e}")),
-            }
+        let mut listeners = self.listeners.into_iter();
+        let first = listeners.next().ok_or("no address to listen on")?;
+        for listener in listeners {
+            let shared = self.shared.clone();
+            thread::spawn(move || accept(&listener, &shared));
         }
+        accept(&first, &self.shared);
         Ok(())
+    }
+}
+
+fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let shared = shared.clone();
+                thread::spawn(move || shared.handle(stream));
+            }
+            Err(e) => log(&format!("accept: {e}")),
+        }
     }
 }
 
@@ -148,8 +190,56 @@ impl Receiver {
 enum Admitted {
     /// A call under the commit check, with its verified token.
     Call(CallToken),
-    /// A call made with the plain credential (D-150).
+    /// A call made with the plain credential (D-150), of the class its path
+    /// names, `final` by default (D-157).
+    Plain(Class),
+}
+
+/// Which credential a call was made with, as the event log says it.
+#[derive(Debug, Clone, Copy)]
+enum Credential {
+    Registered,
     Plain,
+}
+
+impl Credential {
+    fn as_str(self) -> &'static str {
+        match self {
+            Credential::Registered => "registered",
+            Credential::Plain => "plain",
+        }
+    }
+}
+
+fn class_name(class: Class) -> &'static str {
+    match class {
+        Class::Pending => "pending",
+        Class::Leased => "leased",
+        Class::Compensable => "compensable",
+        Class::Final => "final",
+    }
+}
+
+/// What a request's path names (D-157): `/append`, or `/append/<class>`.
+enum Action {
+    /// `/append`: the class is the token's, or `final` for a plain call.
+    Append,
+    /// `/append/pending` or `/append/final`.
+    Class(Class),
+    /// `/append/leased` or `/append/compensable`: not built (D-79).
+    NotBuilt,
+    /// Anything else.
+    Unknown,
+}
+
+fn action(path: &str) -> Action {
+    match path {
+        "/append" => Action::Append,
+        "/append/pending" => Action::Class(Class::Pending),
+        "/append/final" => Action::Class(Class::Final),
+        "/append/leased" | "/append/compensable" => Action::NotBuilt,
+        _ => Action::Unknown,
+    }
 }
 
 /// How a call ended, as recorded for retries.
@@ -169,6 +259,13 @@ struct Seen {
 }
 
 struct Shared {
+    /// The event log, if one was asked for (D-158).
+    events: Option<Mutex<File>>,
+    /// Counts plain calls, for the identifiers the receiver gives them.
+    plain_calls: AtomicU64,
+    /// When this receiver started, to keep its plain call identifiers
+    /// apart from another run's.
+    started_ms: i64,
     key: WardenKey,
     credential: String,
     /// A second credential, accepted without a call token and never
@@ -233,7 +330,7 @@ impl Shared {
         };
         match self.admit(&request) {
             Ok(Admitted::Call(token)) => self.carry_out(stream, &request, token),
-            Ok(Admitted::Plain) => self.append_plain(stream, &request),
+            Ok(Admitted::Plain(class)) => self.append_plain(stream, &request, class),
             Err((status, message)) => {
                 log(&format!("refused a call: {message}"));
                 refuse(&mut stream, status, &message);
@@ -259,15 +356,27 @@ impl Shared {
                 "the call does not carry this receiver's credential".into(),
             ));
         }
-        if request.path() != "/append" {
-            return Err((404, "the only action is POST /append".into()));
+        let action = action(request.path());
+        if matches!(action, Action::Unknown) {
+            return Err((
+                404,
+                "the only action is POST /append, or /append/<class>".into(),
+            ));
         }
         if request.method != "POST" {
             return Err((405, "the only action is POST /append".into()));
         }
+        let in_path = match action {
+            Action::NotBuilt => {
+                return Err((501, "only pending and final calls are implemented".into()))
+            }
+            Action::Class(class) => Some(class),
+            Action::Append | Action::Unknown => None,
+        };
         if plain {
-            // Not a call under the commit check: any token is not read.
-            return Ok(Admitted::Plain);
+            // Not a call under the commit check: any token is not read. Its
+            // class is the path's, final by default (D-157).
+            return Ok(Admitted::Plain(in_path.unwrap_or(Class::Final)));
         }
         let token = request
             .header(CALL_TOKEN_HEADER)
@@ -275,12 +384,70 @@ impl Shared {
             .ok_or((403, "the call carries no call token".to_string()))?;
         let token = wire::verify_call_token(token, &self.key)
             .map_err(|e| (403, format!("the call token does not verify: {e}")))?;
+        if let Some(class) = in_path.filter(|class| *class != token.class) {
+            return Err((
+                400,
+                format!(
+                    "the path names a {} call, and the call token a {} one",
+                    class_name(class),
+                    class_name(token.class)
+                ),
+            ));
+        }
         match token.class {
             Class::Pending | Class::Final => Ok(Admitted::Call(token)),
             Class::Leased | Class::Compensable => {
                 Err((501, "only pending and final calls are implemented".into()))
             }
         }
+    }
+
+    /// Writes one event to the event log, if there is one, as it happens
+    /// (D-158): the time by the wall clock, the call, and `extra`.
+    fn event(
+        &self,
+        call_id: &str,
+        class: Class,
+        credential: Credential,
+        name: &str,
+        extra: serde_json::Value,
+    ) {
+        let Some(file) = &self.events else {
+            return;
+        };
+        let us = time::now_us();
+        let mut record = json!({
+            "at": time::format_ms(us.div_euclid(1000)),
+            "unix_us": us,
+            "event": name,
+            "call_id": call_id,
+            "class": class_name(class),
+            "credential": credential.as_str(),
+        });
+        if let Some(fields) = extra.as_object() {
+            for (key, value) in fields {
+                record[key] = value.clone();
+            }
+        }
+        let mut line = record.to_string();
+        line.push('\n');
+        if let Err(e) = lock(file).write_all(line.as_bytes()) {
+            log(&format!("the event log: {e}"));
+        }
+    }
+
+    fn call_event(&self, token: &CallToken, name: &str, extra: serde_json::Value) {
+        self.event(&token.id, token.class, Credential::Registered, name, extra);
+    }
+
+    /// The event for how a call ended.
+    fn finish_event(&self, call_id: &str, class: Class, credential: Credential, finish: Finish) {
+        let (name, extra) = match finish {
+            Finish::Committed => ("committed", json!({})),
+            Finish::Aborted(reason) => ("aborted", json!({ "reason": reason })),
+            Finish::Indeterminate => ("indeterminate", json!({})),
+        };
+        self.event(call_id, class, credential, name, extra);
     }
 
     fn carry_out(&self, mut stream: TcpStream, request: &Request, token: CallToken) {
@@ -291,12 +458,15 @@ impl Shared {
                 // A retry gets what was recorded; other content is reason 23,
                 // with no outcome, since the call has its own.
                 let finish = if seen.content == content {
+                    self.call_event(&token, "received", json!({ "retry": true }));
                     seen.finish
                 } else {
                     log(&format!(
                         "call {}: seen before with other content",
                         token.id
                     ));
+                    self.call_event(&token, "received", json!({ "duplicate": true }));
+                    self.call_event(&token, "aborted", json!({ "reason": 23 }));
                     Some(Finish::Aborted(23))
                 };
                 drop(calls);
@@ -304,6 +474,7 @@ impl Shared {
                 return respond(&mut stream, status, &body);
             }
             let mismatch = content != token.digest;
+            self.call_event(&token, "received", json!({}));
             calls.insert(
                 token.id.clone(),
                 Seen {
@@ -326,6 +497,7 @@ impl Shared {
             if let Err(reason) = self.obtain_go(&token, 1, &mut first_check) {
                 return self.end(&token, Finish::Aborted(reason), Some(&mut stream));
             }
+            self.call_event(&token, "prepared", json!({}));
             respond(
                 &mut stream,
                 202,
@@ -371,6 +543,7 @@ impl Shared {
         if let Some(seen) = lock(&self.calls).get_mut(&token.id) {
             seen.finish = Some(finish);
         }
+        self.finish_event(&token.id, token.class, Credential::Registered, finish);
         log(&format!("call {}: {finish:?}", token.id));
         if let Some(stream) = caller {
             let (status, body) = answer(&token.id, Some(finish));
@@ -397,17 +570,34 @@ impl Shared {
         let limit = Duration::from_millis(self.times.wait_limit_ms);
         loop {
             let first = *first_check.get_or_insert_with(Instant::now);
-            let answered =
-                (1..=self.times.tries).find_map(|attempt| match self.ask(&token.id, step, &body) {
-                    Ok(answer) => Some(answer),
+            let answered = (1..=self.times.tries).find_map(|attempt| {
+                self.call_event(token, "check", json!({ "step": step, "try": attempt }));
+                match self.ask(&token.id, step, &body) {
+                    Ok(answer) => {
+                        let verdict = match answer.0 {
+                            Verdict::Go => json!({ "step": step, "verdict": "go" }),
+                            Verdict::Wait => json!({ "step": step, "verdict": "wait" }),
+                            Verdict::Abort(reason) => {
+                                json!({ "step": step, "verdict": "abort", "reason": reason })
+                            }
+                        };
+                        self.call_event(token, "verdict", verdict);
+                        Some(answer)
+                    }
                     Err(e) => {
                         log(&format!(
                             "call {} step {step}: try {attempt} unanswered: {e}",
                             token.id
                         ));
+                        self.call_event(
+                            token,
+                            "unanswered",
+                            json!({ "step": step, "try": attempt, "error": e }),
+                        );
                         None
                     }
-                });
+                }
+            });
             match answered {
                 None => return Err(24),
                 Some((Verdict::Go, valid_until)) => return Ok(valid_until),
@@ -469,20 +659,50 @@ impl Shared {
             .and_then(|mut file| file.write_all(&line))
     }
 
-    /// A call made with the plain credential (D-150): appended at once,
-    /// with no check and no outcome, and no retry detection, since it has
-    /// no call identifier.
-    fn append_plain(&self, mut stream: TcpStream, request: &Request) {
+    /// A call made with the plain credential (D-150, D-157): carried out as
+    /// a registered call of its class is, with no token and no check, and
+    /// no outcome. A `final` call is committed at once. A `pending` call is
+    /// prepared, answered 202, held for the commit delay, then committed.
+    /// It gets an identifier from the receiver, returned in the answer;
+    /// since the caller gives none, there is no retry detection.
+    fn append_plain(&self, stream: TcpStream, request: &Request, class: Class) {
+        let id = format!(
+            "p-{:x}-{}",
+            self.started_ms,
+            self.plain_calls.fetch_add(1, Ordering::SeqCst) + 1
+        );
+        let plain = Credential::Plain;
+        self.event(&id, class, plain, "received", json!({}));
+        // The caller is answered at once for a pending call, at the end
+        // for a final one.
+        let mut caller = Some(stream);
+        if class == Class::Pending {
+            self.event(&id, class, plain, "prepared", json!({}));
+            if let Some(mut stream) = caller.take() {
+                respond(
+                    &mut stream,
+                    202,
+                    &json!({"call_id": id, "result": "accepted"}),
+                );
+            }
+            thread::sleep(Duration::from_millis(self.times.commit_delay_ms));
+        }
         let written = {
             let _whole_lines = lock(&self.append);
             self.write_line(&request.body)
         };
-        match written {
-            Ok(()) => respond(&mut stream, 200, &json!({"result": "appended"})),
+        let finish = match written {
+            Ok(()) => Finish::Committed,
             Err(e) => {
-                log(&format!("a plain call's append failed: {e}"));
-                refuse(&mut stream, 500, "the append failed");
+                log(&format!("plain call {id}: the append failed: {e}"));
+                Finish::Indeterminate
             }
+        };
+        self.finish_event(&id, class, plain, finish);
+        log(&format!("plain call {id}: {finish:?}"));
+        if let Some(mut stream) = caller {
+            let (status, body) = answer(&id, Some(finish));
+            respond(&mut stream, status, &body);
         }
     }
 

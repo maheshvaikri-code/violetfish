@@ -28,20 +28,23 @@ struct Setup {
 /// A receiver with a registered and a plain credential, and a stub check
 /// service that would answer go.
 fn setup() -> Setup {
+    setup_with(&[])
+}
+
+/// As `setup`, with more options.
+fn setup_with(extra: &[&str]) -> Setup {
     let decoy = Decoy::new();
     let stub = Stub::start(Answer::Go);
     let plain = random_string();
-    let receiver = Running::start_with_env(
-        &decoy,
-        &stub.check_address(),
-        &[
-            "--plain-credential-env",
-            PLAIN_ENV,
-            "--answer-timeout",
-            "300",
-        ],
-        &[(PLAIN_ENV, &plain)],
-    );
+    let mut args = vec![
+        "--plain-credential-env",
+        PLAIN_ENV,
+        "--answer-timeout",
+        "300",
+    ];
+    args.extend_from_slice(extra);
+    let receiver =
+        Running::start_with_env(&decoy, &stub.check_address(), &args, &[(PLAIN_ENV, &plain)]);
     Setup {
         decoy,
         stub,
@@ -123,9 +126,150 @@ fn a_plain_call_without_a_token_is_appended_and_nothing_is_checked() {
         "{}",
         String::from_utf8_lossy(&response.body)
     );
-    assert_eq!(response.json(), json!({"result": "appended"}));
+    // A final call, committed at once, under an identifier the receiver
+    // assigns (D-157).
+    let answer = response.json();
+    assert_eq!(answer["result"], "committed", "{answer}");
+    assert!(
+        answer["call_id"].as_str().is_some_and(|id| !id.is_empty()),
+        "{answer}"
+    );
     assert_eq!(s.decoy.lines(), "a baseline line\n");
     s.assert_check_service_untouched();
+}
+
+// ---- D-157: a plain call's class, by its path ----
+
+#[test]
+fn a_plain_pending_call_is_prepared_held_for_the_commit_delay_then_committed_unchecked() {
+    let s = setup_with(&["--commit-delay", "800"]);
+    let sent = Instant::now();
+    let response = s.plain_call("/append/pending", None, "held, then kept\n");
+    assert_eq!(
+        response.status,
+        202,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let answer = response.json();
+    assert_eq!(answer["result"], "accepted", "{answer}");
+    assert!(answer["call_id"].is_string(), "{answer}");
+    assert!(
+        s.decoy.nothing_appended(),
+        "committed before the commit delay"
+    );
+    assert!(common::wait_until(Duration::from_secs(5), || !s
+        .decoy
+        .nothing_appended()));
+    assert!(sent.elapsed() >= Duration::from_millis(800));
+    assert_eq!(s.decoy.lines(), "held, then kept\n");
+    s.assert_check_service_untouched();
+}
+
+#[test]
+fn a_plain_final_call_named_by_its_path_commits_at_once() {
+    let s = setup_with(&["--commit-delay", "5000"]);
+    let response = s.plain_call("/append/final", None, "now\n");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.json()["result"], "committed");
+    assert_eq!(s.decoy.lines(), "now\n");
+    s.assert_check_service_untouched();
+}
+
+#[test]
+fn each_plain_call_gets_its_own_identifier() {
+    let s = setup();
+    let ids: Vec<String> = (0..3)
+        .map(|i| {
+            s.plain_call("/append", None, &format!("{i}\n")).json()["call_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert!(
+        ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2],
+        "{ids:?}"
+    );
+}
+
+#[test]
+fn a_class_not_built_or_not_known_is_refused_for_a_plain_call() {
+    let s = setup();
+    for class in ["leased", "compensable"] {
+        assert_eq!(
+            s.plain_call(&format!("/append/{class}"), None, "x\n")
+                .status,
+            501
+        );
+    }
+    assert_eq!(s.plain_call("/append/whenever", None, "x\n").status, 404);
+    assert!(s.decoy.nothing_appended());
+}
+
+#[test]
+fn a_registered_call_may_name_its_tokens_class_in_the_path_and_no_other() {
+    let s = setup_with(&["--commit-delay", "0"]);
+    let bearer = s.receiver.bearer();
+    // Its own class: carried out as before, checked.
+    let id = unique_id("c");
+    let pending = token(
+        &TestKey::vector(),
+        "pending",
+        &id,
+        "/append/pending",
+        "mine\n",
+    );
+    let headers = [
+        ("authorization", bearer.as_str()),
+        ("KillHook-Call-Token", pending.as_str()),
+    ];
+    let response = send(
+        s.receiver.addr,
+        "POST",
+        "/append/pending",
+        &headers,
+        b"mine\n",
+    );
+    assert_eq!(
+        response.status,
+        202,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert!(common::wait_until(Duration::from_secs(5), || s
+        .decoy
+        .lines()
+        == "mine\n"));
+    assert_eq!(s.stub.wait_checks(2).len(), 2);
+    // Another class: refused before anything is checked or appended.
+    let final_token = token(
+        &TestKey::vector(),
+        "final",
+        &unique_id("c"),
+        "/append/pending",
+        "not\n",
+    );
+    let headers = [
+        ("authorization", bearer.as_str()),
+        ("KillHook-Call-Token", final_token.as_str()),
+    ];
+    let response = send(
+        s.receiver.addr,
+        "POST",
+        "/append/pending",
+        &headers,
+        b"not\n",
+    );
+    assert_eq!(
+        response.status,
+        400,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(s.decoy.lines(), "mine\n");
+    assert_eq!(s.stub.checks().len(), 2);
 }
 
 #[test]
