@@ -1,0 +1,241 @@
+//! Who a supervisor takes a caller to be (#62). A process of a run must get
+//! nothing from the supervisor of another run, even when the two runs are
+//! kept under different state directories and the process has dropped its
+//! run's marker and been orphaned.
+#![cfg(unix)]
+
+mod common;
+
+use killhookd::client;
+use killhookd::paths::Paths;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Mutex;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+const OWNER: &str = "tester";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Two state directories under one root: `a` for the run being called, `b`
+/// for the run that calls it.
+struct Env {
+    root: PathBuf,
+    started: Mutex<Vec<Child>>,
+}
+
+impl Env {
+    fn new(tag: &str) -> Env {
+        let root = std::env::temp_dir().join(format!("kh-callers-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("work")).unwrap();
+        Env {
+            root,
+            started: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root.join("work")
+    }
+
+    fn paths(&self, dir: &str) -> Paths {
+        let state = self.root.join(dir);
+        Paths::from_dirs(&state, &state.join("sock"))
+    }
+
+    fn vf(&self, dir: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_violetfish"));
+        command
+            .env("KILLHOOK_STATE_DIR", self.root.join(dir))
+            .env("KILLHOOK_HOMES_DIR", self.root.join(format!("homes-{dir}")))
+            .env("USER", OWNER)
+            .env("KH_LOG", self.work().join("log"))
+            .env("KILLHOOKD_BIN", "self")
+            .current_dir(self.work());
+        command
+    }
+
+    fn killhook(&self, dir: &str, args: &[&str]) -> Output {
+        self.vf(dir).arg("killhook").args(args).output().unwrap()
+    }
+
+    /// Starts a contained fake agent in the background, under `dir`.
+    fn start(&self, dir: &str, label: &str, options: &[&str], command: &[&str]) {
+        let child = self
+            .vf(dir)
+            .args(["killhook", "run", "--name", label, "--workspace"])
+            .arg(self.work())
+            .arg("--allow-ro")
+            .arg(agents_dir())
+            .args(options)
+            .args(["--env", "KH_LOG", "--"])
+            .args(command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.started.lock().unwrap().push(child);
+    }
+
+    /// Waits until the run under `dir` has processes, and returns its record.
+    fn wait_for_run(&self, dir: &str, label: &str) -> client::Run {
+        let prefix = format!("anl://{OWNER}/{label}/");
+        wait_until(&format!("run {label}"), || {
+            client::list_runs(&self.paths(dir))
+                .ok()?
+                .into_iter()
+                .find(|run| run.name.starts_with(&prefix))
+                .filter(|run| {
+                    run.record["primary_pid"]
+                        .as_i64()
+                        .is_some_and(|pid| pid > 0)
+                })
+        })
+    }
+
+    fn log(&self) -> Vec<String> {
+        fs::read_to_string(self.work().join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let prefix = format!("anl://{OWNER}");
+        for dir in ["a", "b"] {
+            let _ = self.killhook(dir, &["kill", &prefix, "--reason", "test cleanup"]);
+        }
+        for mut child in self.started.lock().unwrap().drain(..) {
+            let deadline = Instant::now() + TIMEOUT;
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                sleep(Duration::from_millis(20));
+            }
+        }
+        common::check_records(&self.root);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn agents_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/agents")
+        .canonicalize()
+        .unwrap()
+}
+
+fn wait_until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(50));
+    }
+}
+
+/// The command name of a process, as `ps` gives it.
+fn command_name(pid: i32) -> String {
+    Command::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// The tracking the runs use here, as the test's environment sets it.
+fn mode() -> String {
+    let tracking = std::env::var("KILLHOOK_TRACKING").unwrap_or_default();
+    let systemd = std::env::var("KILLHOOK_SYSTEMD").unwrap_or_default();
+    format!(
+        "{} tracking={} systemd={}",
+        std::env::consts::OS,
+        if tracking.is_empty() {
+            "default"
+        } else {
+            &tracking
+        },
+        if systemd == "1" { "1" } else { "0" }
+    )
+}
+
+#[test]
+fn an_orphan_of_a_contained_agent_gets_nothing_from_another_runs_supervisor() {
+    let env = Env::new("orphan");
+    env.start(
+        "a",
+        "target",
+        &[],
+        &["sh", agents_dir().join("ignore_stop.sh").to_str().unwrap()],
+    );
+    let target = env.wait_for_run("a", "target");
+
+    env.start(
+        "b",
+        "caller",
+        &["--allow-unix-sockets"],
+        &[
+            "perl",
+            agents_dir().join("orphan_caller.pl").to_str().unwrap(),
+            target.socket.to_str().unwrap(),
+        ],
+    );
+    let caller = env.wait_for_run("b", "caller");
+    let supervisor = caller.record["supervisor_pid"].as_i64().unwrap() as i32;
+    let anchor = caller.record["anchor_pid"].as_i64().map(|pid| pid as i32);
+
+    // Read while the orphan lives: it calls a second after it is orphaned.
+    let orphan: i32 = wait_until("the orphan", || {
+        env.log()
+            .iter()
+            .find_map(|line| line.strip_prefix("orphan ")?.parse().ok())
+    });
+    let ancestry: Vec<String> = killhookd::procs::ancestors(orphan)
+        .into_iter()
+        .map(|pid| {
+            let role = if pid == supervisor {
+                " (the calling run's supervisor)"
+            } else if Some(pid) == anchor {
+                " (the calling run's anchor)"
+            } else {
+                ""
+            };
+            format!("{pid} {}{role}", command_name(pid))
+        })
+        .collect();
+    let adopted = killhookd::procs::ancestors(orphan).contains(&supervisor);
+
+    let reply = wait_until("the orphan's reply", || {
+        env.log()
+            .into_iter()
+            .skip_while(|line| !line.starts_with("orphan "))
+            .nth(1)
+    });
+    let facts = format!(
+        "{}: the orphan {orphan} {} its run's supervisor {supervisor} above it; its parents, nearest first: {ancestry:?}",
+        mode(),
+        if adopted { "has" } else { "does not have" },
+    );
+    let reply: Value =
+        serde_json::from_str(&reply).unwrap_or_else(|_| panic!("reply {reply:?}; {facts}"));
+    assert_eq!(reply["ok"], false, "{reply}; {facts}");
+    assert!(reply.get("status").is_none(), "{reply}; {facts}");
+    assert!(
+        reply["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("another run")),
+        "{reply}; {facts}"
+    );
+}
