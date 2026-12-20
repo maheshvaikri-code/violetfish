@@ -130,7 +130,7 @@ It does not compare the token's `expires_at` with its own clock; the check servi
 
 ## Decisions
 
-D-100 to D-109, D-150 and D-156 to D-159 in `docs/DECISIONS.md`, all proposed:
+D-100 to D-109, D-150 and D-156 to D-159 in `docs/DECISIONS.md`. D-103, D-106, D-108, D-109 and D-156 to D-158 were accepted by the owner on 2026-12-20; the others are proposed:
 
 | # | In short |
 | --- | --- |
