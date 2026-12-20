@@ -1,0 +1,15 @@
+[package]
+name = "cc-measure"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Times the KillHook commit check as built in VioletFish"
+
+# Not part of the VioletFish workspace.
+[workspace]
+
+[dependencies]
+killhookd = { path = "../../../crates/killhookd" }
+killhook-proto = { path = "../../../crates/killhook-proto" }
+serde_json = "1.0.154"
+sha2 = { version = "0.11.3", default-features = false }

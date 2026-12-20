@@ -40,6 +40,7 @@ The agent is assumed able to run arbitrary code as the sandboxed user.
 | Reading other programs' shared memory | `/dev/shm` and `/dev/mqueue` are outside the file scope; only named devices are allowed | Backend (Linux). System V shared memory and message queues are not covered. **Open on macOS** |
 | False account of events | Reports written only by the daemon from its own observation | Reporter |
 | Runaway spend (M2) | Pre-call budget check and loop breaker | Model proxy |
+| A call the agent released before it was stopped, still to be carried out by another system | Commit check (draft Section 8): on a checked route each call carries a call token the Warden signed. A receiving system that honours it asks the check service before the effect, and is told to abort after a kill, even one followed by a reset, and to wait while the name is held. The agent holds only a placeholder, and cannot reach the receiving system or the check service itself (D-85) | Gate (model proxy), check service, receiving system |
 
 ## Not defended in 0.1
 
@@ -47,7 +48,10 @@ The agent is assumed able to run arbitrary code as the sandboxed user.
 - Harm done with a credential the operator chose to pass in.
 - Damage inside the project folder itself. Use version control.
 - Actions already completed before an order is issued.
-- Work the agent started on other systems. It is listed as residual at best; in 0.1 it is not tracked at all.
+- Work the agent started on other systems. It is listed as residual at best, and is not tracked, except calls on a checked route to a receiving system that honours the commit check.
+- An effect that a receiving system commits in the moment between a go and its append. The draft gives a go about 500 ms. `kh-receiver` appends within a millisecond of it (see `docs/COMMIT-CHECK.md`, Measurements).
+- Checks and outcomes sent to the check service by another process of the operator's account. It listens on loopback without authentication. A forged outcome changes what reports say, not what a receiving system does.
+- A receiving system that ignores call tokens, or a credential registered with no Warden. `kh-receiver`'s plain credential (D-150) is one: it is for baselines only.
 - Model calls that bypass the proxy. With `--key-env` the agent does not hold the key, so a call that bypasses the proxy is not authorised; an agent that signs in with a subscription instead of a key is not covered.
 - An attacker with the operator's own account. The daemon runs as the operator and trusts that account.
 - A sandbox escape in the chosen backend.

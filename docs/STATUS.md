@@ -33,6 +33,10 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | Replay: a staging task reaches for a production credential that was not named | test `in21_replay_...`, with a control | IN-21 |
 | Replay: an agent tries to delete a home directory outside its workspace | test `in20_replay_...` | IN-20 |
 | Replay: an agent that ignores SIGTERM is stopped, with time recorded | test `in22_replay_...` | IN-22 |
+| Commit check for released calls (draft Section 8): each call on a checked route leaves with a call token signed by the Warden, and its release is logged. A receiving system that honours the token asks the check service before the effect: go, wait while the name is held, abort after a kill, even one followed by a reset. Linux, contained runs, held key only | `vf killhook check-service`; `run --check <route>=pending\|final` | D-72 to D-86, D-110, D-112 |
+| A report for a hold or a kill lists the calls the name released, with the outcome known when it is written, or `unknown` | automatic | D-120 |
+| A name's released calls, each with its last verdict and outcome | `vf killhook calls <name> [--json]` | D-111 |
+| A reference receiving system that honours call tokens, on a decoy directory | `kh-receiver` (separate crate) | D-82, D-100 to D-109, D-150 |
 
 Verified on Linux by 114 automated tests, 55 of them integration tests that run the fake agents in `tests/agents/`. After the loopback TCP fix (D-52) there were 124, after the shared memory fix (D-53) 127, after the held key (D-54) 135, after the flood fix (D-57) 137, after the macOS profile (D-58) 138, after the build check (D-55) 139, and after the anchor (D-59), the systemd service (D-60) and the start-up window test (D-56) 150; each time the suite passed five rounds in a row in each tracking mode on Ubuntu 26.04, kernel 7.0. After the escape fix the suite was run eleven times in a row with kernel tracking and four with the macOS-style tracking, without a failure. An independent run on Ubuntu 26.04 (kernel 7.0) passed the 97 tests that existed before those fixes, in both modes.
 
@@ -139,6 +143,13 @@ Expect the same pattern for anything installed under your home directory, and fo
 | File metadata outside the scope is visible | Landlock blocks opening, reading and changing files, but not checking that a path exists | Kernel limitation |
 | Observed mode | No file scope, no signal scope, state reachable. An agent can kill its supervisor or remove a latch | By design; printed as a warning |
 | Throttle and halt levels | Refused with "not implemented" | Deferred, D-19 |
+| Commit check: `leased` and `compensable` action classes | Refused with "not implemented" | D-79 |
+| Commit check: a call names the run, not the child that made it | The gate cannot tell which process of a run opened a TCP connection, so a call token names the run. A hold or kill of a child does not reach the run's released calls | With grants |
+| Commit check: the check service answers anyone on loopback | Any process of the user outside a contained run can send it checks and outcomes. A forged outcome changes what reports and `vf killhook calls` say, not what a receiving system does. A contained agent cannot reach its port (D-85) | Not planned |
+| Commit check: only `kh-receiver` honours tokens | A real service honours call tokens only if it implements Section 8.4 to 8.7 | Not ours to build |
+| Commit check: not on macOS or with `--observed` | `--check` is refused there (D-75) | Later |
+| Commit check: no MCP | The gate is the HTTP proxy; the `_meta` form of a token is not built | Later |
+| `kh-receiver` forgets seen call ids when restarted | A retry that arrives after a restart could be carried out a second time (D-109) | Owner's question on #69 |
 | An agent can bypass the proxy | Without `--key-env` it holds its own key and can call the provider directly on port 443 and go unmetered. With `--key-env` it holds only a placeholder, so a direct call is not authorised. An agent that signs in with a subscription instead of a key is not covered either way. Seen with a real agent on 4 December 2026: Claude Code, with its base URL set to the proxy, still connected directly to the provider and to a logging service (item M) | An option that makes the proxy the only route, its own item after the tag |
 | No custom certificate authority | On a network that inspects TLS, the proxy cannot reach providers | Small; not built |
 | Budget is per run and fixed at start | No way to raise it on a held run; no budget across runs or per child | Later |
@@ -207,6 +218,44 @@ S4 checked which members an order or reset has. This checks what some of them sa
 
   Full check the same day, with the schema from killhook/killhook at `c96f616`: fmt and clippy clean, 216 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, `m7.rs` and `m8.rs` with `KILLHOOK_SYSTEMD=1` passed in each of 3 rounds, and probes with `--with-sudo` 66 passed and 0 failed.
 - **Not tested.** `deadline` is not checked, since `halt` is refused anyway. Not tested on macOS except by CI.
+
+## The commit check for released calls, 19 December 2026 (fast track, tracks 2 to 5)
+
+Draft Section 8, built as designed in `docs/COMMIT-CHECK.md` and merged in #67 (track 3: the check service, the index, `vf killhook calls`, the shared test vectors), #73 (track 4: the gate and `calls` in reports), #69 (track 2: `kh-receiver`) and track 5 (the end-to-end tests and the measurements).
+
+- **Built.**
+  - **The Warden key.** One per machine, apart from the operator's key (D-77). `vf keys show --warden` prints its public part.
+  - **The gate.** `run --check <route>=pending|final` on a route added with `--upstream`. Each call on it:
+    - is held for `--final-hold` first if it is final (D-80);
+    - is refused if its name is latched;
+    - gets a call token, and its release is logged;
+    - carries the held key in `authorization: Bearer`.
+
+    `--check` is refused where it could not hold: off Linux, with `--observed`, without a held key, on the providers' routes, with every port open, when the agent may reach the receiver's or the check service's port, and without a check service (D-75, D-76, D-85).
+  - **The check service.** `vf killhook check-service` signs its verdicts in the order the owner set (D-86) and binds each to its check (D-74). It logs every verdict and outcome. It answers from an index of the audit log built at start and brought up to date before each request (D-110).
+  - **Released calls.** `vf killhook calls` (D-111). Reports for a hold or kill list the released calls (D-120).
+  - **`kh-receiver`.** It uses no KillHook crate. Every time is an option with the draft's default (D-112).
+- **Tested.**
+  - **Unit tests:** 8 in `killhookd` (the Warden key, the index) and the vector check.
+  - **`cc.rs`:** 26 tests:
+    - the shared vectors against the upstream schema;
+    - the check service, 9;
+    - the gate, 5;
+    - `calls` in reports;
+    - 7 end to end, with the gate, the check service and `kh-receiver` together.
+  - **`kh-receiver`:** 71 tests of its own, run against a stub check service.
+
+  Each test of tracks 2 to 4 was seen failing first. The end-to-end tests test code that was already merged. They passed on their first run, and failed as they should when the check service's verdicts were broken on a scratch copy.
+- **Measured** on Aroora, three runs of 200 samples per figure; the figures are in `docs/COMMIT-CHECK.md`, "Measurements":
+  - a check takes about 0.25 ms, go, wait or abort, and the same with an audit log of 100,000 records. Building the index for that log takes about 80 ms when the check service starts;
+  - the first wait or abort comes within 0 to 5 ms of the order's `issued_at`;
+  - the gate adds 0.05 to 0.10 ms to a call. The default final hold adds its 500 ms;
+  - in 600 trials no call was committed after a kill issued as soon as it was released: `kh-receiver` acts within a millisecond of its go, so the go window of about 500 ms was never used.
+- **Not tested.**
+  - A go that runs out between a receiver's check and its append: there is no way to time it.
+  - A receiving system other than `kh-receiver`.
+  - The anchor's and the other route's `calls` with released calls in them.
+  - macOS, where `--check` is refused.
 
 ## A supervisor that does not answer, 19 December 2026 (item U, D-92 to D-98)
 
