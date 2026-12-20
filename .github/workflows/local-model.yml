@@ -1,0 +1,92 @@
+name: local-model
+
+# Item V (docs/PROVIDERS.md §4 and §6, D-147, D-151): the model proxy
+# against a real OpenAI-compatible server, llama.cpp's llama-server, with
+# two small open models, one job each. It needs no provider key: the
+# server's key is a random string made for each run.
+#
+# By hand and weekly, never on push or pull requests (D-151). By hand:
+#
+#   gh workflow run local-model.yml --ref <branch>
+#
+# Everything downloaded is pinned and checked against its sha256: the
+# llama.cpp build and each model's file at a fixed revision. The model
+# files are cached between runs.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 5 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  # llama.cpp v1.2.0 (2026-12-16) is build b13368, commit 7b923e6.
+  LLAMA_BUILD: b13368
+  LLAMA_SHA256: 20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83
+
+jobs:
+  local-model:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: qwen3-0.6b
+            repo: Qwen/Qwen3-0.6B-GGUF
+            revision: 23749fefcc72300e3a2ad315e1317431b06b590a
+            file: Qwen3-0.6B-Q8_0.gguf
+            sha256: 9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031
+          - name: deepseek-r1-distill-qwen-1.5b
+            repo: unsloth/DeepSeek-R1-Distill-Qwen-1.5B-GGUF
+            revision: 3cb4d15544a2a5e07439592b9a0965b6445fbd34
+            file: DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf
+            sha256: f3bdf9cf31dee4b57ae4e455a1cb0d01b5c2c1b50d72d3112141c195506c2840
+    name: local-model (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # The matrix reaches the shell as variables only, never as script text.
+      MODEL_REPO: ${{ matrix.repo }}
+      MODEL_REVISION: ${{ matrix.revision }}
+      MODEL_FILE: ${{ matrix.file }}
+      MODEL_SHA256: ${{ matrix.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+      # Every record the tests write is checked against the upstream schema,
+      # as in ci.yml (item S3).
+      - uses: actions/checkout@v4
+        with:
+          repository: killhook/killhook
+          path: upstream-killhook
+      - name: Use the upstream KillHook schema
+        run: |
+          git -C upstream-killhook log -1 --format='KillHook schema from killhook/killhook at %h (%cs)'
+          echo "KILLHOOK_SCHEMA=$GITHUB_WORKSPACE/upstream-killhook/schema/killhook.schema.json" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - run: uname -sr
+      - name: Cache the model
+        uses: actions/cache@v4
+        with:
+          path: ~/models
+          key: model-${{ matrix.file }}-${{ matrix.revision }}
+      - name: Fetch the model, or check the cached one
+        run: |
+          mkdir -p ~/models
+          f="$HOME/models/$MODEL_FILE"
+          if [ ! -f "$f" ]; then
+            curl -fsSL -o "$f" "https://huggingface.co/$MODEL_REPO/resolve/$MODEL_REVISION/$MODEL_FILE"
+          fi
+          echo "$MODEL_SHA256  $f" | sha256sum -c -
+      - name: Fetch llama-server
+        run: |
+          curl -fsSL -o llama.tar.gz \
+            "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_BUILD/llama-$LLAMA_BUILD-bin-ubuntu-x64.tar.gz"
+          echo "$LLAMA_SHA256  llama.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/llama"
+          tar -xzf llama.tar.gz -C "$RUNNER_TEMP/llama"
+          server=$(find "$RUNNER_TEMP/llama" -name llama-server -type f | head -1)
+          echo "LLAMA_SERVER=$server" >> "$GITHUB_ENV"
+      - run: cargo build --workspace
+      - name: The proxy against llama-server
+        run: sh tests/local-model/run.sh "$LLAMA_SERVER" "$HOME/models/$MODEL_FILE"

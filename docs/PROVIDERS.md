@@ -158,6 +158,8 @@ Reasons, in order:
 
 Against it: llama.cpp makes "no strong claims" of OpenAI compatibility, and its default port and flags change between releases (the README now says 9931). So the CI job pins a release, an image digest and each model's file and revision. It also passes `--port` and `--host 127.0.0.1` explicitly.
 
+*As built (D-154, 19 December 2026): `.github/workflows/local-model.yml` and `crates/violetfish/tests/local_model.rs`. llama.cpp v1.2.0 (build b13368, release archive for Ubuntu x64); `Qwen/Qwen3-0.6B-GGUF` at `23749fe`, file `Qwen3-0.6B-Q8_0.gguf`; `unsloth/DeepSeek-R1-Distill-Qwen-1.5B-GGUF` at `3cb4d15`, file `DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf`. Each download is checked against its sha256.*
+
 What the local route proves: the proxy, held key, budget, loop breaker, hold and kill against a real OpenAI-compatible server and real token counts. It does not prove anything about a hosted provider's own framing or key handling. Stubs (§6) and part 3 cover those.
 
 ## 5. Proposals
