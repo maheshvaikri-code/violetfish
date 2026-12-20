@@ -19,6 +19,28 @@ pub fn now_us() -> i64 {
     }
 }
 
+/// CLOCK_MONOTONIC in nanoseconds (D-159): the clock a harness times a
+/// trial by, which nothing can adjust or step, unlike the wall clock. Its
+/// zero is arbitrary, so only differences between readings mean anything,
+/// and only on this machine since its last start.
+#[cfg(unix)]
+// The fields' types vary between platforms; on some the conversion is none.
+#[allow(clippy::useless_conversion)]
+pub fn monotonic_ns() -> Option<i64> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec given, nothing else.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    (read == 0).then(|| i64::from(now.tv_sec) * 1_000_000_000 + i64::from(now.tv_nsec))
+}
+
+#[cfg(not(unix))]
+pub fn monotonic_ns() -> Option<i64> {
+    None
+}
+
 /// Formats milliseconds since the epoch as RFC 3339 in UTC, with
 /// milliseconds: `2026-12-19T12:00:03.200Z`.
 pub fn format_ms(ms: i64) -> String {

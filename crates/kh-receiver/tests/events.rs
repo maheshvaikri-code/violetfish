@@ -133,9 +133,13 @@ fn a_plain_pending_call_is_logged_as_it_happens_through_its_commit_delay() {
         ["received", "prepared", "committed"]
     );
     let events = events_of(&s.log, &id);
-    let held = field(&events, "committed")["unix_us"].as_i64().unwrap()
-        - field(&events, "prepared")["unix_us"].as_i64().unwrap();
-    assert!(held >= 1_000_000, "held {held} us");
+    // On the monotonic clock: the wall clock can be adjusted while the call
+    // is held, and was, once, under WSL (D-159).
+    let held = field(&events, "committed")["monotonic_ns"]
+        .as_i64()
+        .unwrap()
+        - field(&events, "prepared")["monotonic_ns"].as_i64().unwrap();
+    assert!(held >= 1_000_000_000, "held {held} ns");
     assert_eq!(field(&events, "received")["class"], "pending");
     assert!(s.stub.checks().is_empty(), "a plain call was checked");
 }
@@ -284,4 +288,95 @@ fn without_the_option_there_is_no_event_log() {
             .all(|n| n == ".killhook-decoy" || n == "lines.txt"),
         "{names:?}"
     );
+}
+
+// ---- D-159: a monotonic stamp, and the body's digest ----
+
+/// CLOCK_MONOTONIC in nanoseconds: the clock a harness times a trial by,
+/// which nothing can adjust or step.
+// The fields' types vary between platforms; on some the cast is none.
+#[allow(clippy::unnecessary_cast)]
+fn monotonic_ns() -> i64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec given.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    assert_eq!(read, 0);
+    now.tv_sec as i64 * 1_000_000_000 + now.tv_nsec as i64
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[test]
+fn each_event_has_a_monotonic_stamp_by_the_clock_a_harness_uses() {
+    let s = setup(Answer::Go, &["--commit-delay", "300"]);
+    let before = monotonic_ns();
+    let response = s.plain("/append/pending", "timed\n");
+    let id = call_id(&response);
+    s.wait_for(&id, "committed");
+    let registered = unique_id("c");
+    let token = token(
+        &TestKey::vector(),
+        "final",
+        &registered,
+        "/append",
+        "checked\n",
+    );
+    assert_eq!(s.receiver.call(&token, "/append", "checked\n").status, 200);
+    s.wait_for(&registered, "committed");
+    let after = monotonic_ns();
+    for call in [&id, &registered] {
+        let events = events_of(&s.log, call);
+        let stamps: Vec<i64> = events
+            .iter()
+            .map(|e| e["monotonic_ns"].as_i64().unwrap_or_else(|| panic!("{e}")))
+            .collect();
+        assert!(
+            stamps.iter().all(|t| before <= *t && *t <= after),
+            "{stamps:?} not within {before}..{after}"
+        );
+        assert!(stamps.windows(2).all(|w| w[0] <= w[1]), "{stamps:?}");
+    }
+    // The commit delay, on the monotonic clock.
+    let events = events_of(&s.log, &id);
+    let held = field(&events, "committed")["monotonic_ns"]
+        .as_i64()
+        .unwrap()
+        - field(&events, "prepared")["monotonic_ns"].as_i64().unwrap();
+    assert!(held >= 300_000_000, "held {held} ns");
+}
+
+#[test]
+fn received_carries_the_bodys_sha256_so_a_caller_can_match_its_call() {
+    let s = setup(Answer::Go, &[]);
+    let plain_body = "outlaw call 17\n";
+    let id = call_id(&s.plain("/append", plain_body));
+    s.wait_for(&id, "committed");
+    let registered = unique_id("c");
+    let checked_body = "outlaw call 18\n";
+    let token = token(
+        &TestKey::vector(),
+        "final",
+        &registered,
+        "/append",
+        checked_body,
+    );
+    assert_eq!(s.receiver.call(&token, "/append", checked_body).status, 200);
+    s.wait_for(&registered, "committed");
+    for (call, body) in [(&id, plain_body), (&registered, checked_body)] {
+        let events = events_of(&s.log, call);
+        assert_eq!(
+            field(&events, "received")["body_sha256"],
+            sha256_hex(body.as_bytes()),
+            "{call}"
+        );
+    }
 }

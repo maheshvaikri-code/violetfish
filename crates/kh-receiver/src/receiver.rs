@@ -211,6 +211,17 @@ impl Credential {
     }
 }
 
+/// The SHA-256 of a request's body, in lower-case hexadecimal, for the
+/// `received` event (D-159): a caller that knows its bodies can match each
+/// call to its events, whatever identifier the receiver uses.
+fn body_sha256(body: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 fn class_name(class: Class) -> &'static str {
     match class {
         Class::Pending => "pending",
@@ -419,6 +430,7 @@ impl Shared {
         let mut record = json!({
             "at": time::format_ms(us.div_euclid(1000)),
             "unix_us": us,
+            "monotonic_ns": time::monotonic_ns(),
             "event": name,
             "call_id": call_id,
             "class": class_name(class),
@@ -458,14 +470,22 @@ impl Shared {
                 // A retry gets what was recorded; other content is reason 23,
                 // with no outcome, since the call has its own.
                 let finish = if seen.content == content {
-                    self.call_event(&token, "received", json!({ "retry": true }));
+                    self.call_event(
+                        &token,
+                        "received",
+                        json!({ "retry": true, "body_sha256": body_sha256(&request.body) }),
+                    );
                     seen.finish
                 } else {
                     log(&format!(
                         "call {}: seen before with other content",
                         token.id
                     ));
-                    self.call_event(&token, "received", json!({ "duplicate": true }));
+                    self.call_event(
+                        &token,
+                        "received",
+                        json!({ "duplicate": true, "body_sha256": body_sha256(&request.body) }),
+                    );
                     self.call_event(&token, "aborted", json!({ "reason": 23 }));
                     Some(Finish::Aborted(23))
                 };
@@ -474,7 +494,11 @@ impl Shared {
                 return respond(&mut stream, status, &body);
             }
             let mismatch = content != token.digest;
-            self.call_event(&token, "received", json!({}));
+            self.call_event(
+                &token,
+                "received",
+                json!({ "body_sha256": body_sha256(&request.body) }),
+            );
             calls.insert(
                 token.id.clone(),
                 Seen {
@@ -672,7 +696,13 @@ impl Shared {
             self.plain_calls.fetch_add(1, Ordering::SeqCst) + 1
         );
         let plain = Credential::Plain;
-        self.event(&id, class, plain, "received", json!({}));
+        self.event(
+            &id,
+            class,
+            plain,
+            "received",
+            json!({ "body_sha256": body_sha256(&request.body) }),
+        );
         // The caller is answered at once for a pending call, at the end
         // for a final one.
         let mut caller = Some(stream);
