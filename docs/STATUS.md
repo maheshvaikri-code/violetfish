@@ -267,7 +267,7 @@ Design: `docs/PROVIDERS.md`, accepted by the owner with additions (D-151). Befor
   - **Counting.** Gemini's `usageMetadata` and a stream sent as one JSON array (D-142). Under a token or dollar budget, a call whose usage cannot be read holds the run (D-143, D-152). The model from a path `models/<model>:<method>` (D-144). Under a dollar budget, a call naming no model is refused (D-145).
   - **A hold or kill of the run stops its model calls:** new ones refused, those in flight closed, streams included, before the report is written; a breaker trip does the same (D-146, D-153).
   - **Errors** from an unreachable provider name the route only, never the URL, which may hold a key.
-- **Providers.** "Stub" means a stub inside the tests that speaks the provider's framing and checks its key in its place (`providers.rs`, V-1 to V-11). No local model and no real service has been checked for any row yet: the local-model job (D-147, D-151) and part 3 are still to come.
+- **Providers.** "Stub" means a stub inside the tests that speaks the provider's framing and checks its key in its place (`providers.rs`, V-1 to V-11). "llama-server" means llama.cpp's server, v1.2.0, serving a small open model, checked by the local-model job (D-147, D-154). No real hosted service has been checked for any row yet: that is part 3.
 
 | Provider | Route, key's place | Stream framing (`docs/PROVIDERS.md` §5.4) | Tokens counted | Checked against |
 | --- | --- | --- | --- | --- |
@@ -278,7 +278,7 @@ Design: `docs/PROVIDERS.md`, accepted by the owner with additions (D-151). Befor
 | xAI, chat | added route, bearer | A | Yes; a stream only with `include_usage` | Stub |
 | DeepSeek | added route, bearer | B | Yes | Stub |
 | Qwen (Model Studio, compatible mode) | added route, bearer | A | Yes; a stream only with `include_usage` | Stub |
-| A local OpenAI-compatible server | added route, bearer | A with F (comments, ids, CRLF) | Yes; a stream only with `include_usage` | Stub. The pinned `llama-server` job is not built yet |
+| A local OpenAI-compatible server | added route, bearer | A with F (comments, ids, CRLF) | Yes; a stream only with `include_usage` | Stub; and llama-server with `Qwen3-0.6B` (Qwen's weights) and `DeepSeek-R1-Distill-Qwen-1.5B` (DeepSeek's distilled weights), on Aroora on 19 December 2026. Not yet run on GitHub: the job runs by hand and weekly, and can first run once merged |
 | Anthropic | `anthropic`, `x-api-key` | Anthropic's | Yes | Earlier stubs (IN-30), and the real service (item M) |
 
 Token and dollar budgets on Gemini's routes are unverified until part 3 shows that Gemini's counts in a stream are running totals (D-151).
@@ -298,7 +298,7 @@ Token and dollar budgets on Gemini's routes are unverified until part 3 shows th
   - the commit-check measurement program.
 - **Not tested.**
   - Any real provider, and the local model.
-  - Whether a provider stops generating, and billing, when its connection is closed.
+  - Whether a hosted provider stops generating, and billing, when its connection is closed. llama-server does: with either model it stopped 48 to 153 ms after a hold or kill closed the stream, as its `/slots` showed (`local_model.rs`).
   - The `content-type` of Gemini's and xAI's streams. The proxy reads a stream as SSE only by its `content-type`.
   - xAI's Responses API, Gemini's Interactions API, and background or deferred calls (D-148).
   - Off Linux, where `--key-env` is refused.
