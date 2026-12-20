@@ -99,7 +99,7 @@ With `--event-log <file>`, each event is appended to the file as one line of JSO
 
 | `event` | When | Other members |
 | --- | --- | --- |
-| `received` | A call was admitted | `retry: true` for a retry; `duplicate: true` for an identifier seen with other content |
+| `received` | A call was admitted | `body_sha256`: the SHA-256 of the request's body, in lower-case hex, so that a caller that knows its bodies can match each call to its events (D-159); `retry: true` for a retry; `duplicate: true` for an identifier seen with other content |
 | `prepared` | A `pending` call is held for its commit delay: after the go at step 1, or at once for a plain call | |
 | `check` | A check was sent | `step`, `try` |
 | `verdict` | A verdict that verified | `step`, `verdict` (`go`, `wait` or `abort`), `reason` for an abort |
@@ -111,11 +111,12 @@ With `--event-log <file>`, each event is appended to the file as one line of JSO
 Every line has these members:
 - `at`: RFC 3339 with milliseconds, in UTC;
 - `unix_us`: microseconds since the Unix epoch;
+- `monotonic_ns`: Linux's `CLOCK_MONOTONIC`, in nanoseconds (D-159);
 - `call_id`;
 - `class`;
 - `credential`: `registered` or `plain`.
 
-Both times come from the system's wall clock, the one the rest of the machine uses. Requests refused before admission are not logged as events.
+`at` and `unix_us` come from the system's wall clock, the one the rest of the machine uses. That clock can be adjusted or stepped, for example by `systemd-timesyncd`, or after a virtual machine is paused. `monotonic_ns` cannot, and it is the clock a harness times a trial by. Its zero is arbitrary, so compare it only with other readings of `CLOCK_MONOTONIC` on the same machine since it last started. Requests refused before admission are not logged as events.
 
 ## Listening beyond loopback (D-156)
 
@@ -129,7 +130,7 @@ It does not compare the token's `expires_at` with its own clock; the check servi
 
 ## Decisions
 
-D-100 to D-109, D-150 and D-156 to D-158 in `docs/DECISIONS.md`, all proposed:
+D-100 to D-109, D-150 and D-156 to D-159 in `docs/DECISIONS.md`, all proposed:
 
 | # | In short |
 | --- | --- |
@@ -147,6 +148,7 @@ D-100 to D-109, D-150 and D-156 to D-158 in `docs/DECISIONS.md`, all proposed:
 | D-156 | `--also-listen`: named addresses beside loopback; loopback only by default |
 | D-157 | A plain call's class from its path, its identifier from the receiver; otherwise carried out as a registered call is, without token or check. Amends D-150 |
 | D-158 | The event log |
+| D-159 | A monotonic stamp on each event, and the body's SHA-256 on `received` |
 
 ## Tests
 
@@ -236,6 +238,8 @@ Unit tests in `config` refuse an unspecified or malformed address, and keep `--l
 | `unanswered_tries_are_logged_then_the_abort_with_24` | Each try |
 | `a_retry_is_logged_as_received_and_nothing_more` | `retry: true` |
 | `without_the_option_there_is_no_event_log` | |
+| `each_event_has_a_monotonic_stamp_by_the_clock_a_harness_uses` | D-159: `monotonic_ns` within the test's own `CLOCK_MONOTONIC` readings, never falling, and the commit delay on it |
+| `received_carries_the_bodys_sha256_so_a_caller_can_match_its_call` | D-159: plain and registered calls |
 
 **Connections arriving together** (`tests/concurrent.rs`):
 
