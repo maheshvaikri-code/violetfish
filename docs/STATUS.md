@@ -283,7 +283,12 @@ Design: `docs/PROVIDERS.md`, accepted by the owner with additions (D-151). Befor
 
 Token and dollar budgets on Gemini's routes are unverified until part 3 shows that Gemini's counts in a stream are running totals (D-151).
 
-- **Tested.** RESULTS-PLACEHOLDER
+- **Tested** on Aroora (Ubuntu 26.04.1, kernel 7.0.0-48), on 8fe66c1:
+  - `providers.rs`, V-1 to V-11, contained, against the stubs, in each tracking mode and under systemd;
+  - unit tests in `proxy.rs` and `main.rs`;
+  - two `cc.rs` tests for D-149 on a checked route.
+
+  Each was seen failing first. `cargo test --workspace` passed 362 of 362 in each of 5 rounds per tracking mode, and the probes passed 66 of 66.
 - **Changed tests.** These now name their key's route, because a key without one is refused (D-149). Nothing else in them changed:
   - `m3.rs`: IN-54a to IN-54e and the decoy tests;
   - `m8.rs`: the H2 test;
