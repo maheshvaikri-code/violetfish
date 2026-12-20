@@ -1441,13 +1441,14 @@ mod end_to_end {
     use super::gate_support::*;
     use super::*;
 
-    /// The `kh-receiver` binary, built beside this test by `cargo test
-    /// --workspace`. It is a separate package (D-82), so its path is found,
-    /// not given by Cargo.
+    /// The `kh-receiver` binary, built beside `violetfish` by `cargo test
+    /// --workspace`. It is a separate package (D-82), so Cargo does not give
+    /// its path; it is found next to the `violetfish` binary, whose path
+    /// Cargo does give. The test binary's own directory is no guide: newer
+    /// Cargo puts it under `build/<package>/<hash>/out/`.
     fn kh_receiver() -> PathBuf {
-        let exe = std::env::current_exe().unwrap();
-        let dir = exe.parent().and_then(|deps| deps.parent()).unwrap();
-        let path = dir.join("kh-receiver");
+        let path =
+            std::path::Path::new(env!("CARGO_BIN_EXE_violetfish")).with_file_name("kh-receiver");
         assert!(
             path.exists(),
             "{} is missing: run the tests with `cargo test --workspace`, or `cargo build -p kh-receiver` first",
