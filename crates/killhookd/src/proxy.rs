@@ -2406,13 +2406,45 @@ mod tests {
         assert_eq!(proxy.stats()["tripped"], "budget of 2 calls reached");
     }
 
+    /// A loopback port held bound but never listening, for as long as the
+    /// returned socket is kept: a connection to it is refused, and no other
+    /// process can take it, as one dropped after binding could be (issue #78).
+    fn closed_port() -> (std::os::fd::OwnedFd, u16) {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let last = std::io::Error::last_os_error;
+        // SAFETY: plain socket calls on a descriptor owned here, with address
+        // structures of the size given.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0, "socket: {}", last());
+            let socket = std::os::fd::OwnedFd::from_raw_fd(fd);
+            let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let mut addr: libc::sockaddr_in = std::mem::zeroed();
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+            let bound = libc::bind(
+                socket.as_raw_fd(),
+                (&raw const addr).cast::<libc::sockaddr>(),
+                len,
+            );
+            assert_eq!(bound, 0, "bind: {}", last());
+            let mut got: libc::sockaddr_in = std::mem::zeroed();
+            let mut got_len = len;
+            let named = libc::getsockname(
+                socket.as_raw_fd(),
+                (&raw mut got).cast::<libc::sockaddr>(),
+                &mut got_len,
+            );
+            assert_eq!(named, 0, "getsockname: {}", last());
+            (socket, u16::from_be(got.sin_port))
+        }
+    }
+
     /// The 502 for an unreachable upstream names the route only: the URL
     /// may hold a key (D-140).
     #[test]
     fn an_unreachable_upstream_is_named_by_its_route_only() {
-        let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
+        let (_held, port) = closed_port();
         let (proxy, _trips) = Proxy::start(Config {
             upstreams: vec![("gemini".into(), format!("http://127.0.0.1:{port}"))],
             key_places: vec![("gemini".into(), vec![Place::Query("key".into())])],
