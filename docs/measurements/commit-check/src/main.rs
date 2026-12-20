@@ -569,7 +569,12 @@ fn part_gate(args: &Args) {
     ] {
         let mut env = Env::new(&args.vf, "gate");
         env.check_service();
-        let mut options = vec!["--key-env", "RECEIVER_KEY", "--upstream", upstream.as_str()];
+        let mut options = vec![
+            "--key-env",
+            "RECEIVER_KEY@recv",
+            "--upstream",
+            upstream.as_str(),
+        ];
         if let Some((check, hold)) = check {
             options.extend(["--check", check]);
             if let Some(hold) = hold {
@@ -662,7 +667,7 @@ fn part_window(args: &Args) {
             &label,
             &[
                 "--key-env",
-                "RECEIVER_KEY",
+                "RECEIVER_KEY@recv",
                 "--upstream",
                 &upstream,
                 "--check",

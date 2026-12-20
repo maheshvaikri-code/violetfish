@@ -677,6 +677,17 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
     let mut outcomes = Vec::new();
     let whole_run = covers(&order.target, run_name);
     if whole_run {
+        // The run's model calls stop first: new ones are refused and those
+        // in flight are closed (D-146). A child's order leaves the proxy
+        // alone, since it serves the whole run.
+        if let Some(proxy) = &shared.proxy {
+            let verb = if level == Level::Kill {
+                "killed"
+            } else {
+                "held"
+            };
+            proxy.halt(&format!("{verb} by order {}", order.id));
+        }
         let outcome = enforce(level, &|| shared.tracker.live_swept());
         outcomes.push((run_name.to_string(), shared.primary, outcome));
     } else if covers(run_name, &order.target) {
@@ -798,6 +809,11 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
             at: rfc3339(issued_ms),
         },
     );
+    // The proxy already refuses new calls; this closes those in flight
+    // (D-146).
+    if let Some(proxy) = &shared.proxy {
+        proxy.halt(&trip.reason);
+    }
     let (result, stage, residual) = enforce(Level::Hold, &|| shared.tracker.live_swept());
     let mut report = json!({
         "type": "report",
@@ -1709,7 +1725,8 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut allow_unix_sockets = false;
     let mut allow_all_ports = false;
     let mut tcp_ports: Vec<u16> = Vec::new();
-    let mut key_env: Vec<String> = Vec::new();
+    // Each held key's variable, with the routes it may go to (D-141).
+    let mut key_env: Vec<(String, Vec<String>)> = Vec::new();
     let mut register_dir: Option<PathBuf> = None;
     let mut decoys = false;
     let mut final_hold_ms = None;
@@ -1766,7 +1783,11 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
                 .push(PathBuf::from(value)),
             "--register-dir" => register_dir = Some(PathBuf::from(value)),
             "--allow-port" => tcp_ports.push(parse_port(&value)?),
-            "--key-env" => key_env.push(value),
+            "--key-env" => key_env.push(proxy::parse_key_env(&value)?),
+            "--upstream-key" => proxy
+                .get_or_insert_with(proxy::Config::default)
+                .key_places
+                .push(proxy::parse_upstream_key(&value)?),
             "--budget" => {
                 proxy.get_or_insert_with(proxy::Config::default).budget =
                     Some(proxy::Budget::parse(&value)?)
@@ -1802,15 +1823,16 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     }
     // A held key comes in this process's environment, not on its command
     // line, which any process of the user can read.
-    for name in &key_env {
+    for (name, routes) in &key_env {
         let key = std::env::var(proxy::held_variable(name))
             .map_err(|_| format!("--key-env {name}: the key was not passed to the supervisor"))?;
         proxy
             .get_or_insert_with(proxy::Config::default)
             .held_keys
-            .push(proxy::HeldKey::new(
+            .push(proxy::HeldKey::for_routes(
                 proxy::placeholder(name, key_env.len()),
                 key,
+                routes.clone(),
             ));
     }
     // Decoys come the way a held key does, in this process's environment,

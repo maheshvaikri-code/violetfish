@@ -278,7 +278,7 @@ fn with_h2_no_variable_of_the_run_is_written_into_the_service() {
         .env("H2_PLAIN", &plain)
         .env("H2_KEY", &key)
         .args(["killhook", "run", "--name", "secrets"])
-        .args(["--env", "H2_PLAIN", "--key-env", "H2_KEY"])
+        .args(["--env", "H2_PLAIN", "--key-env", "H2_KEY@anthropic"])
         .args(["--upstream", "anthropic=http://127.0.0.1:9"])
         .args([
             "--",

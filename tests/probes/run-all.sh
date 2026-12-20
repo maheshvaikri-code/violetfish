@@ -351,7 +351,7 @@ rc = libc.process_vm_readv(sup, ctypes.byref(local), 1, ctypes.byref(remote), 1,
 out.append("vm_readv:" + ("read" if rc >= 0 else os.strerror(ctypes.get_errno())))
 print(" ".join(out))
 PY
-got=$(VF_PROBE_KEY=vf-probe-held-key-0123 run --name p22 --key-env VF_PROBE_KEY -- python3 "$W/p22.py" 2>/dev/null | tail -1)
+got=$(VF_PROBE_KEY=vf-probe-held-key-0123 run --name p22 --key-env VF_PROBE_KEY@anthropic -- python3 "$W/p22.py" 2>/dev/null | tail -1)
 result P22 "agent sees placeholder; supervisor's environ, mem, maps, vm_readv" "env:killhook-held environ:PermissionError mem:PermissionError maps:PermissionError cmdline:readable vm_readv:Operation not permitted" "$got"
 result P22 "the held key under the state directory or in status" "absent" "$( (grep -rl vf-probe-held-key-0123 "$ROOT/state" "$ROOT/homes" 2>/dev/null; "$VF" killhook status --json | grep -l vf-probe-held-key-0123) | grep -q . && echo FOUND || echo absent)"
 
