@@ -6,6 +6,8 @@ Written on 20 December 2026 for the owner's review, before any code or test. Thi
 
 The commit check as built (`docs/COMMIT-CHECK.md`) carries the token only in the HTTP header field. Its "What this does not do" says: "No MCP: the gate is the HTTP proxy, so a token is carried only in the HTTP header field." This note designs the MCP form. Nothing is built until the owner accepts it. Decisions D-190 to D-199 are reserved for this track. All of them are **Proposed**.
 
+**Accepted by the owner on 20 December 2026**: questions Q1 to Q11 as proposed, all provisional until draft 01. So D-190 to D-194 and D-196 to D-199 are accepted. D-195, which answers none of the questions, stays Proposed. The build waits for X1 (halt) to land, because D-196 depends on halt.
+
 ## The MCP specification read
 
 The draft cites [MCP] as "Model Context Protocol Specification, 28 July 2026", which is protocol revision **2026-07-28**. That is the revision read for this note, on 20 December 2026:
