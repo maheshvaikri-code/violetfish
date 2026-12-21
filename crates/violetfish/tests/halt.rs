@@ -158,7 +158,10 @@ impl Env {
 
     /// Sends a raw request to the supervisor of the run labelled `label`.
     fn send(&self, label: &str, request: &Value) -> Value {
-        let name = self.run(label).unwrap()["name"].as_str().unwrap().to_string();
+        let name = self.run(label).unwrap()["name"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let runs = client::list_runs(&self.paths()).unwrap();
         let run = runs.iter().find(|run| run.name == name).unwrap();
         client::request(run, request, TIMEOUT).unwrap()
@@ -451,7 +454,10 @@ fn h1_the_same_released_call_goes_before_and_during_a_halt_and_aborts_after_its_
 
     // After it is accepted, before its deadline: the same call, go.
     let during = service.check(&env, &token, 1);
-    assert!(now_ms() < deadline_ms(&order), "checked too late to show it");
+    assert!(
+        now_ms() < deadline_ms(&order),
+        "checked too late to show it"
+    );
     assert_eq!(verdict_of(&during), go(), "{during}");
 
     // The halt ends at its deadline: escalated to a kill.
@@ -488,7 +494,13 @@ fn h1_the_same_released_call_goes_before_and_during_a_halt_and_aborts_after_its_
 
 fn logged_halt(id: &str, target: &str, deadline: u64) -> Value {
     let issued = deadline.min(now_ms()) - 1_000;
-    let mut order = halt_record(id, target, "k-0123456789abcdef", issued, json!(rfc3339(deadline)));
+    let mut order = halt_record(
+        id,
+        target,
+        "k-0123456789abcdef",
+        issued,
+        json!(rfc3339(deadline)),
+    );
     // Valid for as long as the test needs it.
     order["expires_at"] = json!(rfc3339(now_ms() + 300_000));
     order
@@ -689,7 +701,12 @@ fn h5_a_call_in_flight_when_a_halt_is_accepted_finishes_then_the_halt_escalates(
     let env = Env::new("inflight");
     let (port, seen) = slow_provider();
     let upstream = format!("anthropic=http://127.0.0.1:{port}");
-    let name = env.start("inflight", &["--upstream", &upstream], "stream_call.sh", &[]);
+    let name = env.start(
+        "inflight",
+        &["--upstream", &upstream],
+        "stream_call.sh",
+        &[],
+    );
     let events = |log: &[String]| log.iter().filter(|l| l.contains(" data:")).count();
     wait_until("the stream to start", || {
         (events(&env.log()) >= 1).then_some(())
@@ -745,7 +762,10 @@ fn assert_refused(env: &Env, reply: &Value, id: &str, says: &str) {
 fn h6_a_halt_is_refused_without_a_usable_deadline_and_leaves_its_id_unused() {
     let env = Env::new("deadline");
     env.start("deadline", &[], "ignore_stop.sh", &[]);
-    let name = env.run("deadline").unwrap()["name"].as_str().unwrap().to_string();
+    let name = env.run("deadline").unwrap()["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let identity = env.identity();
     let now = now_ms();
     let cases = [
@@ -784,7 +804,10 @@ fn h6_a_halt_is_refused_without_a_usable_deadline_and_leaves_its_id_unused() {
 fn h6b_a_halt_received_after_its_deadline_is_a_kill_at_once() {
     let env = Env::new("late");
     env.start("late", &[], "ignore_stop.sh", &[]);
-    let name = env.run("late").unwrap()["name"].as_str().unwrap().to_string();
+    let name = env.run("late").unwrap()["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let identity = env.identity();
     let issued = now_ms() - 2_000;
     let record = halt_record(
@@ -825,7 +848,10 @@ fn h7a_a_halt_on_a_held_run_is_refused_naming_d178() {
         now_ms(),
         json!(rfc3339(now_ms() + 30_000)),
     );
-    let reply = env.send("held", &json!({ "op": "order", "jws": identity.sign(&record) }));
+    let reply = env.send(
+        "held",
+        &json!({ "op": "order", "jws": identity.sign(&record) }),
+    );
     assert_refused(&env, &reply, "o-haltonheld", "D-178");
     assert_eq!(env.run("held").unwrap()["state"], "held");
 }
@@ -907,7 +933,10 @@ fn h8_a_halt_of_a_child_alone_is_refused_and_latches_nothing() {
         now_ms(),
         json!(rfc3339(now_ms() + 30_000)),
     );
-    let reply = env.send("child", &json!({ "op": "order", "jws": identity.sign(&record) }));
+    let reply = env.send(
+        "child",
+        &json!({ "op": "order", "jws": identity.sign(&record) }),
+    );
     assert_refused(&env, &reply, "o-childhalt", "child");
     assert_eq!(env.run("child").unwrap()["state"], "running");
 }
@@ -919,8 +948,22 @@ fn h9_halt_needs_a_deadline_and_a_reason() {
     let env = Env::new("usage");
     for args in [
         vec!["halt", "anl://tester/x", "--reason", "r"],
-        vec!["halt", "anl://tester/x", "--reason", "r", "--deadline", "soon"],
-        vec!["halt", "anl://tester/x", "--reason", "r", "--deadline", "-5s"],
+        vec![
+            "halt",
+            "anl://tester/x",
+            "--reason",
+            "r",
+            "--deadline",
+            "soon",
+        ],
+        vec![
+            "halt",
+            "anl://tester/x",
+            "--reason",
+            "r",
+            "--deadline",
+            "-5s",
+        ],
         vec!["halt", "anl://tester/x", "--deadline", "5s"],
     ] {
         let output = env.killhook(&args);

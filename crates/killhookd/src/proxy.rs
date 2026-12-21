@@ -1025,6 +1025,17 @@ impl Proxy {
         old.shutdown();
     }
 
+    /// Refuses every new request, for a halt (D-170), and leaves the calls
+    /// in flight to finish: draft Table 4 lets in-flight use finish until
+    /// the deadline. Unlike `halt`, the HTTP client is kept, so no
+    /// connection is closed. A reason a breaker already gave is kept.
+    pub fn refuse_new(&self, reason: &str) {
+        let mut meter = self.state.meter.lock().unwrap();
+        if meter.tripped.is_none() {
+            meter.tripped = Some(reason.to_string());
+        }
+    }
+
     /// Lets calls through again after a reset. The counters stay, so a run
     /// held for its budget is held again on its next call.
     pub fn clear(&self) {

@@ -55,8 +55,21 @@ pub struct Index {
     read_to: u64,
     order: Vec<String>,
     calls: HashMap<String, Released>,
-    /// Each kill order's target and where it starts in the log.
+    /// Each kill order's target and where it starts in the log. A halt's
+    /// escalation (`halt_escalated`) is one too, with the run's name as its
+    /// target (D-177).
     kills: Vec<(String, u64)>,
+    /// Each halt, by order id: its target, its deadline in milliseconds,
+    /// and where it first appears in the log (D-177).
+    halts: HashMap<String, Halt>,
+}
+
+/// A halt order, as the index keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Halt {
+    pub target: String,
+    pub deadline_ms: u64,
+    pub position: u64,
 }
 
 impl Index {
@@ -164,6 +177,33 @@ impl Index {
                     self.kills.push((target.to_string(), position));
                 }
             }
+            // A halt, from the order record its issuer writes or from the
+            // supervisor's acceptance: the first one seen keeps its place.
+            Some(kind @ ("order" | "halt_accepted")) => {
+                let id = if kind == "order" {
+                    if text("level") != Some("halt") {
+                        return;
+                    }
+                    text("id")
+                } else {
+                    text("order")
+                };
+                let deadline = text("deadline").and_then(crate::util::parse_rfc3339);
+                if let (Some(id), Some(target), Some(deadline_ms)) = (id, text("target"), deadline)
+                {
+                    self.halts.entry(id.to_string()).or_insert(Halt {
+                        target: target.to_string(),
+                        deadline_ms,
+                        position,
+                    });
+                }
+            }
+            // An escalation is a kill of the run, at this place in the log.
+            Some("halt_escalated") => {
+                if let Some(name) = text("name") {
+                    self.kills.push((name.to_string(), position));
+                }
+            }
             _ => {}
         }
     }
@@ -193,6 +233,22 @@ impl Index {
         self.kills
             .iter()
             .any(|(target, at)| *at > position && covers(target, name))
+    }
+
+    /// The deadline of the halt with this order id, in milliseconds, if
+    /// the log holds it.
+    pub fn halt_deadline(&self, order: &str) -> Option<u64> {
+        self.halts.get(order).map(|halt| halt.deadline_ms)
+    }
+
+    /// Whether the log holds a halt covering `name`, first written after
+    /// the record that starts at `position`, whose deadline is not after
+    /// `now`: a call released before it is aborted with reason 20 once the
+    /// deadline has passed, whether or not anyone escalated (D-177).
+    pub fn halted_after(&self, name: &str, position: u64, now: u64) -> bool {
+        self.halts.values().any(|halt| {
+            halt.position > position && halt.deadline_ms <= now && covers(&halt.target, name)
+        })
     }
 
     /// The released calls at or beneath `target`, as `vf killhook calls

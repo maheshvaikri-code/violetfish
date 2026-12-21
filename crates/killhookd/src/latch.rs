@@ -2,6 +2,9 @@
 //!
 //! A latch on a name blocks registration of that name and of every name
 //! beneath it until a reset removes it.
+//!
+//! A halt is kept here too, as a file of state `halting` (D-176). It blocks
+//! the same way, but a reset leaves it until its deadline has passed.
 
 use crate::paths::Paths;
 use killhook_proto::{covers, NameState};
@@ -50,7 +53,9 @@ fn from_json(value: &Value) -> Option<Latch> {
 /// Writes or replaces the latch for its name. Written to a temporary file and
 /// renamed, so a reader never sees a partial record.
 pub fn set(paths: &Paths, latch: &Latch) -> io::Result<()> {
-    debug_assert!(latch.state.is_latched());
+    // `halting` is not latched in the draft (Section 4.1), but a halt is
+    // kept here so that nothing new begins under it (D-176).
+    debug_assert!(latch.state.is_latched() || latch.state == NameState::Halting);
     let target = file_for(paths, &latch.name);
     // Its own temporary file for each write: the anchor and `vf kill` both
     // latch a name when the kill route ends a run, and with one shared

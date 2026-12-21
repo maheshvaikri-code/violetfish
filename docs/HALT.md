@@ -79,7 +79,7 @@ VioletFish's own; the draft has no command.
 vf killhook halt <name or prefix> --reason <text> --deadline <time>
 ```
 
-`--deadline` is required, since the draft requires the member: an RFC 3339 time, or a time from now: `<n>ms`, `<n>s` or `<n>m`. The order's `expires_at` is the later of the usual five minutes and the deadline.
+`--deadline` is required, since the draft requires the member: an RFC 3339 time, or a time from now: `<n>ms`, `<n>s` or `<n>m`. It must be in the future: the command refuses a deadline already past as a usage error and says to use `kill`, so it never relies on point 2's escalation at once, which is for orders from other issuers. The order's `expires_at` is the later of the usual five minutes and the deadline.
 
 As `hold` and `kill` do, the command refuses before issuing anything when a latch already decides it: the target is latched `killed` or `severed` (status 3, as D-96, since a halt is below a kill), latched `held` (status 3, D-178), or `halting` (status 3, D-179). It refuses a target beneath a run that does not cover the run (status 7, D-170). Otherwise it signs the order, writes it to the audit log, latches the target `halting` (point 5), and delivers it.
 
@@ -89,7 +89,7 @@ Exit statuses keep D-98's meanings: 0 every halt ended and was confirmed, nothin
 
 **Who escalates when the supervisor cannot.** The draft says only "the Warden". Here:
 
-- *The supervisor is gone.* The run fails closed at once, as for any lost supervisor: the anchor (D-59, D-71) or the user manager (D-60) ends the run and latches it `severed` (D-99). That is earlier than the deadline, and stricter.
+- *The supervisor is gone.* The run fails closed at once, as for any lost supervisor: the anchor (D-59, D-71) or the user manager (D-60) ends the run and latches it `severed` (D-99). That is earlier than the deadline, and stricter. The command, still waiting, sees the run gone without a final report for the halt, says so, and exits with status 6.
 - *The supervisor does not answer the halt.* The command takes the kill's other route at once (D-92): a halt cannot close the gate without the supervisor, which runs the proxy, so it is escalated early. Status 6 or 5.
 - *The supervisor accepted the halt, but has not written the final report by the deadline, plus the kill window (5 s), plus the reply timeout (15 s).* The command takes the kill's other route (D-92) then.
 - *Nobody is left to act* (the supervisor stuck, and the command interrupted): the processes run on. But on disk the halting latch reads as `killed` once its deadline has passed (point 5), so the gate refuses, the check service aborts released calls with reason 20, and nothing new starts under the name. This is a limit, recorded in `docs/THREAT-MODEL.md`.
