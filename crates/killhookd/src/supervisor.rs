@@ -112,6 +112,18 @@ struct Shared {
     /// The epoch of the latest hold or kill applied to this run, by anyone.
     last_stop: AtomicU64,
     proxy: Option<Proxy>,
+    /// The halt in force on the whole run, until it ends (D-170).
+    halt: Mutex<Option<Halt>>,
+}
+
+/// A halt the supervisor has accepted and not yet ended.
+#[derive(Debug, Clone)]
+struct Halt {
+    id: String,
+    reason: String,
+    deadline: String,
+    deadline_ms: u64,
+    issued_ms: Option<u64>,
 }
 
 /// Makes this process the adopter of orphaned descendants, so that a child
@@ -346,6 +358,52 @@ struct Accepted {
 const ALREADY_KILLED: &str =
     "already killed: the name is latched as killed or severed, and a hold cannot change that";
 
+/// Refusals for what the draft leaves open about a halt (`docs/HALT.md`).
+const HOLD_AND_HALT: &str = "a hold and a halt together are open in the draft and not built (D-178): this run is held or halting. Send a kill to stop it now";
+const SECOND_HALT: &str = "a second halt on a halting run is open in the draft and not built (D-179). Send a kill to stop it sooner";
+const DEADLINE_BEFORE_ISSUE: &str =
+    "a halt whose deadline is before its issued_at is open in the draft and not built (D-172)";
+const DEADLINE_AFTER_EXPIRY: &str =
+    "a halt whose deadline is after its expires_at is open in the draft and not built (D-172)";
+const CHILD_HALT: &str = "a halt of a child alone is not built: the gate is the run's model proxy, which cannot tell a child's calls from the run's (D-170). Halt the run, or kill the child";
+
+/// The checks on a halt that has passed the common ones: its deadline
+/// against its own times (D-172), its target (D-170), and the run's state
+/// (D-178, D-179).
+fn check_halt(shared: &Shared, payload: &Value, target: &str, expires: u64) -> Result<(), String> {
+    let time = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339)
+    };
+    let (Some(deadline), Some(issued)) = (time("deadline"), time("issued_at")) else {
+        return Err("a halt order must carry a deadline (draft Section 6.2, check 6)".to_string());
+    };
+    if deadline < issued {
+        return Err(DEADLINE_BEFORE_ISSUE.to_string());
+    }
+    if deadline > expires {
+        return Err(DEADLINE_AFTER_EXPIRY.to_string());
+    }
+    if !covers(target, &shared.spec.name) {
+        return Err(CHILD_HALT.to_string());
+    }
+    let state = *shared.state.lock().unwrap();
+    let child_held = shared
+        .children
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|child| child.state == NameState::Held);
+    match state {
+        NameState::Halting => Err(SECOND_HALT.to_string()),
+        NameState::Held => Err(HOLD_AND_HALT.to_string()),
+        _ if child_held => Err(HOLD_AND_HALT.to_string()),
+        _ => Ok(()),
+    }
+}
+
 /// The reason a supervisor refuses a reset whose sender has gone (D-94).
 const GIVEN_UP: &str = "late: the command that sent it has given up waiting for an answer";
 
@@ -558,9 +616,22 @@ fn check(
     }
     if kind == "order" {
         match text("level").and_then(Level::parse) {
-            Some(Level::Kill | Level::Hold) => {}
+            Some(Level::Kill | Level::Hold | Level::Halt) => {}
             Some(_) => return Err("this level is not implemented yet".to_string()),
             None => return Err("unknown level".to_string()),
+        }
+        // Checked on receipt (D-171): a halt must carry a deadline (6.2
+        // check 6), and any deadline must be a time (Section 5).
+        match payload.get("deadline") {
+            None if text("level") == Some("halt") => {
+                return Err(
+                    "a halt order must carry a deadline (draft Section 6.2, check 6)".to_string(),
+                )
+            }
+            Some(deadline) if deadline.as_str().and_then(parse_rfc3339).is_none() => {
+                return Err("order's deadline is not an RFC 3339 time".to_string());
+            }
+            _ => {}
         }
         if !text("require").is_some_and(|stage| STAGES.contains(&stage)) {
             return Err(
@@ -587,9 +658,16 @@ fn check(
     if !covers(target, run_name) && !covers(run_name, target) {
         return Err(format!("{kind} target does not cover this run"));
     }
-    // A hold cannot follow a kill (D-96).
-    if kind == "order" && text("level") == Some("hold") && already_killed(shared, target) {
+    // A hold or a halt cannot follow a kill (D-96).
+    let level = text("level").filter(|_| kind == "order");
+    if matches!(level, Some("hold" | "halt")) && already_killed(shared, target) {
         return Err(ALREADY_KILLED.to_string());
+    }
+    if level == Some("hold") && *shared.state.lock().unwrap() == NameState::Halting {
+        return Err(HOLD_AND_HALT.to_string());
+    }
+    if level == Some("halt") {
+        check_halt(shared, &payload, target, expires)?;
     }
     // A reset whose sender gave up was reported to the operator with its
     // outcome unknown; applying it now would be a result nobody reported
@@ -665,6 +743,7 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
     // The level was checked before the order was accepted (D-91).
     let level = match order.payload["level"].as_str().and_then(Level::parse) {
         Some(level @ (Level::Kill | Level::Hold)) => level,
+        Some(Level::Halt) => return apply_halt(shared, &order),
         Some(_) => {
             return refuse_record(shared, "order", &order, "this level is not implemented yet")
         }
@@ -672,6 +751,11 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
     };
     let issued_ms = order.payload["issued_at"].as_str().and_then(parse_rfc3339);
     let run_name = shared.spec.name.as_str();
+    // A kill of the whole run ends a halt in force (6.3: the highest level
+    // applies). The halt's own final report follows the kill's (D-170).
+    let overtaken = (level == Level::Kill && covers(&order.target, run_name))
+        .then(|| shared.halt.lock().unwrap().take())
+        .flatten();
 
     // (name, root pid, outcome) for each unit the order was applied to.
     let mut outcomes = Vec::new();
@@ -757,6 +841,10 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
             }
         }
         write_run_record(shared);
+        if let Some(halt) = overtaken {
+            let (_, _, outcome) = &outcomes[0];
+            reports.push(halt_report(shared, &halt, outcome.clone(), false));
+        }
     } else {
         let mut children = shared.children.lock().unwrap();
         for (name, _, (result, _, _)) in &outcomes {
@@ -768,6 +856,192 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
         }
     }
     json!({ "ok": true, "reports": reports })
+}
+
+/// Accepts a halt of the whole run (D-170): new use is refused, use in
+/// flight goes on, and the deadline is watched by `watch_halt`. A halt
+/// received after its deadline is escalated at once (D-171).
+fn apply_halt(shared: &Shared, order: &Accepted) -> Value {
+    let run_name = shared.spec.name.as_str();
+    let deadline = order.payload["deadline"].as_str().unwrap_or_default();
+    let Some(deadline_ms) = parse_rfc3339(deadline) else {
+        return refuse_record(
+            shared,
+            "order",
+            order,
+            "order's deadline is not an RFC 3339 time",
+        );
+    };
+    if !covers(&order.target, run_name) {
+        return refuse_record(shared, "order", order, CHILD_HALT);
+    }
+    let halt = Halt {
+        id: order.id.clone(),
+        reason: order.payload["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        deadline: deadline.to_string(),
+        deadline_ms,
+        issued_ms: order.payload["issued_at"].as_str().and_then(parse_rfc3339),
+    };
+    // Known to the check service even when no issuer logged the order.
+    let _ = audit::append(
+        &shared.paths,
+        &json!({
+            "type": "halt_accepted",
+            "order": halt.id,
+            "target": order.target,
+            "name": run_name,
+            "deadline": halt.deadline,
+            "at": now_rfc3339(),
+        }),
+    );
+    if now_ms() >= deadline_ms {
+        return json!({ "ok": true, "reports": [escalate_halt(shared, halt)] });
+    }
+    // The gate refuses new calls; those in flight finish (Table 4). This is
+    // not the hold and kill path, which closes them (D-146, D-153).
+    if let Some(proxy) = &shared.proxy {
+        proxy.refuse_new(&format!(
+            "halting by order {}: no new call is released until the halt ends",
+            halt.id
+        ));
+    }
+    let mut report = json!({
+        "type": "report",
+        "v": PROTOCOL_VERSION,
+        "id": names::new_report_id(),
+        "order": halt.id,
+        "name": run_name,
+        "items": [item(shared.primary, "applied", KILL_WINDOW)],
+        "residual": [],
+        "result": NameState::Halting.as_str(),
+        "reported_by": reporter(),
+        "reported_at": now_rfc3339(),
+    });
+    if let Some(calls) = crate::calls::report_calls(&shared.paths, run_name, None) {
+        report["calls"] = calls;
+    }
+    let _ = audit::append(&shared.paths, &report);
+    *shared.state.lock().unwrap() = NameState::Halting;
+    for child in shared.children.lock().unwrap().iter_mut() {
+        if !matches!(child.state, NameState::Killed | NameState::Severed) {
+            child.state = NameState::Halting;
+        }
+    }
+    *shared.halt.lock().unwrap() = Some(halt);
+    write_run_record(shared);
+    json!({ "ok": true, "reports": [report] })
+}
+
+/// Escalates a halt to a kill at its deadline, without a further order
+/// (6.3). The escalation goes on record first, as one `halt_escalated`
+/// entry, which the check service's index reads as a kill (D-177). Called
+/// with the operation lock held.
+fn escalate_halt(shared: &Shared, halt: Halt) -> Value {
+    let run_name = shared.spec.name.as_str();
+    let _ = audit::append(
+        &shared.paths,
+        &json!({
+            "type": "halt_escalated",
+            "order": halt.id,
+            "name": run_name,
+            "deadline": halt.deadline,
+            "at": now_rfc3339(),
+        }),
+    );
+    if let Some(proxy) = &shared.proxy {
+        proxy.halt(&format!(
+            "killed by order {}: its halt reached its deadline",
+            halt.id
+        ));
+    }
+    let outcome = enforce(Level::Kill, &|| shared.tracker.live_swept());
+    halt_report(shared, &halt, outcome, true)
+}
+
+/// The final report of a halt (D-175). With `finish`, the run's name is
+/// latched with the result, by the halt's order, and the run shows it; a
+/// kill that overtook the halt has done that already.
+fn halt_report(
+    shared: &Shared,
+    halt: &Halt,
+    (result, stage, residual): (NameState, &'static str, Vec<Value>),
+    finish: bool,
+) -> Value {
+    let run_name = shared.spec.name.as_str();
+    let mut report = json!({
+        "type": "report",
+        "v": PROTOCOL_VERSION,
+        "id": names::new_report_id(),
+        "order": halt.id,
+        "name": run_name,
+        "items": [item(shared.primary, stage, KILL_WINDOW)],
+        "residual": residual,
+        "result": result.as_str(),
+        "reported_by": reporter(),
+        "reported_at": now_rfc3339(),
+    });
+    if stage == "confirmed" {
+        if let Some(issued) = halt.issued_ms {
+            report["time_to_halt_ms"] = json!(now_ms().saturating_sub(issued));
+        }
+    }
+    let until = now_ms() + KILL_WINDOW.as_millis() as u64;
+    if let Some(calls) = crate::calls::report_calls(&shared.paths, run_name, Some(until)) {
+        report["calls"] = calls;
+        report["reported_at"] = json!(now_rfc3339());
+    }
+    let _ = audit::append(&shared.paths, &report);
+    if finish {
+        let _ = latch::set(
+            &shared.paths,
+            &Latch {
+                name: run_name.to_string(),
+                state: result,
+                order: halt.id.clone(),
+                reason: halt.reason.clone(),
+                at: now_rfc3339(),
+            },
+        );
+        *shared.state.lock().unwrap() = result;
+        for child in shared.children.lock().unwrap().iter_mut() {
+            if child.state != NameState::Killed {
+                child.state = result;
+            }
+        }
+        write_run_record(shared);
+    }
+    report
+}
+
+/// Watches the deadline of the halt in force, and escalates it when it
+/// comes (6.3).
+fn watch_halt(shared: &Shared) {
+    loop {
+        thread::sleep(Duration::from_millis(20));
+        let due = |halt: &Option<Halt>| {
+            halt.as_ref()
+                .is_some_and(|halt| now_ms() >= halt.deadline_ms)
+        };
+        if !due(&shared.halt.lock().unwrap()) {
+            continue;
+        }
+        let _guard = shared.op.lock().unwrap();
+        let halt = {
+            let mut halt = shared.halt.lock().unwrap();
+            if !due(&halt) {
+                continue;
+            }
+            halt.take()
+        };
+        if let Some(halt) = halt {
+            if *shared.state.lock().unwrap() == NameState::Halting {
+                escalate_halt(shared, halt);
+            }
+        }
+    }
 }
 
 /// Holds the run because one of the supervisor's own rules tripped. The
@@ -1129,6 +1403,10 @@ fn status(shared: &Shared) -> Value {
             "name": shared.spec.name,
             "run_id": shared.spec.run_id,
             "state": state.as_str(),
+            "halt": shared.halt.lock().unwrap().as_ref().map(|halt| json!({
+                "order": halt.id,
+                "deadline": halt.deadline,
+            })),
             "primary_pid": shared.primary,
             "pids": pids,
             "children": children,
@@ -1603,6 +1881,7 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
         applied: Mutex::new(BTreeSet::new()),
         last_stop: AtomicU64::new(0),
         proxy,
+        halt: Mutex::new(None),
     });
     if let Some(trips) = trips {
         let for_breakers = Arc::clone(&shared);
@@ -1643,6 +1922,8 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
         let for_pipe = Arc::clone(&shared);
         thread::spawn(move || serve_register_pipe(&for_pipe, pipe));
     }
+    let for_halts = Arc::clone(&shared);
+    thread::spawn(move || watch_halt(&for_halts));
     let for_listener = Arc::clone(&shared);
     thread::spawn(move || {
         // One thread per connection, so a silent client cannot delay an order.
@@ -1684,6 +1965,22 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
     let leftovers = kill_tree(&|| shared.tracker.live_swept(), KILL_WINDOW);
     if shared.tracker.mode() == Mode::Subreaper {
         reap_children(Duration::from_secs(1));
+    }
+    // A halt whose run ended before its deadline has completed (D-175).
+    let halt = shared.halt.lock().unwrap().take();
+    if let Some(halt) = halt {
+        if *shared.state.lock().unwrap() == NameState::Halting {
+            let outcome = if leftovers.is_empty() {
+                (NameState::Killed, "confirmed", Vec::new())
+            } else {
+                (
+                    NameState::Severed,
+                    "applied",
+                    residual_items(&leftovers, "window-elapsed"),
+                )
+            };
+            halt_report(&shared, &halt, outcome, true);
+        }
     }
     let final_state = *shared.state.lock().unwrap();
     let _ = audit::append(

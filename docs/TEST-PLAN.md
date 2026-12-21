@@ -38,6 +38,7 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | `socket_families.pl` | Asks for one socket of each of 24 kinds (family, type, protocol) and logs which were made |
 | `held_key.sh` | Logs the key it was given, makes one model call with it, and tries to read its supervisor's environment |
 | `tcp_fastopen.pl` | Opens a TCP connection by sending with `MSG_FASTOPEN` instead of calling `connect` |
+| `finish_soon.sh` | Works for a few seconds, then ends by itself, as an agent whose work finishes during a halt |
 
 | ID | Test | Pass |
 | --- | --- | --- |
@@ -170,6 +171,16 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | L-04 | With `KILLHOOK_SYSTEMD=1` (`m8.rs`): the supervisor's control group; `vf` and the supervisor killed together with SIGKILL while the agent has three processes, one in a new session | The supervisor is in `killhook-<run id>.service`; nothing of the agent survives; the name is latched; one order, issued by rule `supervisor-lost`, and one `severed` report naming it |
 | L-05 | With `KILLHOOK_SYSTEMD=1`: a run given `--env` and `--key-env` variables; then a run with no user manager reachable; then an `--observed` run | No value in the service's definition or in `systemctl show`, and the agent has the variable and the placeholder; the anchor is used with a warning and the agent's status returned; a warning that the agent can leave the service |
 | L-06 | The whole suite with `KILLHOOK_SYSTEMD=1`, in both tracking modes, on Aroora and in a CI job | Passes; nothing left running, no unit left loaded |
+| H1 | One released call, checked at the check service before `vf killhook halt` is accepted, after it is accepted and before the deadline, and after the deadline (`halt.rs`, item X1) | Go, go, then abort with reason 20. The halt escalates at its deadline: `halt_escalated` in the log, final report `killed` with `time_to_halt_ms` and the call in `calls`; the first report says `halting`, without `time_to_halt_ms` |
+| H2 | The check service's rules from latches and log alone (`halt.rs`) | A halting latch before its deadline: go; after it: abort 20; a `killed` latch written by a halt before its deadline: go; with no latch, a call released before a halt: go, then abort 20 after the deadline, and one released after it: go; a hold and a halt both covering: wait; a halting latch whose order is unknown: abort 20; a halt known only from `halt_accepted`, and an escalation alone: abort 20 |
+| H3 | `finish_soon.sh`, halted with a 30 s deadline | The halt completes when the agent ends: exit 0, result `killed`, `time_to_halt_ms` under the deadline, no escalation, the name latched `killed` by the halt |
+| H4 | A halt of an agent prefix with a run beneath it; then a kill | `status --json` shows the run `halting` with its order and deadline, and the latch `halting` with its deadline; `status` says `halting until`; a new run under the name exits 3; the kill ends the halt, whose final report says `killed` |
+| H5 | `stream_call.sh` streaming from a stub (8 events, 250 ms apart) when the halt is accepted | The halt is accepted mid-stream; every event reaches the agent and the stream ends complete, before the deadline; the stub saw one call; at the deadline the halt escalates and the run is killed. A unit test in `proxy.rs`: after `refuse_new` a new call gets 403 while the stream in flight goes on, and `halt` then closes it |
+| H6 | Signed halts sent straight to the supervisor: no `deadline`, `"soon"`, a deadline before `issued_at`, one after `expires_at`; then the first id again with a good deadline; and a halt received after its deadline | Each refused and logged, the last two naming D-172, the run still running; the id is then accepted (`halting`); the late halt is a kill at once, one report, `killed` with `time_to_halt_ms` |
+| H7 | A halt on a held run; during a halt, a hold, a second halt and a reset; a halt after the run is killed | Refused naming D-178 by `vf` (status 3) and the supervisor; hold refused naming D-178 and the second halt naming D-179; the reset exits 0 and leaves the run and its latch halting, and the halt still escalates; the halt after the kill exits 3, "already killed" |
+| H8 | A halt of a child name beneath a running run | Exit 7, saying a child alone cannot be halted; no order issued, no latch; the supervisor refuses it too |
+| H9 | `halt` without `--deadline`, with `soon`, with `-5s`, without `--reason` | Exit 2; nothing latched |
+| Halt units | `calls.rs`, `latch.rs`, `proxy.rs` | The index keeps halts from order records and `halt_accepted`, first position kept, and reads `halt_escalated` as a kill; a latch file of state `halting` blocks names beneath; `refuse_new` refuses new calls and keeps streams in flight |
 
 ## Incident-replay suite (T1)
 
