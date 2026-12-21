@@ -152,7 +152,15 @@ Exit statuses keep D-98's meanings: 0 every halt ended and was confirmed, nothin
 
 So: before a halt is accepted, go; after it is accepted and before its deadline, go, also once the halt has completed and the name is latched `killed` by it; after the deadline, abort with reason 20, whether or not anyone escalated, and also after a reset, for a call released before the halt (as D-86 does for a kill). A halting latch whose order is not in the log reads as past its deadline, which cannot happen through `vf`, which writes the order first.
 
-**How the escalation is recorded.** The check service does not need the escalation itself: it reads the halt's deadline. The escalation is in the audit log as a `halt_escalated` entry (`order`, `name`, `at`), VioletFish's own like `resumed`; in the final report; and in the run's latch. This is also why a lost or stuck supervisor cannot leave a released call with go past the deadline.
+**How the escalation is recorded.** In one place in the audit log, which the check service's index and anything else built on it (track X4's undo, for one) read alike. At the deadline, before it kills anything, the supervisor appends one entry, VioletFish's own like `resumed`:
+
+```json
+{"type": "halt_escalated", "order": "<the halt's order id>", "name": "<the run's name>", "deadline": "<the halt's deadline>", "at": "<when it escalated>"}
+```
+
+The index (`calls.rs`) reads it exactly as it reads a kill order: its `name` is the target, and its position in the log is where the kill happened. So `Index::killed_after` sees an escalation as it sees a kill, and rule 1's third clause covers it. It is written to the log before the processes are touched, as an order is logged before it is delivered. The escalation is also in the final report and in the run's latch.
+
+The check service does not depend on that entry alone. Rule 1's last clause reads the halt's deadline, so a call released before a halt is aborted with reason 20 after the deadline even when no escalation was written: the supervisor was lost, or the halt had completed before the deadline and so was not escalated. A lost or stuck supervisor cannot leave a released call with go past the deadline. Whether something triggered by a kill, such as an undo, should also follow a halt that completed without escalation is for that design to say: only an escalation writes `halt_escalated`.
 
 Rule 3 before 4: where a hold and a halt both cover a name, the answer is wait, the stricter one, which is what the check service answered before halt existed. That case is D-178's, still open.
 
@@ -187,15 +195,15 @@ All with fake agents, decoys only, random keys. The pair the owner asked for is 
 | H1 | One released call, checked at the check service: before a halt of its run (go), after `vf killhook halt` has been accepted and before the deadline (go), and after the deadline (abort, reason 20). The halt escalates: the final report says `killed`, has `time_to_halt_ms`, lists the call in `calls`, and validates against the schema | Table 12, the owner's pair, 6.3, 7.4 |
 | H2 | The check service's rules from latches and log alone: a halting latch before its deadline (go), after it (abort 20); a `killed` latch written by a halt before its deadline (go); a call released before a halt whose deadline has passed, after the latch is removed (abort 20); a call released after it (go); a hold and a halt both covering (wait) | D-177 |
 | H3 | A halt of a run whose agent ends by itself before the deadline: the halt completes, result `killed`, `time_to_halt_ms` present, no `halt_escalated`, exit 0 | D-175 |
-| H4 | During the halt: `status` shows `halting` and the deadline; a new run under the name is refused with status 3; a child cannot register. A unit test of the proxy: after the halt's call, a new request is refused while a stream already in flight goes on to its end | D-170, D-176 |
+| H4 | During the halt: `status` shows `halting` and the deadline; a new run under the name is refused with status 3. A kill during the halt is applied, and the halt's final report is written with its result. A unit test of the proxy: after the halt's call, a new request is refused while a stream already in flight goes on to its end | D-170, D-176 |
 | H5 | A model call streaming through the gate when the halt is accepted: every event of the stream reaches the agent, after the halt and before the deadline. The agent then idles; the halt escalates at the deadline, `halt_escalated` in the log, processes gone, result `killed`, `vf` exits 0 | Table 4 (in-flight use finishes; not D-146), 6.3 |
 | H6 | Validation: no `deadline`, a `deadline` that is not a time, one before `issued_at`, one after `expires_at`, refused, the last two naming D-172, each leaving its id unused; a deadline already past: accepted and killed at once | D-171, D-172 |
 | H7 | Interplay: a halt on a held run and a hold on a halting run refused naming D-178; a second halt refused naming D-179; a halt after a kill refused with status 3; a kill during a halt applied, and the halt's final report written; a reset during a halt leaves it halting and it still escalates | D-178, D-179, 6.3, 9 |
 | H8 | A halt whose target is a child alone is refused, and nothing is latched | D-170 |
 | H9 | `vf killhook halt` without `--deadline`, with a bad one, and without `--reason`: usage, status 2 | D-173 |
-| Unit | The index keeps halts from order records and `halt_accepted` entries, first position kept; the latch file accepts `halting` | D-177, D-176 |
+| Unit | The index keeps halts from order records and `halt_accepted` entries, first position kept, and reads `halt_escalated` as a kill order; the latch file accepts `halting` | D-177, D-176 |
 
-Not tested: the other route for a halt (D-173) beyond what the kill's tests already show, the systemd mode beyond the suite run with it, and macOS.
+Not tested: a child registering during a halt (the supervisor refuses any registration while the run is not `running`, as before); the other route for a halt (D-173) beyond what the kill's tests already show, the systemd mode beyond the suite run with it, and macOS.
 
 ## Questions for the draft
 
