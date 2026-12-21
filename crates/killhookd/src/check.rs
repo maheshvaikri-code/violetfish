@@ -247,18 +247,35 @@ impl Service {
             Ok(latches) => latches,
             Err(e) => return error("500 Internal Server Error", format!("the latches: {e}")),
         };
+        let now = now_ms();
         let covering = |states: &[NameState]| {
             latches
                 .iter()
                 .any(|l| covers(&l.name, &release.name) && states.contains(&l.state))
         };
+        // A halt's deadline, by its order id: unknown counts as passed,
+        // which `vf` never leaves, since it logs the order first (D-177).
+        let halt_running = |order: &str| index.halt_deadline(order).is_some_and(|d| now < d);
+        // Killed: by a kill, by a halt past its deadline whether or not
+        // anyone escalated, or by a halt that completed once its deadline has
+        // passed. Before the deadline a halt's calls go (Table 12).
+        let killed = latches.iter().any(|l| {
+            covers(&l.name, &release.name)
+                && match l.state {
+                    NameState::Killed | NameState::Severed | NameState::Halting => {
+                        !halt_running(&l.order)
+                    }
+                    _ => false,
+                }
+        });
         // The order the owner set (D-86): killed, then a first check after
         // expiry, then held, then go.
-        let (verdict, reason) = if covering(&[NameState::Killed, NameState::Severed])
+        let (verdict, reason) = if killed
             || index.killed_after(&release.name, release.position)
+            || index.halted_after(&release.name, release.position, now)
         {
             (2, Some(20))
-        } else if release.last_verdict.is_none() && now_ms() > expires {
+        } else if release.last_verdict.is_none() && now > expires {
             (2, Some(21))
         } else if covering(&[NameState::Held]) {
             (1, None)

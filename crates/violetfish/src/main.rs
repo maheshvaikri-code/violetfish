@@ -1,14 +1,16 @@
 //! violetfish: the command-line tool. `vf` is an optional alias.
 //!
-//! Implements `killhook run | child | status | hold | kill | reset | report`
+//! Implements `killhook run | child | status | hold | halt | kill | reset |
+//! report`
 //! and `keys`. The command reference is docs/CLI.md.
 
 use killhook_proto::{covers, is_anl_prefix, NameState, PROTOCOL_VERSION};
+use killhookd::calls::Index;
 use killhookd::latch::{self, Latch};
 use killhookd::paths::Paths;
 use killhookd::scope::FileScope;
 use killhookd::sign::{self, Identity, Role};
-use killhookd::util::{now_ms, rfc3339};
+use killhookd::util::{now_ms, parse_rfc3339, rfc3339};
 use killhookd::{audit, client, names};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -80,6 +82,8 @@ Usage:
   violetfish killhook child --label <label> -- <command> [args...]
   violetfish killhook status [<name or prefix>] [--json]
   violetfish killhook hold   <name or prefix> --reason <text>
+  violetfish killhook halt   <name or prefix> --reason <text>
+                             --deadline <RFC 3339 time>|<n>ms|<n>s|<n>m
   violetfish killhook kill   <name or prefix> --reason <text>
   violetfish killhook reset  <name or prefix> --reason <text>
   violetfish killhook report [--json]
@@ -1060,16 +1064,26 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
     // A hold cannot follow a kill: refused before anything is issued, and
     // the latch is left as it is (D-96).
     if level == "hold" {
-        if let Some(latch) = latch::blocking(&paths, &target)?
-            .filter(|l| matches!(l.state, NameState::Killed | NameState::Severed))
-        {
-            eprintln!(
-                "violetfish: hold refused: {target} is already killed: {} is latched as {} (order {}), and a hold cannot change that",
-                latch.name,
-                latch.state.as_str(),
-                latch.order
-            );
-            return Ok(EXIT_LATCHED);
+        if let Some(latch) = latch::blocking(&paths, &target)? {
+            match effective_state(&paths, &latch, now_ms())? {
+                NameState::Killed | NameState::Severed => {
+                    eprintln!(
+                        "violetfish: hold refused: {target} is already killed: {} is latched as {} (order {}), and a hold cannot change that",
+                        latch.name,
+                        latch.state.as_str(),
+                        latch.order
+                    );
+                    return Ok(EXIT_LATCHED);
+                }
+                NameState::Halting => {
+                    eprintln!(
+                        "violetfish: hold refused: {} is halting (order {}): {HOLD_AND_HALT}",
+                        latch.name, latch.order
+                    );
+                    return Ok(EXIT_LATCHED);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1221,6 +1235,324 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
     Ok(status)
 }
 
+/// Why a hold and a halt cannot be in force together yet (D-178).
+const HOLD_AND_HALT: &str = "a hold and a halt together are open in the draft and not built (D-178). Send a kill to stop it now";
+
+/// The index of the audit log, read only when one of `latches` is a halt,
+/// whose deadline it holds (D-176).
+fn halts_index(paths: &Paths, latches: &[Latch]) -> Result<Index, Failure> {
+    if latches.iter().any(|l| l.state == NameState::Halting) {
+        Ok(Index::build(paths)?)
+    } else {
+        Ok(Index::default())
+    }
+}
+
+/// Whether `latch` is a halt whose deadline has not passed. A halt whose
+/// order is not in the log counts as passed (D-177).
+fn halt_in_force(index: &Index, latch: &Latch, now: u64) -> bool {
+    latch.state == NameState::Halting
+        && index
+            .halt_deadline(&latch.order)
+            .is_some_and(|deadline| now < deadline)
+}
+
+/// A latch's state as it stands: a halt past its deadline reads as killed
+/// (D-176).
+fn effective_state(paths: &Paths, latch: &Latch, now: u64) -> Result<NameState, Failure> {
+    if latch.state != NameState::Halting {
+        return Ok(latch.state);
+    }
+    let index = halts_index(paths, std::slice::from_ref(latch))?;
+    Ok(if halt_in_force(&index, latch, now) {
+        NameState::Halting
+    } else {
+        NameState::Killed
+    })
+}
+
+/// A halt's deadline: an RFC 3339 time, or `<n>ms`, `<n>s` or `<n>m` from
+/// `now`. It must be later than now: to stop at once, kill.
+fn parse_deadline(text: &str, now: u64) -> Result<u64, String> {
+    let relative = |suffix: &str, scale: u64| {
+        text.strip_suffix(suffix)
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<u64>().ok())
+            .and_then(|n| n.checked_mul(scale))
+            .map(|ms| now.saturating_add(ms))
+    };
+    let at = relative("ms", 1)
+        .or_else(|| relative("s", 1_000))
+        .or_else(|| relative("m", 60_000))
+        .or_else(|| parse_rfc3339(text));
+    match at {
+        Some(at) if at > now => Ok(at),
+        Some(_) => Err(format!(
+            "--deadline {text} is not in the future; to stop a run at once, use kill"
+        )),
+        None => Err(format!(
+            "--deadline needs an RFC 3339 time or a time from now such as 30s, 500ms or 5m, not `{text}`"
+        )),
+    }
+}
+
+/// New records appended to the audit log since `offset`, up to the last
+/// complete line.
+fn appended(paths: &Paths, offset: &mut u64) -> Vec<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(paths.audit()) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(*offset)).is_err() || file.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let complete = bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |at| at + 1);
+    *offset += complete as u64;
+    bytes[..complete]
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect()
+}
+
+/// Ends a run whose supervisor did not answer a halt, or did not end it in
+/// time, by the kill's other route (D-92, D-173).
+fn halt_other_route(
+    paths: &Paths,
+    run: &client::Run,
+    id: &str,
+    reason: &str,
+    why: &str,
+) -> Result<u8, Failure> {
+    eprintln!("{}: {why}; ending the run by another route", run.name);
+    let outcome = killhookd::unanswered::kill(paths, run, id);
+    print_report(&outcome.report);
+    for note in &outcome.notes {
+        eprintln!("{}: {note}", run.name);
+    }
+    latch::set(
+        paths,
+        &Latch {
+            name: run.name.clone(),
+            state: NameState::Severed,
+            order: id.to_string(),
+            reason: reason.to_string(),
+            at: rfc3339(now_ms()),
+        },
+    )?;
+    Ok(if outcome.left > 0 {
+        EXIT_RESIDUAL
+    } else {
+        EXIT_OTHER_ROUTE
+    })
+}
+
+/// Issues a halt (D-173): latches the target `halting`, delivers the order,
+/// and waits for each run's halt to end, by completion before the deadline
+/// or by its escalation to a kill at the deadline.
+fn halt(args: &[String]) -> Result<u8, Failure> {
+    let (target, reason) = parse_order_args(args).map_err(usage)?;
+    let issued_ms = now_ms();
+    let deadline_ms = args
+        .iter()
+        .position(|a| a == "--deadline")
+        .and_then(|i| args.get(i + 1))
+        .ok_or_else(|| "--deadline <time> is required: when the halt becomes a kill".to_string())
+        .and_then(|text| parse_deadline(text, issued_ms))
+        .map_err(usage)?;
+    let paths = Paths::resolve()?;
+    paths.ensure()?;
+
+    // Refused before anything is issued when the name's state decides it.
+    if let Some(latch) = latch::blocking(&paths, &target)? {
+        let why = match effective_state(&paths, &latch, issued_ms)? {
+            NameState::Killed | NameState::Severed => Some(format!(
+                "{target} is already killed: {} is latched as {} (order {}), and a halt cannot change that",
+                latch.name,
+                latch.state.as_str(),
+                latch.order
+            )),
+            NameState::Held => Some(format!(
+                "{} is held (order {}): {HOLD_AND_HALT}",
+                latch.name, latch.order
+            )),
+            NameState::Halting => Some(format!(
+                "{} is already halting (order {}): a second halt is open in the draft and not built (D-179). Send a kill to stop it sooner",
+                latch.name, latch.order
+            )),
+            _ => None,
+        };
+        if let Some(why) = why {
+            eprintln!("violetfish: halt refused: {why}");
+            return Ok(EXIT_LATCHED);
+        }
+    }
+    let runs = runs_for(&paths, &target)?;
+    if let Some(run) = runs.iter().find(|run| !covers(&target, &run.name)) {
+        eprintln!(
+            "violetfish: halt refused: {target} is a child of the run {}. A halt of a child alone is not built: the gate is the run's model proxy, which cannot tell a child's calls from the run's (D-170). Halt the run, or kill the child",
+            run.name
+        );
+        return Ok(EXIT_REFUSED);
+    }
+
+    let id = names::new_record_id("o");
+    let identity = identity(&paths)?;
+    let mut record = build_order(
+        &id,
+        &target,
+        "halt",
+        &reason,
+        issued_ms,
+        &identity.kid,
+        issued_ms,
+    );
+    let deadline = rfc3339(deadline_ms);
+    record["deadline"] = json!(deadline);
+    // Never earlier than the deadline, which would leave the escalation
+    // open (D-172).
+    record["expires_at"] = json!(rfc3339(deadline_ms.max(issued_ms + ORDER_LIFETIME_MS)));
+    let jws = sign_and_log(&paths, &identity, &record)?;
+    latch::set(
+        &paths,
+        &Latch {
+            name: target.clone(),
+            state: NameState::Halting,
+            order: id.clone(),
+            reason: reason.clone(),
+            at: rfc3339(issued_ms),
+        },
+    )?;
+
+    let request = json!({ "op": "order", "jws": jws });
+    let mut status = 0;
+    let mut reported = 0;
+    let mut waiting: Vec<client::Run> = Vec::new();
+    for run in &runs {
+        let why = match client::deliver(run, &request, RECEIVED_TIMEOUT, REPLY_TIMEOUT) {
+            client::Delivery::Answered(reply) if reply["ok"] == json!(true) => {
+                for report in reply["reports"].as_array().into_iter().flatten() {
+                    reported += 1;
+                    print_report(report);
+                    if report["result"] == "halting" {
+                        waiting.push(run.clone());
+                    } else if !report["residual"].as_array().is_some_and(Vec::is_empty) {
+                        status = worse(status, EXIT_RESIDUAL);
+                    }
+                }
+                continue;
+            }
+            client::Delivery::Answered(reply) => {
+                let error = reply["error"].as_str().unwrap_or("unknown error");
+                if reply["latched"] == json!(true) {
+                    eprintln!("{}: halt refused: {error}", run.name);
+                    status = worse(status, EXIT_LATCHED);
+                } else {
+                    eprintln!(
+                        "{}: halt NOT applied, the agent is still running: {error}",
+                        run.name
+                    );
+                    status = worse(status, EXIT_REFUSED);
+                }
+                continue;
+            }
+            client::Delivery::NotReceived(why) | client::Delivery::NoAnswer(why) => why,
+        };
+        if !client::list_runs(&paths)?
+            .iter()
+            .any(|other| other.run_id == run.run_id)
+        {
+            println!("{}: ended before the halt arrived", run.name);
+            continue;
+        }
+        // Without its supervisor the gate cannot be closed, so the halt
+        // is escalated at once (D-173).
+        reported += 1;
+        let code = halt_other_route(
+            &paths,
+            run,
+            &id,
+            &reason,
+            &format!("its supervisor did not answer the halt ({why})"),
+        )?;
+        status = worse(status, code);
+    }
+
+    for run in &waiting {
+        println!(
+            "{}: halting until {deadline}. No new call is released; calls in flight may finish. No process is asked to stop (D-174 is open): the run goes on until it ends, or until the deadline, when it is killed",
+            run.name
+        );
+    }
+    let give_up = deadline_ms + 5_000 + REPLY_TIMEOUT.as_millis() as u64;
+    let mut offset = 0;
+    while !waiting.is_empty() {
+        let listed = client::list_runs(&paths)?;
+        for record in appended(&paths, &mut offset) {
+            if record["type"] != "report" || record["order"] != json!(id) {
+                continue;
+            }
+            if record["result"] == "halting" {
+                continue;
+            }
+            if let Some(at) = waiting
+                .iter()
+                .position(|run| record["name"] == json!(run.name))
+            {
+                waiting.remove(at);
+                print_report(&record);
+                if !record["residual"].as_array().is_some_and(Vec::is_empty) {
+                    status = worse(status, EXIT_RESIDUAL);
+                }
+            }
+        }
+        let mut still = Vec::new();
+        for run in waiting.drain(..) {
+            if !listed.iter().any(|other| other.run_id == run.run_id) {
+                eprintln!(
+                    "{}: the run ended without a final report for the halt: its supervisor was lost, and the run was failed closed. `vf killhook report` shows what was written",
+                    run.name
+                );
+                status = worse(status, EXIT_OTHER_ROUTE);
+            } else if now_ms() > give_up {
+                let code = halt_other_route(
+                    &paths,
+                    &run,
+                    &id,
+                    &reason,
+                    "its supervisor has not ended the halt after its deadline",
+                )?;
+                status = worse(status, code);
+            } else {
+                still.push(run);
+            }
+        }
+        waiting = still;
+        if !waiting.is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    if reported == 0 && status == 0 {
+        println!("no running agent at or beneath {target}");
+    }
+    match latch::blocking(&paths, &target)? {
+        Some(latch) if latch.name == target && latch.state == NameState::Halting => println!(
+            "{target} is halting until {deadline} (order {id}), and reads as killed after it"
+        ),
+        Some(latch) => println!(
+            "{} is latched as {} (order {})",
+            latch.name,
+            latch.state.as_str(),
+            latch.order
+        ),
+        None => {}
+    }
+    Ok(status)
+}
+
 /// Removes latches the target covers and lets held runs continue. Starts nothing.
 fn reset(args: &[String]) -> Result<u8, Failure> {
     let (target, reason) = parse_order_args(args).map_err(usage)?;
@@ -1270,7 +1602,22 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
     // run resumed by this reset can be held again by a rule while the reset
     // waits for another supervisor; that new latch is not this reset's to
     // remove.
-    let seen = latch::covered(&paths, &target)?;
+    let now = now_ms();
+    let (halting, seen): (Vec<Latch>, Vec<Latch>) = {
+        let covered = latch::covered(&paths, &target)?;
+        let index = halts_index(&paths, &covered)?;
+        covered
+            .into_iter()
+            .partition(|l| halt_in_force(&index, l, now))
+    };
+    // A reset removes latched states only, and `halting` is not one
+    // (Section 9, D-176): the halt goes on until it ends.
+    for latch in &halting {
+        println!(
+            "{} is halting (order {}), which a reset does not end: it is killed at its deadline unless it ends first",
+            latch.name, latch.order
+        );
+    }
     // Runs whose supervisor refused the reset, or did not answer: they are
     // unchanged.
     let mut refused = 0;
@@ -1317,7 +1664,7 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
         });
     }
     let cleared = latch::clear_unchanged(&paths, &seen)?;
-    if seen.is_empty() {
+    if seen.is_empty() && halting.is_empty() {
         println!("nothing was latched at or beneath {target}");
     }
     for name in &cleared {
@@ -1326,6 +1673,7 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
     for again in latch::covered(&paths, &target)? {
         if !seen
             .iter()
+            .chain(&halting)
             .any(|s| s.name == again.name && s.order == again.order)
         {
             println!(
@@ -1372,13 +1720,24 @@ fn status(args: &[String]) -> Result<u8, Failure> {
         .into_iter()
         .filter(|l| in_scope(&l.name))
         .collect();
+    // A halt's deadline is read from its order in the audit log (D-176).
+    let index = halts_index(&paths, &latches)?;
+    let deadline = |l: &Latch| {
+        (l.state == NameState::Halting)
+            .then(|| index.halt_deadline(&l.order).map(rfc3339))
+            .flatten()
+    };
 
     if as_json {
         let latches: Vec<Value> = latches
             .iter()
             .map(|l| {
-                json!({ "name": l.name, "state": l.state.as_str(), "order": l.order,
-                        "reason": l.reason, "at": l.at })
+                let mut entry = json!({ "name": l.name, "state": l.state.as_str(),
+                                        "order": l.order, "reason": l.reason, "at": l.at });
+                if let Some(deadline) = deadline(l) {
+                    entry["deadline"] = json!(deadline);
+                }
+                entry
             })
             .collect();
         println!("{}", json!({ "runs": runs, "latches": latches }));
@@ -1389,10 +1748,14 @@ fn status(args: &[String]) -> Result<u8, Failure> {
     }
     for run in &runs {
         let processes = run["pids"].as_array().map(Vec::len);
+        let state = match run["halt"]["deadline"].as_str() {
+            Some(deadline) => format!("halting until {deadline}"),
+            None => run["state"].as_str().unwrap_or("?").to_string(),
+        };
         println!(
             "{}  {}  {}  processes: {}  started {}",
             run["name"].as_str().unwrap_or("?"),
-            run["state"].as_str().unwrap_or("?"),
+            state,
             run["containment"].as_str().unwrap_or("?"),
             processes.map_or("?".to_string(), |n| n.to_string()),
             run["started_at"].as_str().unwrap_or("?"),
@@ -1425,12 +1788,16 @@ fn status(args: &[String]) -> Result<u8, Failure> {
         }
     }
     for latch in &latches {
+        let state = match deadline(latch) {
+            Some(deadline) if halt_in_force(&index, latch, now_ms()) => {
+                format!("halting until {deadline}")
+            }
+            Some(deadline) => format!("halting until {deadline}, passed: killed"),
+            None => latch.state.as_str().to_string(),
+        };
         println!(
-            "latched: {}  {}  order {}  reason: {}",
-            latch.name,
-            latch.state.as_str(),
-            latch.order,
-            latch.reason
+            "latched: {}  {state}  order {}  reason: {}",
+            latch.name, latch.order, latch.reason
         );
     }
     Ok(0)
@@ -1744,6 +2111,7 @@ fn killhook(args: &[String]) -> Result<u8, Failure> {
         "child" => child(rest),
         "status" => status(rest),
         "hold" | "kill" => order(operation, rest),
+        "halt" => halt(rest),
         "reset" => reset(rest),
         "report" => report(rest),
         "calls" => calls(rest),
