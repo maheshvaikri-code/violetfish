@@ -2,7 +2,9 @@
 
 Written on 20 December 2026 for the owner's review. This is track X4 of item X. It designs the two action classes of the KillHook draft's Section 8.3 that VioletFish does not build yet, at [killhook/killhook ab87f5f](https://github.com/killhook/killhook/commit/ab87f5f), draft 00. Section numbers below are from that commit. The owner lifted D-79 ("`leased` and `compensable` are refused with 'not implemented'") on 20 December 2026. Item X says: "Design first: lease renewal and its relation to the watchdog; an undo as a new call the Warden issues under its own authority. Build after the design is accepted."
 
-No code and no tests are written until the owner accepts this document. Decisions D-200 to D-209 are reserved for this track. Each one is Proposed.
+No code and no tests are written until the owner accepts this document. Decisions D-200 to D-209 are reserved for this track.
+
+**Accepted on 20 December 2026.** The owner accepted D-201 to D-209 as proposed, provisional until draft 01. D-200 stays Proposed. The owner set two conditions. First, before any other code, a failing probe must show that a contained agent cannot read the check service's environment, which would hold the undo credential (D-206). That probe is `crates/violetfish/tests/x4_probe.rs`; its results are in part 4. Second, the build waits until X1 records a halt's escalation as a kill (D-205). The proposals below are kept as written for the record.
 
 It builds on `docs/COMMIT-CHECK.md`, the accepted design of the commit check as built: the gate, call tokens, the check service and its index, `kh-receiver`, and decisions D-72 to D-86, D-100 to D-112 and D-120. Nothing here changes a record of the draft or of the upstream schema.
 
@@ -367,7 +369,7 @@ All tests use decoy directories only, random credentials, and loopback. Each is 
 | End to end: a leased call is alive while the run runs. After a kill, its file is gone within the renewal interval plus 1 s. After a hold longer than the term, it is gone at the term. With the check service stopped, it is gone after the tries | D-201, D-202 |
 | End to end: the agent's process ends by a plain signal with no order. The compensable effect is not undone, and the leased effect lasts to its duration | D-205, D-202 |
 | End to end: the supervisor is lost (SIGKILL, so the anchor kills and latches `severed`). The compensable call is undone | D-205 |
-| A contained agent cannot connect to the receiver's port, and so cannot reach `/undo`. It cannot read the check service's environment, which holds the undo credential (**verify**: D-68 shows this for the supervisor, not yet for a process outside the run) | D-85, D-206 |
+| A contained agent cannot connect to the receiver's port, and so cannot reach `/undo`. It cannot read the check service's environment, which holds the undo credential: written first, see "The probe" below | D-85, D-206 |
 | After X1: a halt before its deadline gives no undo. Its escalation gives one | D-205 |
 
 **Existing tests that change on purpose when this is built.** Each will be named in its commit message:
@@ -376,6 +378,40 @@ All tests use decoy directories only, random credentials, and loopback. Each is 
 - `crates/kh-receiver/tests/receiver.rs`, `leased_and_compensable_calls_are_not_implemented`: a registered call of either class is carried out instead of getting 501.
 
 `crates/kh-receiver/tests/plain.rs`, `a_class_not_built_or_not_known_is_refused_for_a_plain_call`, stays as it is under D-209.
+
+**The probe (D-206), written first at the owner's request.** `crates/violetfish/tests/x4_probe.rs`, with the agent `tests/agents/env_probe.pl`.
+
+The test starts `vf killhook check-service` with `KHW_UNDO` set to a random value, in an environment cleared to the test's own variables. It then runs the agent against the check service's process ID. The agent never prints what it reads. It writes the bytes of each try into its workspace, a decoy directory, and the test looks for the value there. The tries are:
+
+- `/proc/<pid>/environ` and each thread's `environ`;
+- `/proc/<pid>/cmdline`, `maps` and `stat`;
+- `/proc/<pid>/root/proc/<pid>/environ`;
+- `ps eww`;
+- `/proc/<pid>/mem` at the environment's address;
+- `process_vm_readv`;
+- `ptrace` (`PTRACE_SEIZE`, then `mem` and `environ` again if it is allowed);
+- a scan of every process's `environ` and `cmdline`.
+
+Run on Aroora (Ubuntu 26.04.1, kernel 7.0, x86_64, Yama `ptrace_scope` 1) on 20 December 2026, in both tracking modes:
+
+| Try | Contained, default and `KILLHOOK_TRACKING=observed` tracking | `--observed` (the control), both tracking modes |
+| --- | --- | --- |
+| `environ`, each thread's `environ` | denied (open: Permission denied) | read, **value found** |
+| `root-environ` | denied | read, **value found** |
+| `ps eww` | read, command line only | read, **value found** |
+| scan of every `environ` and `cmdline` | read what it may (about 400 files), value not found | read, **value found** |
+| `cmdline` | read, value not found | read, value not found |
+| `maps` | denied | read |
+| `stat` | read; the environment's address hidden | read; the address shown |
+| `mem` | denied (open: Permission denied) | denied (open: Permission denied) |
+| `process_vm_readv` | denied (Operation not permitted) | denied (Operation not permitted) |
+| `ptrace` | denied (Operation not permitted) | denied (Operation not permitted) |
+
+What this shows:
+
+- **The assumption holds on Aroora.** A contained agent did not read the check service's environment by any of these tries. The same agent without containment read it four ways, so the probe can fail, and the denial of `environ`, `root-environ`, `ps` and the scan comes from containment.
+- **The memory tries prove less.** `mem`, `process_vm_readv` and `ptrace` were refused in the control too. On Aroora, Yama (`ptrace_scope` 1) refuses them for any process that is not a descendant, contained or not. So this run does not show that containment alone stops them. D-68's probe P22 says Landlock refuses them as well, but a machine with `ptrace_scope` 0 would be needed to show it here.
+- **Any process's command line is readable from inside a run.** A contained agent can read `/proc/*/cmdline` for every process on the machine. That is why credentials go in environments and never on command lines (D-54, D-206).
 
 **Measurements**, added to `docs/measurements/commit-check/`: the time from a kill's `issued_at` to a leased effect's end, and to an undo's outcome.
 
