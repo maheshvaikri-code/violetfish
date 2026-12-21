@@ -468,6 +468,7 @@ impl Watch {
                 thread::spawn(move || {
                     let mut armed = false;
                     while !stop.load(Ordering::Relaxed) {
+                        sleep(Duration::from_millis(1));
                         let Some(run) = client::list_runs(&paths)
                             .ok()
                             .and_then(|r| r.into_iter().next())
