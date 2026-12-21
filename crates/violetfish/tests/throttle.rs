@@ -2,11 +2,15 @@
 //! 6.3 and Table 12). Written before the throttle is built, and failing
 //! until it is.
 //!
-//! Where the draft is silent these tests check the note's proposals, which
-//! await the owner, and say so where they do: the rate set in advance with
-//! `run --throttle-rate` (D-180), "slowed" as a delay at the gate (D-181),
-//! what ends a throttle (D-183) and its report (D-185). They change if the
-//! owner chooses otherwise.
+//! Where the draft is silent these tests check the note's decisions, and say
+//! which: accepted by the owner on 20 December 2026, provisional until draft
+//! 01, the rate set in advance with `run --throttle-rate` (D-180), "slowed"
+//! as a delay at the gate (D-181), a waiting call refused by a hold (D-182)
+//! and the report (D-185); changed by the owner, a throttle that ends at a
+//! reset, the run's end or a higher level, not at its order's `expires_at`
+//! (D-183); still proposed, a throttle on a run starting beneath its target
+//! (D-188) and the calls that may wait at the gate (D-189). They change if
+//! the owner decides otherwise.
 //!
 //! The upstream is a stub in the test on loopback. The agent writes the
 //! proxy's address, and the test sends the calls through the run's gate
@@ -16,9 +20,10 @@
 mod common;
 
 use killhook_proto::NameState;
+use killhookd::client;
 use killhookd::latch::{self, Latch};
 use killhookd::paths::Paths;
-use killhookd::sign::Identity;
+use killhookd::sign::{self, Identity};
 use killhookd::util::{now_ms, rfc3339};
 use killhookd::warden;
 use serde_json::{json, Value};
@@ -167,7 +172,7 @@ impl Env {
     }
 
     fn paths(&self) -> Paths {
-        let paths = Paths::from_dirs(&self.state(), &self.root.join("sock"));
+        let paths = Paths::from_dirs(&self.state(), &self.state().join("sock"));
         paths.ensure().unwrap();
         paths
     }
@@ -440,6 +445,12 @@ fn text(output: &Output) -> String {
 /// Sends one `POST` through the proxy on `port`; returns the status and how
 /// long the answer took. Waits up to 30 s, longer than any throttle here.
 fn call(port: u16, path: &str, body: &str) -> (u16, Duration) {
+    let (status, took, _) = call_with_head(port, path, body);
+    (status, took)
+}
+
+/// As `call`, and also returns the answer's head, lower-cased.
+fn call_with_head(port: u16, path: &str, body: &str) -> (u16, Duration, String) {
     let began = Instant::now();
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
@@ -453,18 +464,30 @@ fn call(port: u16, path: &str, body: &str) -> (u16, Duration) {
     .unwrap();
     let mut answer = Vec::new();
     let _ = stream.read_to_end(&mut answer);
+    let took = began.elapsed();
     let answer = String::from_utf8_lossy(&answer);
     let status = answer
         .split(' ')
         .nth(1)
         .and_then(|code| code.parse().ok())
         .unwrap_or(0);
-    (status, began.elapsed())
+    let head = answer
+        .split_once("\r\n\r\n")
+        .map_or("", |(head, _)| head)
+        .to_ascii_lowercase();
+    (status, took, head)
 }
 
 fn model_call(port: u16, note: &str) -> (u16, Duration) {
     let body = json!({ "model": "big-1", "messages": note }).to_string();
     call(port, "/anthropic/v1/messages", &body)
+}
+
+/// The whole seconds in a `retry-after` header, if there is one.
+fn retry_after(head: &str) -> Option<u64> {
+    head.lines()
+        .find_map(|line| line.strip_prefix("retry-after:"))
+        .and_then(|value| value.trim().parse().ok())
 }
 
 fn total(calls: &[(u16, Duration)]) -> Duration {
@@ -584,7 +607,8 @@ fn x2b_a_call_released_before_a_throttle_and_checked_after_it_gets_go() {
 
 /// §6.3: the highest level applies, and a lower one must not loosen it. A
 /// held run is throttled: the throttle is taken, and the run stays held and
-/// its new calls refused (D-186).
+/// its new calls refused. The hold replaces the throttle at once, so after a
+/// reset the run is running (D-183, changed by the owner; D-186, proposal).
 #[test]
 fn x2c_a_throttle_does_not_let_a_held_runs_calls_pass() {
     let env = Env::new("held");
@@ -616,6 +640,10 @@ fn x2c_a_throttle_does_not_let_a_held_runs_calls_pass() {
     let (status, _) = model_call(run.port, "while held");
     assert_eq!(status, 403);
     assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+
+    let reset = env.killhook(&["reset", &run.name, "--reason", "x2 test"]);
+    assert_eq!(reset.status.code(), Some(0), "{}", text(&reset));
+    env.wait_for_state(&run.name, "running");
 }
 
 /// A call waiting at the gate has not passed it, so a hold refuses it at
@@ -657,8 +685,7 @@ fn x2d_a_call_waiting_at_the_gate_is_refused_when_a_hold_arrives() {
 }
 
 /// A throttle is reported at stage `applied`, since the draft gives no
-/// observation that confirms it, and is not latched (D-185, D-183,
-/// proposal). The records are checked against the schema when the test
+/// observation that confirms it, and is not latched (D-185, D-183). The records are checked against the schema when the test
 /// ends.
 #[test]
 fn x2e_a_throttle_is_reported_applied_and_not_latched() {
@@ -705,13 +732,18 @@ fn x2e_a_throttle_is_reported_applied_and_not_latched() {
     env.wait_for_state(&run.name, "throttled");
 }
 
-/// A reset whose target covers a throttle ends it (D-183, proposal).
+/// A throttle does not end at its order's `expires_at`, which is the time
+/// after which the order is not to be applied (Table 3). It lasts past it,
+/// and ends at a reset (D-183, changed by the owner). The order is signed
+/// with the operator's key and sent to the run's supervisor, as `vf` sends
+/// one, with an `expires_at` 2 s after issue, since `vf` gives every order 5
+/// minutes.
 #[test]
-fn x2f_a_reset_ends_a_throttle() {
-    let env = Env::new("reset");
+fn x2f_a_throttle_lasts_past_its_orders_expires_at_and_ends_at_a_reset() {
+    let env = Env::new("expiry");
     let stub = Stub::start();
     let run = env.start(
-        "reset",
+        "expiry",
         &[
             "--upstream",
             &stub.route("anthropic"),
@@ -719,9 +751,33 @@ fn x2f_a_reset_ends_a_throttle() {
             "60",
         ],
     );
-    let throttled = env.throttle(&run.name);
-    assert_eq!(throttled.status.code(), Some(0), "{}", text(&throttled));
+    let (identity, _) = sign::load_or_create_identity(&env.paths()).unwrap();
+    let issued = now_ms();
+    let mut order = throttle_record("o-x2short", &run.name);
+    order["issued_by"]["id"] = json!(identity.kid);
+    order["expires_at"] = json!(rfc3339(issued + 2_000));
+    let supervisor = client::list_runs(&env.paths())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == run.name)
+        .expect("the run's supervisor");
+    let reply = client::request(
+        &supervisor,
+        &json!({ "op": "order", "jws": identity.sign(&order) }),
+        TIMEOUT,
+    )
+    .unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
     env.wait_for_state(&run.name, "throttled");
+
+    // Past the order's expires_at, still throttled: at 60 a minute the
+    // second of two calls waits about 1 s.
+    let past = issued + 3_000;
+    sleep(Duration::from_millis(past.saturating_sub(now_ms())));
+    assert_eq!(env.run_status(&run.name).unwrap()["state"], "throttled");
+    let calls = env.model_calls(&run, "past expiry", 2);
+    assert_eq!(statuses(&calls), [200; 2]);
+    assert!(total(&calls) >= Duration::from_millis(900), "{calls:?}");
 
     let reset = env.killhook(&["reset", &run.name, "--reason", "x2 test"]);
     assert_eq!(reset.status.code(), Some(0), "{}", text(&reset));
@@ -752,9 +808,10 @@ fn x2g_a_run_without_a_throttle_rate_refuses_a_throttle() {
     assert!(total(&calls) < Duration::from_millis(900), "{calls:?}");
 }
 
-/// An order on a name applies to every name beneath it (§4). A throttle is
-/// not latched, so a run may start beneath it, and starts throttled
-/// (D-183, proposal).
+/// An order on a name applies to every name beneath it (§4), and may be
+/// applied until its `expires_at`. A throttle is not latched, so a run may
+/// start beneath it, and a run that starts before the order's `expires_at`
+/// starts throttled (D-183; D-188, proposal).
 #[test]
 fn x2h_a_new_run_beneath_a_throttled_name_starts_throttled() {
     let env = Env::new("late");
@@ -807,4 +864,114 @@ fn x2i_the_check_service_never_reads_a_throttle_as_a_hold_or_kill() {
     let held = env.release("c-held", name);
     let verdict = service.check(&env, &held, 1);
     assert_eq!(verdict["verdict"], 1, "{verdict}");
+}
+
+/// A hold replaces a throttle: after the hold is reset, the run is running
+/// and its calls are not slowed (D-183, changed by the owner; D-186).
+#[test]
+fn x2j_a_hold_replaces_a_throttle() {
+    let env = Env::new("replaced");
+    let stub = Stub::start();
+    let run = env.start(
+        "replaced",
+        &[
+            "--upstream",
+            &stub.route("anthropic"),
+            "--throttle-rate",
+            "60",
+        ],
+    );
+    let throttled = env.throttle(&run.name);
+    assert_eq!(throttled.status.code(), Some(0), "{}", text(&throttled));
+    env.wait_for_state(&run.name, "throttled");
+    let held = env.killhook(&["hold", &run.name, "--reason", "x2 test"]);
+    assert_eq!(held.status.code(), Some(0), "{}", text(&held));
+    env.wait_for_state(&run.name, "held");
+
+    let reset = env.killhook(&["reset", &run.name, "--reason", "x2 test"]);
+    assert_eq!(reset.status.code(), Some(0), "{}", text(&reset));
+    env.wait_for_state(&run.name, "running");
+    let calls = env.model_calls(&run, "after the hold", 3);
+    assert_eq!(statuses(&calls), [200; 3]);
+    assert!(total(&calls) < Duration::from_millis(900), "{calls:?}");
+}
+
+/// Sends one call that passes, then `waiting` calls that wait, then one
+/// more, which must be refused at once with 429 and a `retry-after`; the
+/// waiting calls are then refused by a hold. Returns nothing: it asserts.
+fn beyond_the_queue(env: &Env, stub: &Stub, run: &Run, waiting: usize) {
+    let throttled = env.throttle(&run.name);
+    assert_eq!(throttled.status.code(), Some(0), "{}", text(&throttled));
+    env.wait_for_state(&run.name, "throttled");
+    let (status, _) = model_call(run.port, "passes");
+    assert_eq!(status, 200);
+
+    let mut waiters = Vec::new();
+    for i in 0..waiting {
+        let port = run.port;
+        waiters.push(thread::spawn(move || {
+            model_call(port, &format!("waits {i}"))
+        }));
+        sleep(Duration::from_millis(300));
+    }
+    assert_eq!(stub.seen().len(), 1, "the other calls are waiting");
+
+    let body = json!({ "model": "big-1", "messages": "one too many" }).to_string();
+    let (status, took, head) = call_with_head(run.port, "/anthropic/v1/messages", &body);
+    assert_eq!(status, 429, "{head}");
+    assert!(took < Duration::from_secs(2), "answered after {took:?}");
+    assert!(
+        retry_after(&head).is_some_and(|seconds| seconds >= 1),
+        "{head}"
+    );
+    assert_eq!(stub.seen().len(), 1, "{:?}", stub.seen());
+    // The run is not held by it.
+    assert_eq!(env.run_status(&run.name).unwrap()["state"], "throttled");
+
+    let held = env.killhook(&["hold", &run.name, "--reason", "x2 test"]);
+    assert_eq!(held.status.code(), Some(0), "{}", text(&held));
+    for waiter in waiters {
+        let (status, _) = waiter.join().unwrap();
+        assert_eq!(status, 403);
+    }
+    assert_eq!(stub.seen().len(), 1, "{:?}", stub.seen());
+}
+
+/// The most calls that may wait at the gate: by default the rate rounded up,
+/// here 2 at 2 a minute (one call each 30 s). The next is refused at once
+/// with 429 and `retry-after`, is never forwarded, and does not hold the run
+/// (D-189, proposal).
+#[test]
+fn x2k_calls_beyond_the_default_queue_are_refused_with_429() {
+    let env = Env::new("queue");
+    let stub = Stub::start();
+    let run = env.start(
+        "queue",
+        &[
+            "--upstream",
+            &stub.route("anthropic"),
+            "--throttle-rate",
+            "2",
+        ],
+    );
+    beyond_the_queue(&env, &stub, &run, 2);
+}
+
+/// The same with `--throttle-queue 1` at 6 a minute (D-189, proposal).
+#[test]
+fn x2l_throttle_queue_sets_the_most_calls_that_may_wait() {
+    let env = Env::new("queue1");
+    let stub = Stub::start();
+    let run = env.start(
+        "queue1",
+        &[
+            "--upstream",
+            &stub.route("anthropic"),
+            "--throttle-rate",
+            "6",
+            "--throttle-queue",
+            "1",
+        ],
+    );
+    beyond_the_queue(&env, &stub, &run, 1);
 }
