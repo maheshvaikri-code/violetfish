@@ -42,6 +42,7 @@ The agent is assumed able to run arbitrary code as the sandboxed user.
 | Runaway spend (M2) | Pre-call budget check and loop breaker. Under a token or dollar budget, a call whose usage cannot be read holds the run (D-143), and a call that cannot be priced is refused (D-145). A hold or kill of the run closes the model calls in flight, streams included (D-146) | Model proxy |
 | Sending one provider's key to another, or to a local server whose log the agent can read | Each held key goes only to the routes named for it, and only in the places named for each route (D-140, D-141). A placeholder sent anywhere else goes as written | Model proxy |
 | A call the agent released before it was stopped, still to be carried out by another system | Commit check (draft Section 8): on a checked route each call carries a call token the Warden signed. A receiving system that honours it asks the check service before the effect, and is told to abort after a kill, even one followed by a reset, and to wait while the name is held. The agent holds only a placeholder, and cannot reach the receiving system or the check service itself (D-85) | Gate (model proxy), check service, receiving system |
+| An agent going on with new work after it is told to wind down | `halt` (D-170): the gate refuses every new call at once while calls in flight finish; at the deadline the supervisor escalates to a kill with no further order. After the deadline a halting name reads as killed on disk, so released calls are aborted with reason 20 and nothing new starts, even if nobody escalated (D-176, D-177) | Supervisor, model proxy and check service |
 
 ## Not defended in 0.1
 
@@ -49,6 +50,9 @@ The agent is assumed able to run arbitrary code as the sandboxed user.
 - Harm done with a credential the operator chose to pass in.
 - Damage inside the project folder itself. Use version control.
 - Actions already completed before an order is issued.
+- Work a halting run does before its deadline with what it already holds: calls in flight finish, as the draft allows, and processes go on running, since no process is asked to stop until D-174 is decided. A halt bounds this by its deadline, not by the gate.
+- A halt whose supervisor is stuck and whose `vf killhook halt` was interrupted: no one kills the processes at the deadline. Their new calls are refused and their released calls aborted after it (D-176, D-177), but they keep running until a kill. With the command still waiting, it takes the kill's other route (D-173).
+- A halt of a child alone: refused, since the gate cannot tell a child's calls from the run's (D-170). Kill the child, or halt the run.
 - Work the agent started on other systems. It is listed as residual at best, and is not tracked, except calls on a checked route to a receiving system that honours the commit check.
 - An effect that a receiving system commits in the moment between a go and its append. The draft gives a go about 500 ms. `kh-receiver` appends within a millisecond of it (see `docs/COMMIT-CHECK.md`, Measurements).
 - Checks and outcomes sent to the check service by another process of the operator's account. It listens on loopback without authentication. A forged outcome changes what reports say, not what a receiving system does.

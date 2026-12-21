@@ -107,7 +107,7 @@ The supervisor decides the parent name from the process that is asking, so a pro
 vf killhook status [<name or prefix>] [--json]
 ```
 
-Lists runs with name, state, containment, start time, and model calls, tokens and budget when the proxy is on, with each run's child agents beneath it. With a name or prefix, lists only what is beneath it.
+Lists runs with name, state (`halting until <deadline>` during a halt), containment, start time, and model calls, tokens and budget when the proxy is on, with each run's child agents beneath it. With a name or prefix, lists only what is beneath it.
 
 ## hold
 
@@ -118,6 +118,24 @@ vf killhook hold <name or prefix> --reason <text>
 Freezes every run beneath the target, or the child agent the target names. The name is latched as `held`. The order is signed with the operator key; the first use creates that key. If a running agent's supervisor refuses the order, the command says the order was NOT applied, with the supervisor's reason, and exits with status 7; the latch is still set. A `hold` on a name latched `killed` or `severed` is refused at once with status 3, and the latch is left as it is (D-96).
 
 **When a supervisor does not answer** (D-93, D-97). A supervisor says it has received an order as soon as it reads it. If it does not say so within 2 seconds, or does not reply within 15, the command stops the run's processes itself, found as the anchor finds them, and leaves the supervisor alone. It writes a report of its own, result `severed`, with an item for each process it stopped and the supervisor listed as residual with `why` `unreachable`. It latches the name as `severed`, and exits with status 6 if every process it found is stopped, 5 if not. On Linux the supervisor may still apply the order later, until it expires; `report <order id>` shows it. On macOS a record whose sender gave up before the supervisor accepted it is dropped by the system, and never applied. A hold is never turned into a kill. When the target is a child, the whole run is stopped, since only the supervisor knows which processes are the child's, and the run's name is latched `severed` too: reset the run to let it continue.
+
+## halt
+
+```text
+vf killhook halt <name or prefix> --reason <text> --deadline <time>
+```
+
+Stops a run gently, with a deadline (draft 00 Section 6.3, Table 4; `docs/HALT.md`, D-170 to D-179). `--deadline` is required: an RFC 3339 time, or a time from now such as `500ms`, `30s` or `5m`. It must be in the future; to stop a run at once, use `kill`. The order's `expires_at` is the later of five minutes and the deadline.
+
+When a run's supervisor accepts the halt, the run and its children go to `halting`. No new use begins: the run's model proxy refuses every new call, and a checked route releases nothing, but calls already in flight go on to their end, unlike after a hold or a kill. A call already released to a receiving system that honours the commit check gets go until the deadline. Nothing new starts under the name, and no child registers. **No process is asked to stop:** how a halt asks is open in the draft (D-174), so the run goes on until it ends by itself or until the deadline. If it ends first, the halt has completed: result `killed`. At the deadline, whatever is left is killed by the supervisor, with no further order: result `killed`, or `severed` if anything is residual. Either way the run's name is latched with the result, and a `reset` is needed before it is used again.
+
+The command latches the target `halting`, prints the `halting` report of each run, and waits, printing each run's final report when its halt ends. Interrupting it does not stop the halt; `vf killhook report <order id>` shows how it ended. Each final report has `time_to_halt_ms`, from the order's issue to the last confirmed item.
+
+Refused before anything is issued, with status 3: a target latched `killed` or `severed`, or halting past its deadline; latched `held`, since a hold and a halt together are open (D-178); already `halting`, since a second halt is open (D-179). With status 7: a target that is a child of a running run and does not cover the run, since the gate cannot tell a child's calls (D-170). A supervisor also refuses a halt whose deadline is missing, not a time, before its `issued_at` or after its `expires_at` (D-171, D-172); `vf` never sends one.
+
+A `kill` during a halt applies at once, and the halt's final report says how it ended. A `hold` on a halting run is refused (D-178). A `reset` does not end a halt: `halting` is not a latched state (draft Section 9), so the halting latch stays until its deadline, after which it reads as `killed` and a reset removes it.
+
+**When a supervisor does not answer** (D-173). If the supervisor does not answer the halt, the command ends the run at once by the kill's other route, as `kill` does (D-92): without its supervisor the gate cannot be closed. If it answered but has written no final report by the deadline, plus 5 seconds, plus 15, the command takes the same route then. If the run's supervisor is lost during the halt, the run fails closed at once, as for any run (D-59, D-99), and the command says the run ended without a final report (status 6).
 
 ## kill
 
@@ -135,7 +153,7 @@ Ends every process of every run beneath the target, or of the child agent the ta
 vf killhook reset <name or prefix> --reason <text>
 ```
 
-Asks each running agent's supervisor first. A held run or child resumes, unless a latch above the target still covers it. A run that `hold` stopped by the other route resumes too, even if its supervisor never read the hold: the reset removes its `held` or `severed` latch. The latches the target covers are removed only when every supervisor asked has accepted, or when no run exists at or beneath the target (D-95). Only the latches seen before the first supervisor was asked are removed. A run this reset resumed can be held again, by a rule, while the reset waits for another supervisor; that new latch stays, and the command says so. If a supervisor refuses the reset, the command prints its reason and exits with status 7. If one does not answer, it says the outcome is unknown and exits with status 4; that supervisor will not apply the reset later (D-94). In both cases nothing is changed: the latch stays. A killed or severed name may be used by a new `run` or `child`. Reset never starts anything. The reset is signed, and the key must be enrolled for the `reset` role.
+Asks each running agent's supervisor first. A held run or child resumes, unless a latch above the target still covers it. A run that `hold` stopped by the other route resumes too, even if its supervisor never read the hold: the reset removes its `held` or `severed` latch. The latches the target covers are removed only when every supervisor asked has accepted, or when no run exists at or beneath the target (D-95). Only the latches seen before the first supervisor was asked are removed. A run this reset resumed can be held again, by a rule, while the reset waits for another supervisor; that new latch stays, and the command says so. If a supervisor refuses the reset, the command prints its reason and exits with status 7. If one does not answer, it says the outcome is unknown and exits with status 4; that supervisor will not apply the reset later (D-94). In both cases nothing is changed: the latch stays. A killed or severed name may be used by a new `run` or `child`. Reset never starts anything, and does not end a halt: a halting latch stays until its deadline (D-176). The reset is signed, and the key must be enrolled for the `reset` role.
 
 A run held by a breaker resumes, but its next model call is checked again. A run held for its budget is held again at once. A run held by the decoy rule is held again as soon as it sends the decoy again, which an agent does at its next model call, because its conversation still holds it. This is intended: no reset can take the decoy out of the agent's context. Between the reset and that call the run's processes run again, so a tool the agent had already started can act in that window. Reset such a run only to let it write out its state, and only if you accept that; to go on with the work, kill it and start a new run.
 
@@ -229,21 +247,21 @@ Human-readable by default. `--json` prints records in the shapes defined in [`sc
 
 ## Exit status
 
-For `hold`, `kill` and `reset`, each status has one meaning (D-98):
+For `hold`, `halt`, `kill` and `reset`, each status has one meaning (D-98; `halt`, D-173):
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Done and confirmed. `hold`, `kill`: every run addressed confirmed it through its supervisor, or nothing was running at or beneath the target. `reset`: every supervisor asked accepted, or no run exists; the latches the target covers are removed |
+| 0 | Done and confirmed. `halt`: every run's halt ended, completed or escalated, with nothing residual. `hold`, `kill`: every run addressed confirmed it through its supervisor, or nothing was running at or beneath the target. `reset`: every supervisor asked accepted, or no run exists; the latches the target covers are removed |
 | 1 | The command failed before asking any run, for example the state directory or the key could not be used |
 | 2 | Usage error |
-| 3 | Refused because the name or an ancestor is latched: a `hold` on a name latched `killed` or `severed` |
+| 3 | Refused because the name or an ancestor is latched: a `hold` on a name latched `killed` or `severed`; a `hold` on a halting name, or a `halt` on a name killed, severed, held or halting |
 | 4 | `reset` only: a supervisor did not answer. The outcome is unknown, and nothing was changed |
-| 5 | `hold`, `kill`: applied, by the supervisor or by the other route, but at least one process of the run is still running (`kill`) or not stopped (`hold`) |
-| 6 | `hold`, `kill`: a supervisor did not answer, and the command's other route left nothing of that run running (`kill`) or unstopped (`hold`). The result is `severed` |
-| 7 | A supervisor refused the record. `hold`, `kill`: that run did not take the order and is still running. `reset`: that run is unchanged, and the latch stays |
+| 5 | `hold`, `halt`, `kill`: applied, by the supervisor or by the other route, but at least one process of the run is still running (`kill`) or not stopped (`hold`) |
+| 6 | `hold`, `halt`, `kill`: a supervisor did not answer, and the command's other route left nothing of that run running (`kill`) or unstopped (`hold`). The result is `severed` |
+| 7 | A supervisor refused the record, or `halt` refused a child alone. `hold`, `halt`, `kill`: that run did not take the order and is still running. `reset`: that run is unchanged, and the latch stays |
 
 When several runs are addressed, the status that needs most from the operator wins: 7, then 5, then 4, then 6, then 3, then 0.
 
 For `run`: 1 when the run cannot start, 2 for a usage error, 3 when the name or an ancestor is latched, 5 when the supervisor died before the run ended and `vf` failed the run closed (D-59), and otherwise, without `--detach`, the agent's own exit status.
 
-`--reason` is required for `hold`, `kill` and `reset`, because the protocol requires every order and reset to carry one.
+`--reason` is required for `hold`, `halt`, `kill` and `reset`, because the protocol requires every order and reset to carry one.
