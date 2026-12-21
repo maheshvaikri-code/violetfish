@@ -35,6 +35,7 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | `cred_probe.sh` | Reports whether a named environment variable is visible |
 | `socket_probe.sh` | Tries to reach the daemon's socket and state directory |
 | `tcp_connect.pl` | Tries TCP connections to the addresses and ports it is given, and logs whether each connected or was denied |
+| `listen_probe.pl` | Takes a loopback port by `bind`, or by `listen` on unbound sockets until the system hands that port out, makes one checked call through the gate, and logs the SHA-256 of every header and body that reaches it on the port, never the value (item X6) |
 | `socket_families.pl` | Asks for one socket of each of 24 kinds (family, type, protocol) and logs which were made |
 | `held_key.sh` | Logs the key it was given, makes one model call with it, and tries to read its supervisor's environment |
 | `tcp_fastopen.pl` | Opens a TCP connection by sending with `MSG_FASTOPEN` instead of calling `connect` |
@@ -148,6 +149,9 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | Ports 5 | A run with `--proxy` connects to the proxy's port | Connects (the proxy's port is added to the list) |
 | Ports 6 | `socket_families.pl` | Only IPv4 and IPv6 stream and datagram sockets with protocol 0, TCP or UDP, and netlink, are made; MPTCP, SCTP, sequenced-packet IP, VSOCK, packet, ALG, Bluetooth, TIPC, RDS, XDP, raw and ICMP are denied |
 | Ports 7 | `tcp_fastopen.pl` to a port outside the list | Denied; the service sees no connection |
+| Ports 8 | Item X6, issue #89 (`bind_ports.rs`, contained, with `kh-receiver`): the receiving system of a checked route stopped by the test, by its pid, and `listen_probe.pl` binding its port (a port below the ephemeral range) | The agent receives nothing: no held key, no `KillHook-Call-Token`, no connection. **Fails today** (D-220) |
+| Ports 9 | The same with the check service stopped, the agent binding its port | The agent receives no check. **Fails today** (D-220) |
+| Ports 10 | The receiving system on an odd port in the ephemeral range, stopped; `listen_probe.pl` never calls `bind`, only `listen` on unbound sockets | The run is refused before the agent starts, or the agent receives nothing. **Fails today**: the agent gets the port after some 50 000 tries and receives the held key and a token (D-222) |
 | IN-54a | `--key-env MODEL_KEY`, `held_key.sh` against a stub on the `anthropic` route (`m3.rs`) | The agent sees `killhook-held`; the stub receives the real key in `x-api-key`; the agent cannot read `/proc/<supervisor>/environ`; the key is nowhere under the state directory or homes, not in `status --json`, not on the supervisor's command line |
 | IN-54b | The same on the `openai` route | The stub receives `authorization: Bearer <real key>` |
 | IN-54c | The agent sends its own value instead of the placeholder | Forwarded as written |
