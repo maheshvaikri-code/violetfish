@@ -2397,6 +2397,43 @@ mod tests {
         assert!(passed.starts_with("HTTP/1.1 200"), "{passed}");
     }
 
+    /// D-170: a halt order refuses new calls but leaves the streams in
+    /// flight to finish (Table 4), unlike a hold or kill (D-146).
+    #[test]
+    fn refuse_new_refuses_new_calls_and_leaves_streams_in_flight() {
+        let (streaming, ended) = upstream(true);
+        let (plain, _) = upstream(false);
+        let (proxy, _trips) = Proxy::start(Config {
+            upstreams: vec![
+                ("slow".into(), format!("http://127.0.0.1:{streaming}")),
+                ("quick".into(), format!("http://127.0.0.1:{plain}")),
+            ],
+            ..Config::default()
+        })
+        .unwrap();
+        let mut client = send(proxy.port(), &call("slow", "v1/chat"));
+        let mut first = [0u8; 64];
+        assert!(client.read(&mut first).unwrap() > 0, "the stream started");
+        proxy.refuse_new("halting by order o-3");
+        // New calls are refused at once.
+        let refused = answer(proxy.port(), &call("quick", "v1/chat"));
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        assert!(refused.contains("halting by order o-3"), "{refused}");
+        // The stream in flight goes on: its upstream connection is not
+        // closed, and the agent keeps reading events.
+        assert!(
+            ended.recv_timeout(Duration::from_millis(500)).is_err(),
+            "the upstream connection was closed"
+        );
+        let mut more = [0u8; 64];
+        assert!(client.read(&mut more).unwrap() > 0, "the stream goes on");
+        // At the deadline the escalation closes it, as a kill does.
+        proxy.halt("killed at the halt's deadline");
+        ended
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the upstream connection was closed at the escalation");
+    }
+
     /// A halt does not replace the reason a breaker gave.
     #[test]
     fn halt_keeps_a_breakers_reason() {

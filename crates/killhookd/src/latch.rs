@@ -236,6 +236,17 @@ mod tests {
         fs::remove_dir_all(&paths.state).unwrap();
     }
 
+    /// D-176: a halt is kept in a latch file of state `halting`, which
+    /// blocks the names beneath it like a latch.
+    #[test]
+    fn a_halting_latch_is_written_and_blocks_names_beneath() {
+        let paths = temp_paths("halting");
+        set(&paths, &latch("anl://alex/coder", NameState::Halting)).unwrap();
+        let found = blocking(&paths, "anl://alex/coder/r-1").unwrap();
+        assert_eq!(found.map(|l| l.state), Some(NameState::Halting));
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
     #[test]
     fn latch_blocks_names_beneath_and_survives_reload() {
         let paths = temp_paths("block");

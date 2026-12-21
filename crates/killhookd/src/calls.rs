@@ -375,6 +375,58 @@ mod tests {
         fs::remove_dir_all(&paths.state).unwrap();
     }
 
+    /// D-177: halts are kept with their deadlines, from the order record and
+    /// from the supervisor's acceptance, the first one's position kept; an
+    /// escalation is read as a kill.
+    #[test]
+    fn the_index_keeps_halts_and_reads_an_escalation_as_a_kill() {
+        let paths = temp_paths("halts");
+        let past = crate::util::now_ms() - 1_000;
+        let later = crate::util::now_ms() + 60_000;
+        let halt = |id: &str, target: &str, deadline: u64| {
+            json!({ "type": "order", "v": "0.1", "id": id, "target": target, "level": "halt",
+                    "deadline": crate::util::rfc3339(deadline) })
+        };
+        let accepted = |id: &str, target: &str, deadline: u64| {
+            json!({ "type": "halt_accepted", "order": id, "target": target,
+                    "name": format!("{target}/r-1"), "deadline": crate::util::rfc3339(deadline),
+                    "at": "2026-12-20T10:00:00.000Z" })
+        };
+        for entry in [
+            released("c-1", "anl://a/b/r-1", "pending"),
+            halt("o-past", "anl://a/b", past),
+            released("c-2", "anl://a/b/r-1", "pending"),
+            accepted("o-past", "anl://a/b", past),
+            released("c-3", "anl://a/c/r-1", "pending"),
+            accepted("o-later", "anl://a/c", later),
+            released("c-4", "anl://a/d/r-1", "pending"),
+            json!({ "type": "halt_escalated", "order": "o-esc", "name": "anl://a/d/r-1",
+                    "deadline": crate::util::rfc3339(later), "at": "2026-12-20T10:00:00.000Z" }),
+        ] {
+            audit::append(&paths, &entry).unwrap();
+        }
+        let index = Index::build(&paths).unwrap();
+        let at = |id: &str| index.call(id).unwrap().position;
+        let now = crate::util::now_ms();
+        assert_eq!(index.halt_deadline("o-past"), Some(past));
+        assert_eq!(index.halt_deadline("o-later"), Some(later));
+        assert_eq!(index.halt_deadline("o-none"), None);
+        // Released before the halt whose deadline has passed: halted.
+        assert!(index.halted_after("anl://a/b/r-1", at("c-1"), now));
+        // Released after the halt's order record, before its acceptance
+        // entry: the first position counts, so not halted.
+        assert!(!index.halted_after("anl://a/b/r-1", at("c-2"), now));
+        // Deadline not passed yet.
+        assert!(!index.halted_after("anl://a/c/r-1", at("c-3"), now));
+        assert!(index.halted_after("anl://a/c/r-1", at("c-3"), later));
+        // Not covered.
+        assert!(!index.halted_after("anl://a/x/r-1", at("c-1"), now));
+        // An escalation is a kill.
+        assert!(index.killed_after("anl://a/d/r-1", at("c-4")));
+        assert!(!index.killed_after("anl://a/d/r-1/child", u64::MAX));
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
     #[test]
     fn read_bit_by_bit_it_equals_the_index_built_at_once() {
         let paths = temp_paths("steps");
