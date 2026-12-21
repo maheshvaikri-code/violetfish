@@ -462,7 +462,7 @@ struct Watch {
 impl Watch {
     fn start(paths: &Paths) -> Watch {
         let stop = Arc::new(AtomicBool::new(false));
-        let threads = (0..4)
+        let threads = (0..16)
             .map(|_| {
                 let (stop, paths) = (stop.clone(), paths.clone());
                 thread::spawn(move || {
