@@ -79,6 +79,7 @@ Usage:
                           [--check <route>=pending|final]...
                           [--final-hold <ms>] [--token-expiry <ms>]
                           [--throttle-rate <n>] [--throttle-queue <n>]
+                          [--mcp <route>]... [--mcp-drain <ms>]
                           -- <command> [args...]
   violetfish killhook child --label <label> -- <command> [args...]
   violetfish killhook status [<name or prefix>] [--json]
@@ -170,6 +171,8 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     let mut token_expiry: Option<String> = None;
     let mut throttle_rate: Option<String> = None;
     let mut throttle_queue: Option<String> = None;
+    let mut mcp: Vec<String> = Vec::new();
+    let mut mcp_drain: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
@@ -306,6 +309,33 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                 killhookd::proxy::parse_throttle_queue(&value)?;
                 throttle_queue = Some(value);
             }
+            // A checked route that is an MCP endpoint over Streamable HTTP
+            // (D-190, D-191): its `tools/call`s carry the token in `_meta`.
+            "--mcp" => {
+                let valid = !value.is_empty()
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+                if !valid {
+                    return Err(format!(
+                        "--mcp {value}: route `{value}` must be lower-case letters and digits"
+                    ));
+                }
+                if mcp.contains(&value) {
+                    return Err(format!("--mcp {value}: given twice"));
+                }
+                mcp.push(value);
+                proxy = true;
+            }
+            // How long a released MCP call's connection is kept (D-196).
+            "--mcp-drain" => {
+                value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|ms| *ms >= 1)
+                    .ok_or("--mcp-drain needs a number of milliseconds, at least 1")?;
+                mcp_drain = Some(value);
+            }
             "--backend" | "--on-daemon-loss" => {
                 return Err(format!("{key} is not implemented yet"))
             }
@@ -349,6 +379,19 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     }
     if throttle_queue.is_some() && throttle_rate.is_none() {
         return Err("--throttle-queue needs --throttle-rate".to_string());
+    }
+    // An MCP route with nothing to check has nothing to do, so `--mcp` needs
+    // `--check` on the same route, and with it everything `--check` needs
+    // (D-191).
+    for route in &mcp {
+        if !checks.iter().any(|(checked, _)| checked == route) {
+            return Err(format!(
+                "--mcp {route} needs --check {route}=<class> on the same route (D-191)"
+            ));
+        }
+    }
+    if mcp_drain.is_some() && mcp.is_empty() {
+        return Err("--mcp-drain needs --mcp".to_string());
     }
     if checks.is_empty() {
         for (option, given) in [
@@ -423,6 +466,12 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             parsed
                 .proxy_args
                 .extend(["--throttle-queue".to_string(), queue]);
+        }
+        for route in mcp {
+            parsed.proxy_args.extend(["--mcp".to_string(), route]);
+        }
+        if let Some(ms) = mcp_drain {
+            parsed.proxy_args.extend(["--mcp-drain".to_string(), ms]);
         }
     }
     Ok(parsed)
@@ -2359,6 +2408,50 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// D-191, D-196: `--mcp` needs `--check` on the same route, and goes to
+    /// the supervisor with `--mcp-drain`, which needs `--mcp`.
+    #[test]
+    fn mcp_needs_check_on_its_route_and_goes_to_the_supervisor() {
+        let with = |more: &[&str]| {
+            let mut list = vec![
+                "--upstream",
+                "tools=http://127.0.0.1:9999",
+                "--key-env",
+                "K@tools",
+            ];
+            list.extend_from_slice(more);
+            list.extend_from_slice(&["--", "sh"]);
+            parse_run(&args(&list))
+        };
+        let error = with(&["--mcp", "tools"]).unwrap_err();
+        assert!(error.contains("--mcp tools needs --check tools"), "{error}");
+        let error = with(&["--check", "tools=final", "--mcp-drain", "9"]).unwrap_err();
+        assert!(error.contains("--mcp-drain needs --mcp"), "{error}");
+        for bad in ["0", "-1", "soon"] {
+            let error = with(&["--mcp", "tools", "--mcp-drain", bad]).unwrap_err();
+            assert!(error.contains("--mcp-drain"), "{bad}: {error}");
+        }
+        let error = with(&["--mcp", "Tools"]).unwrap_err();
+        assert!(error.contains("--mcp Tools"), "{error}");
+        if cfg!(target_os = "linux") {
+            let parsed = with(&[
+                "--check",
+                "tools=final",
+                "--mcp",
+                "tools",
+                "--mcp-drain",
+                "1000",
+            ])
+            .unwrap();
+            let proxy = parsed.proxy_args.join(" ");
+            assert!(proxy.contains("--mcp tools"), "{proxy}");
+            assert!(proxy.contains("--mcp-drain 1000"), "{proxy}");
+            let error =
+                with(&["--check", "tools=final", "--mcp", "tools", "--mcp", "tools"]).unwrap_err();
+            assert!(error.contains("--mcp tools: given twice"), "{error}");
+        }
     }
 
     #[test]

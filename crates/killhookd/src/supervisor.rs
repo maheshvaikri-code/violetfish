@@ -2290,6 +2290,7 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut final_hold_ms = None;
     let mut token_expiry_ms = None;
     let mut throttle_queue = None;
+    let mut mcp_drain_ms = None;
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
@@ -2384,6 +2385,16 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
                     .throttle_rate = Some(proxy::parse_throttle_rate(&value)?)
             }
             "--throttle-queue" => throttle_queue = Some(proxy::parse_throttle_queue(&value)?),
+            // A checked route that is an MCP endpoint (D-191), and how long
+            // a released MCP call's connection is kept (D-196).
+            "--mcp" => {
+                let config = proxy.get_or_insert_with(proxy::Config::default);
+                if config.mcp.contains(&value) {
+                    return Err(format!("--mcp {value}: given twice"));
+                }
+                config.mcp.push(value);
+            }
+            "--mcp-drain" => mcp_drain_ms = Some(parse_ms("--mcp-drain", &value, 1)?),
             other => return Err(format!("unknown option {other}")),
         }
         i += 2;
@@ -2431,6 +2442,20 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     if throttle_queue.is_some() && proxy.as_ref().and_then(|c| c.throttle_rate).is_none() {
         return Err("--throttle-queue needs --throttle-rate".to_string());
     }
+    // `vf` has checked these; refused here too, since an MCP route that is
+    // not checked would have nothing to do (D-191).
+    if let Some(config) = &proxy {
+        for route in &config.mcp {
+            if !config.checks.iter().any(|(checked, _)| checked == route) {
+                return Err(format!(
+                    "--mcp {route} needs --check {route}=<class> on the same route (D-191)"
+                ));
+            }
+        }
+    }
+    if mcp_drain_ms.is_some() && proxy.as_ref().is_none_or(|c| c.mcp.is_empty()) {
+        return Err("--mcp-drain needs --mcp".to_string());
+    }
     let paths = Paths::from_dirs(
         &state_dir.ok_or("--state-dir is required")?,
         &sock_dir.ok_or("--sock-dir is required")?,
@@ -2439,6 +2464,7 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
         config.final_hold_ms = final_hold_ms.unwrap_or(proxy::DEFAULT_FINAL_HOLD_MS);
         config.token_expiry_ms = token_expiry_ms.unwrap_or(proxy::DEFAULT_TOKEN_EXPIRY_MS);
         config.throttle_queue = throttle_queue;
+        config.mcp_drain_ms = mcp_drain_ms.unwrap_or(crate::mcp::DEFAULT_DRAIN_MS);
         if !config.checks.is_empty() {
             // The Warden's key signs the call tokens (D-77).
             let key = crate::warden::load_or_create(&paths)
@@ -2472,6 +2498,62 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D-191, D-196: `--mcp <route>` marks a checked route as an MCP
+    /// endpoint, `--mcp-drain` bounds a released call's drain, 5 minutes by
+    /// default; `--mcp` on a route that is not checked is refused.
+    #[test]
+    fn mcp_routes_and_their_drain_parse() {
+        let root = std::env::temp_dir().join(format!("kh-sup-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state").display().to_string();
+        let sock = root.join("sock").display().to_string();
+        let work = root.display().to_string();
+        let args = |extra: &[&str]| -> Vec<String> {
+            let mut list: Vec<String> = [
+                "--name",
+                "anl://tester/agent/r-1",
+                "--run-id",
+                "r-1",
+                "--workspace",
+                &work,
+                "--state-dir",
+                &state,
+                "--sock-dir",
+                &sock,
+                "--proxy",
+                "--upstream",
+                "tools=http://127.0.0.1:9",
+                "--check",
+                "tools=final",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            list.extend(extra.iter().map(|s| s.to_string()));
+            list.extend(["--".to_string(), "true".to_string()]);
+            list
+        };
+        let config = |extra: &[&str]| parse_args(&args(extra)).map(|(_, spec)| spec.proxy.unwrap());
+        let plain = config(&[]).unwrap();
+        assert!(plain.mcp.is_empty());
+        let marked = config(&["--mcp", "tools"]).unwrap();
+        assert_eq!(marked.mcp, ["tools"]);
+        assert_eq!(marked.mcp_drain_ms, crate::mcp::DEFAULT_DRAIN_MS);
+        assert_eq!(marked.mcp_drain_ms, 300_000);
+        let drained = config(&["--mcp", "tools", "--mcp-drain", "250"]).unwrap();
+        assert_eq!(drained.mcp_drain_ms, 250);
+        for bad in [
+            &["--mcp", "other"][..],
+            &["--mcp", "tools", "--mcp", "tools"],
+            &["--mcp-drain", "250"],
+            &["--mcp", "tools", "--mcp-drain", "0"],
+            &["--mcp", "tools", "--mcp-drain", "soon"],
+        ] {
+            assert!(config(bad).is_err(), "{bad:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn ext_names_follow_the_schema_pattern() {
