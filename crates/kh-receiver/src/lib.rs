@@ -9,6 +9,7 @@
 pub mod b64;
 pub mod check;
 pub mod config;
+pub mod ephemeral;
 pub mod http;
 pub mod receiver;
 pub mod time;

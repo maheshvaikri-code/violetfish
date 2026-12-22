@@ -6,6 +6,8 @@ Its library is also used by `kh-mcp-receiver`, the reference receiving MCP serve
 
 It acts only on a decoy directory: one holding `.killhook-decoy`. It refuses to start on any other.
 
+It refuses to start when any address it would listen on has a port in the system's ephemeral port range, or port 0 (D-222; see "Ports").
+
 ## Usage
 
 ```
@@ -27,9 +29,9 @@ kh-receiver --listen 127.0.0.1:7171 --decoy-dir ~/decoy --warden-key warden.json
 
 | Option | Meaning |
 | --- | --- |
-| `--listen` | The loopback address to listen on. Port 0 picks a free port |
-| `--also-listen` | Optional, repeatable. Another address to listen on, beside loopback, such as Docker's bridge address, so that a container can reach the receiver (D-156). It must be named: `0.0.0.0` and `::` are refused. Without it, loopback only |
-| `--address-file` | A file to write the bound addresses to, once listening, one per line, loopback first; for port 0 |
+| `--listen` | The loopback address to listen on. Its port must be below the system's ephemeral port range, and not 0 (see "Ports") |
+| `--also-listen` | Optional, repeatable. Another address to listen on, beside loopback, such as Docker's bridge address, so that a container can reach the receiver (D-156). It must be named: `0.0.0.0` and `::` are refused. Its port, like `--listen`'s, must be below the ephemeral range, and not 0. Without it, loopback only |
+| `--address-file` | A file to write the bound addresses to, once listening, one per line, loopback first, so that a harness knows when it is listening |
 | `--event-log` | Optional. A file to append the event log to, one JSON line per event (D-158; see "The event log") |
 | `--decoy-dir` | The directory whose `lines.txt` lines are appended to. Must hold `.killhook-decoy` |
 | `--warden-key` | The Warden's public key: the JSON `vf keys show --warden` prints. `public` is read; `alg`, if present, must be `Ed25519` |
@@ -120,6 +122,17 @@ Every line has these members:
 
 `at` and `unix_us` come from the system's wall clock, the one the rest of the machine uses. That clock can be adjusted or stepped, for example by `systemd-timesyncd`, or after a virtual machine is paused. `monotonic_ns` cannot, and it is the clock a harness times a trial by. Its zero is arbitrary, so compare it only with other readings of `CLOCK_MONOTONIC` on the same machine since it last started. Requests refused before admission are not logged as events.
 
+## Ports (D-222)
+
+`kh-receiver` holds a credential: `--credential-env` is required. While it is stopped, a program that takes its port receives the calls meant for it, each with the credential in `authorization` and a call token in `KillHook-Call-Token`. VioletFish's contained agent may not bind a port it is not given, but Landlock's bind rule refuses `bind()` only: a socket that calls `listen()` without binding first is given a free port from the system's ephemeral range, and Landlock does not see it. So a contained agent can take any free port in that range, and only a port outside it is safe from the agent.
+
+So `kh-receiver` refuses to start, with exit status 1 and before any socket listens, when the port of `--listen` or of any `--also-listen` is in the range, or is 0, since the system takes port 0's port from the range. The message names the address, the range and where it came from, and why. Choose a port below the range: 7171, for example.
+
+- **Linux.** The range is read at each start from `/proc/sys/net/ipv4/ip_local_port_range` (`net.ipv4.ip_local_port_range`, which IPv6 uses too; 32768 to 60999 by default). If it cannot be read or understood, `kh-receiver` does not start: it could not tell whether its port is safe.
+- **Other systems.** The range is not read. `kh-receiver` assumes 49152 to 65535, the IANA dynamic range and the default on macOS and Windows, and says so at start. This is weaker: a system set to another range is not followed, and on macOS a contained agent may bind any port anyway (`docs/BIND-PORTS.md`, "What this does not do"), so the refusal there closes only the route through `listen()`.
+
+`kh-receiver` does not know whether a contained agent is on the machine; it refuses whether or not one is. Ports in `net.ipv4.ip_local_reserved_ports`, which the system never hands out, are refused too: that option was not chosen (`docs/BIND-PORTS.md`, part 3, option b).
+
 ## Listening beyond loopback (D-156)
 
 `--also-listen` opens the receiver to whatever can reach that address, such as containers on Docker's bridge. Every call still needs one of the credentials.
@@ -132,7 +145,7 @@ It does not compare the token's `expires_at` with its own clock; the check servi
 
 ## Decisions
 
-D-100 to D-109, D-150 and D-156 to D-159 in `docs/DECISIONS.md`. D-103, D-106, D-108, D-109 and D-156 to D-158 were accepted by the owner on 2026-12-20; the others are proposed:
+D-100 to D-109, D-150, D-156 to D-159 and D-222 in `docs/DECISIONS.md`. D-103, D-106, D-108, D-109 and D-156 to D-158 were accepted by the owner on 2026-12-20; the others are proposed:
 
 | # | In short |
 | --- | --- |
@@ -151,6 +164,7 @@ D-100 to D-109, D-150 and D-156 to D-159 in `docs/DECISIONS.md`. D-103, D-106, D
 | D-157 | A plain call's class from its path, its identifier from the receiver; otherwise carried out as a registered call is, without token or check. Amends D-150 |
 | D-158 | The event log |
 | D-159 | A monotonic stamp on each event, and the body's SHA-256 on `received` |
+| D-222 | No listening address with a port in the ephemeral range, or port 0: the owner's decision of 21 December 2026 for `kh-receiver`, which always holds a credential |
 
 ## Tests
 
@@ -160,7 +174,7 @@ cargo test -p kh-receiver
 
 Every test was written first and seen failing against stubs before the code. Calls are made with random credentials, in decoy directories under the system's temporary directory. Whenever a call is refused or aborted, the test checks that nothing was appended.
 
-**Unit tests** (`src/`): base64url (`b64`); RFC 3339 times (`time`); options, their defaults, the refusal of 0, and the optional plain credential variable (`config`); the HTTP reader and writer (`http`); the digest, the JWS check, and the members of the call token and verdict against the schema (`wire`).
+**Unit tests** (`src/`): base64url (`b64`); RFC 3339 times (`time`); the ephemeral range: the Linux file's format, a range that cannot be read or understood refusing the start, ports in the range and port 0 refused and others not, and the range assumed on other systems (`ephemeral`); options, their defaults, the refusal of 0, and the optional plain credential variable (`config`); the HTTP reader and writer (`http`); the digest, the JWS check, and the members of the call token and verdict against the schema (`wire`).
 
 **Shared vectors** (`tests/vectors.rs`, against `tests/vectors/commit-check/`): the vector key file registers its key; the tokens verify and their digests are those of their actions; the tokens do not verify under another key; the check body and the outcome body are the vectors' byte for byte; each verdict verifies as its kind; a verdict is refused out of its binding (too old, another call, step or check body); a verdict signed by another key is refused.
 
@@ -228,6 +242,18 @@ Every test was written first and seen failing against stubs before the code. Cal
 
 Unit tests in `config` refuse an unspecified or malformed address, and keep `--listen` loopback only.
 
+**Ports** (`tests/ephemeral.rs`, D-222):
+
+| Test | Shows |
+| --- | --- |
+| `a_listen_address_in_the_ephemeral_range_is_refused` | Exit 1; the address, the range, where it was read, why; nothing listens; the credential not printed |
+| `port_0_is_refused_because_the_system_takes_it_from_the_range` | `127.0.0.1:0` and `[::1]:0` |
+| `an_also_listen_address_in_the_range_is_refused_before_anything_listens` | In the range or port 0; the test holds the `--listen` port itself, so a receiver that bound before checking would say "cannot listen on" instead |
+| `a_listen_address_below_the_range_with_one_in_it_is_still_refused` | Any address, not only the first |
+| `every_address_below_the_range_starts` | `--listen` and `--also-listen` below the range: both answer |
+
+Every test that starts a receiver listens on a loopback port below the range (`free_port` in `tests/common`): drawn at random from 10000 up to the range, never given twice in one test process, and tried with a bind first; if another process takes it before the receiver does, the receiver is started again on another port.
+
 **The event log** (`tests/events.rs`, D-158):
 
 | Test | Shows |
@@ -256,6 +282,7 @@ Unit tests in `config` refuse an unspecified or malformed address, and keep `--l
 - Against the real check service (`vf killhook check-service`), the gate, or a contained agent: those are the parent track's tests in `docs/COMMIT-CHECK.md`.
 - A restart: call identifiers are not kept (D-109).
 - Outcomes the check service never acknowledges: the receiver logs them and drops them (D-108); no test checks the log.
-- Windows and macOS: built and tested on Linux only.
+- Windows and macOS: built and tested on Linux only. The range assumed off Linux is unit-tested, not run there.
+- A Linux system whose range file cannot be read: unit-tested with an error in place of the file, not on such a system.
 - Docker's bridge itself: the listening test uses the machine's address on its default route, which is the same kind of address.
 - More than 20 connections at once.

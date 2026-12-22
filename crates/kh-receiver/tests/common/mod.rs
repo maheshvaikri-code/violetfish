@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use std::collections::hash_map::RandomState;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -543,11 +543,96 @@ fn serve(mut stream: TcpStream, state: &Arc<Mutex<StubState>>) {
 
 pub const CREDENTIAL_ENV: &str = "KHR_TEST_CREDENTIAL";
 
-/// The arguments every receiver in a test needs, before any extra ones.
+// ---------------------------------------------------------------- ports
+
+/// The system's ephemeral port range, the ports it hands out to a socket
+/// that listens without naming one: read from
+/// `/proc/sys/net/ipv4/ip_local_port_range` on Linux, and taken to be the
+/// IANA dynamic range elsewhere, as the receiver does (D-222).
+pub fn ephemeral_range() -> (u16, u16) {
+    if cfg!(target_os = "linux") {
+        let text = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
+        let mut parts = text.split_whitespace().map(|n| n.parse::<u16>().unwrap());
+        (parts.next().unwrap(), parts.next().unwrap())
+    } else {
+        (49152, 65535)
+    }
+}
+
+/// The lowest port a test listens on: above the ports of common services.
+const LOWEST_TEST_PORT: u16 = 10_000;
+
+/// Ports handed out in this process, so that no two tests in it, running in
+/// parallel, are given the same one.
+static GIVEN_PORTS: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
+
+/// A loopback port below the ephemeral range that nothing listens on now.
+/// The receiver refuses a port in the range, and port 0, whose port the
+/// system takes from the range (D-222), so each receiver in a test is given
+/// a port of its own. Tests run in parallel, in this process and in others
+/// (other test binaries, other checkouts on the same machine), so a port is
+/// drawn at random from 10000 up to the range, is never given twice in this
+/// process, and is tried with a bind first. A port another process takes
+/// between that bind and the receiver's is caught by `Running::start`,
+/// which starts the receiver again on another.
+pub fn free_port() -> u16 {
+    let (low, _) = ephemeral_range();
+    assert!(
+        low > LOWEST_TEST_PORT,
+        "the ephemeral range starts at {low}: no room below it for test ports"
+    );
+    let span = u64::from(low - LOWEST_TEST_PORT);
+    for _ in 0..1000 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u128(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        );
+        let port = LOWEST_TEST_PORT + (hasher.finish() % span) as u16;
+        let mut given = GIVEN_PORTS.lock().unwrap();
+        let given = given.get_or_insert_with(HashSet::new);
+        if given.contains(&port) {
+            continue;
+        }
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            given.insert(port);
+            return port;
+        }
+    }
+    panic!("no free port below {low}");
+}
+
+/// A port in the ephemeral range, odd, as the kernel hands out first to a
+/// socket that listens without naming a port. Whether anything listens on
+/// it does not matter: the receiver must refuse it before it listens.
+pub fn port_in_range() -> u16 {
+    let (low, high) = ephemeral_range();
+    (low + (high - low) / 2) | 1
+}
+
+/// The arguments every receiver in a test needs, before any extra ones, on
+/// a free loopback port below the ephemeral range.
 pub fn base_args(decoy: &Path, check_address: &str, address_file: &Path) -> Vec<String> {
+    base_args_on(
+        &format!("127.0.0.1:{}", free_port()),
+        decoy,
+        check_address,
+        address_file,
+    )
+}
+
+/// As `base_args`, listening on `listen`.
+pub fn base_args_on(
+    listen: &str,
+    decoy: &Path,
+    check_address: &str,
+    address_file: &Path,
+) -> Vec<String> {
     [
         "--listen",
-        "127.0.0.1:0",
+        listen,
         "--decoy-dir",
         decoy.to_str().unwrap(),
         "--warden-key",
@@ -570,6 +655,9 @@ pub struct Running {
     pub addr: SocketAddr,
     pub credential: String,
     address_file: PathBuf,
+    /// The receiver's standard error, printed into the test's output when
+    /// dropped (shown when the test fails).
+    stderr_file: PathBuf,
 }
 
 impl Running {
@@ -588,36 +676,38 @@ impl Running {
     ) -> Running {
         let credential = random_string();
         let address_file = std::env::temp_dir().join(unique_id("kh-receiver-addr"));
-        let mut args = base_args(&decoy.dir, check_address, &address_file);
-        args.extend(extra.iter().map(|s| s.to_string()));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_kh-receiver"))
-            .args(&args)
-            .envs(env.iter().copied())
-            .env(CREDENTIAL_ENV, &credential)
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let start = Instant::now();
-        let addr = loop {
-            // The loopback address is the first line; any others follow.
-            if let Ok(text) = std::fs::read_to_string(&address_file) {
-                if let Some(Ok(addr)) = text.lines().next().map(str::parse) {
-                    break addr;
-                }
+        let stderr_file = std::env::temp_dir().join(unique_id("kh-receiver-stderr"));
+        // A port another process took after `free_port` tried it: start
+        // again on another (see `free_port`).
+        for _ in 0..5 {
+            let mut args = base_args(&decoy.dir, check_address, &address_file);
+            args.extend(extra.iter().map(|s| s.to_string()));
+            let mut child = Command::new(env!("CARGO_BIN_EXE_kh-receiver"))
+                .args(&args)
+                .envs(env.iter().copied())
+                .env(CREDENTIAL_ENV, &credential)
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&stderr_file).unwrap())
+                .spawn()
+                .unwrap();
+            if let Some(addr) = wait_for_address(&mut child, &address_file) {
+                return Running {
+                    child,
+                    addr,
+                    credential,
+                    address_file,
+                    stderr_file,
+                };
             }
-            if let Ok(Some(status)) = child.try_wait() {
-                panic!("kh-receiver exited at start: {status}");
+            let said = std::fs::read_to_string(&stderr_file).unwrap_or_default();
+            let port_taken = said.contains("cannot listen on 127.0.0.1:")
+                && said.to_ascii_lowercase().contains("in use");
+            if !port_taken {
+                let _ = std::fs::remove_file(&stderr_file);
+                panic!("kh-receiver exited at start: {said}");
             }
-            assert!(start.elapsed() < Duration::from_secs(10), "no address file");
-            thread::sleep(Duration::from_millis(10));
-        };
-        Running {
-            child,
-            addr,
-            credential,
-            address_file,
         }
+        panic!("kh-receiver found its port taken five times");
     }
 
     pub fn bearer(&self) -> String {
@@ -647,11 +737,34 @@ impl Running {
     }
 }
 
+/// Waits for the receiver's loopback address in its address file, or
+/// returns None if it exits first.
+fn wait_for_address(child: &mut Child, address_file: &Path) -> Option<SocketAddr> {
+    let start = Instant::now();
+    loop {
+        // The loopback address is the first line; any others follow.
+        if let Ok(text) = std::fs::read_to_string(address_file) {
+            if let Some(Ok(addr)) = text.lines().next().map(str::parse) {
+                return Some(addr);
+            }
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            return None;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no address file");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.address_file);
+        if let Ok(said) = std::fs::read_to_string(&self.stderr_file) {
+            eprint!("{said}");
+        }
+        let _ = std::fs::remove_file(&self.stderr_file);
     }
 }
 
