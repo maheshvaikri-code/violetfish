@@ -604,6 +604,24 @@ fn part_gate(args: &Args) {
     }
 }
 
+/// A free loopback port below the system's ephemeral range
+/// (`net.ipv4.ip_local_port_range`), for kh-receiver, which refuses port 0
+/// and any port in the range (D-222). Tried from the range's start
+/// downwards, so that a run always takes the same port when it is free.
+fn port_below_ephemeral_range() -> u16 {
+    let text = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .expect("the ephemeral port range, from /proc/sys/net/ipv4/ip_local_port_range");
+    let low: u16 = text
+        .split_whitespace()
+        .next()
+        .and_then(|n| n.parse().ok())
+        .expect("a port number");
+    (1024..low)
+        .rev()
+        .find(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok())
+        .expect("a free port below the ephemeral range")
+}
+
 /// The go window (§12.8): a final call through the gate to kh-receiver,
 /// and a kill issued just after its release. How often the effect is
 /// committed though the kill was issued after the go, and by how much the
@@ -622,9 +640,12 @@ fn part_window(args: &Args) {
     )
     .unwrap();
     let address_file = env.root.join("receiver-address");
+    // kh-receiver refuses port 0 and any port in the ephemeral range
+    // (D-222), so it is given a free port below the range.
+    let listen = format!("127.0.0.1:{}", port_below_ephemeral_range());
     let receiver = Command::new(&args.receiver)
         .env("KHR_CREDENTIAL", credential())
-        .args(["--listen", "127.0.0.1:0", "--decoy-dir"])
+        .args(["--listen", &listen, "--decoy-dir"])
         .arg(&decoy)
         .arg("--warden-key")
         .arg(&key_file)

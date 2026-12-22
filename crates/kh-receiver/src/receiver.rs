@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::config::{CheckAddress, Options, Times};
+use crate::ephemeral;
 use crate::http::{self, ReadError, Request};
 use crate::time;
 use crate::wire::{self, outcome, CallToken, Class, Verdict, WardenKey, CALL_TOKEN_HEADER};
@@ -61,8 +62,10 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    /// Takes the registration, checks the decoy directory, and binds the
-    /// listening address, writing it to the address file if one is named.
+    /// Takes the registration, checks the decoy directory, refuses an
+    /// address in the ephemeral range or on port 0 (D-222), and binds the
+    /// listening addresses, writing them to the address file if one is
+    /// named.
     pub fn start(options: Options) -> Result<Receiver, String> {
         let variable = &options.credential_env;
         let credential = match std::env::var(variable) {
@@ -102,9 +105,20 @@ impl Receiver {
             .and_then(|text| WardenKey::from_record(&text))
             .map_err(|e| format!("the Warden key {}: {e}", key_file.display()))?;
         // Loopback first, then each named address (D-156).
+        let addrs: Vec<SocketAddr> = std::iter::once(options.listen)
+            .chain(options.also_listen.iter().copied())
+            .collect();
+        // It holds a credential, so no address may have a port a contained
+        // agent could take while it is stopped: none in the ephemeral
+        // range, and not port 0 (D-222). Checked before any socket listens.
+        let range = ephemeral::system_range()?;
+        if let Some(warning) = &range.warning {
+            eprintln!("kh-receiver: {warning}");
+        }
+        ephemeral::check(&addrs, &range)?;
         let mut listeners = Vec::new();
         let mut bound = String::new();
-        for addr in std::iter::once(&options.listen).chain(&options.also_listen) {
+        for addr in &addrs {
             let listener =
                 TcpListener::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
             let local = listener.local_addr().map_err(|e| e.to_string())?;
