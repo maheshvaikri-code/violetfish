@@ -8,6 +8,8 @@ The commit check as built (`docs/COMMIT-CHECK.md`) carries the token only in the
 
 **Accepted by the owner on 20 December 2026**: questions Q1 to Q11 as proposed, all provisional until draft 01. So D-190 to D-194 and D-196 to D-199 are accepted. D-195, which answers none of the questions, stays Proposed. The build waits for X1 (halt) to land, because D-196 depends on halt.
 
+**Added on 21 December 2026**: four requirements on `kh-mcp-receiver` from AgentOutlaw's D-36, for their benchmark, in "Requirements from AgentOutlaw's benchmark (D-240)" in part 2, with their tests in part 4. They are what `kh-receiver` gained in #84. X3's range is used up, so they are recorded as D-240, **Proposed**. They amend D-198.
+
 ## The MCP specification read
 
 The draft cites [MCP] as "Model Context Protocol Specification, 28 July 2026", which is protocol revision **2026-07-28**. That is the revision read for this note, on 20 December 2026:
@@ -180,6 +182,28 @@ A new crate and binary, `crates/kh-mcp-receiver`, for tests only, decoy-only lik
 
 Its usage, options and tests go in its own README, as `kh-receiver`'s do.
 
+### Requirements from AgentOutlaw's benchmark (D-240)
+
+AgentOutlaw's D-36 asks `kh-mcp-receiver` for what `kh-receiver` gained in #84 (D-156 to D-159), so that the benchmark can run its MCP trials as it runs its HTTP ones. These are requirements on the build. They amend D-198, and they change nothing in the gate, the check service or `kh-receiver`.
+
+1. **Each event carries the call's JSON-RPC id.** With `kh-receiver`, a caller matches its calls to their events by `body_sha256` (D-159). Over MCP that does not work. The gate splices the token into the body (D-193), so the body the server receives is never the one the agent sent, and its digest matches nothing the agent knows. The gate leaves the request's `id` member as the agent sent it. So the `id` is the one value both ends see. Every event of a `tools/call` carries `jsonrpc_id`: the request's `id`, copied from the received bytes as the same JSON value. A string stays a string, and a number keeps the form it was sent in. `body_sha256` stays on `received`, as the digest of the body as received. Two caveats:
+   - JSON-RPC asks a client for unique ids only within its own session. A harness that matches by `jsonrpc_id` must make its ids unique across the trial itself. The receiver does not check that.
+   - A request the gate refuses never reaches the server. It leaves no event, as in D-158.
+2. **The plain credential, carrying a call's class and the commit delay.** `--plain-credential-env <NAME>` works as in `kh-receiver` (D-150, D-157). A `tools/call` made with the plain credential is carried out as a registered call of its class would be, with no token, no check and no outcome. The receiver refuses to start if the plain credential is unset, empty, or the same as the registered one.
+   - **The class.** It cannot be named by the path, as in D-157, because an MCP server has one endpoint. **Proposed:** the tool's name names the class. `append` is `final`, as D-157's bare `/append` is. `append_final` is `final`, and `append_pending` is `pending`. `tools/list` lists these three tools. A registered call may use the tool of its token's class. If the tool names another class, the call is refused with a JSON-RPC error and nothing is appended, as with D-157's 400. There is no tool for `leased` or `compensable`, as `kh-receiver` answers them 501.
+   - **The commit delay.** It is the receiver's `--commit-delay <ms>`, default 3000 ms, as in `kh-receiver`. A plain `pending` call is prepared and answered at once with an "accepted" result and an identifier from the receiver (`p-<start time>-<n>`, as in D-157). It is held for the commit delay, then committed with no check.
+   - **The alternatives, not proposed.** One MCP endpoint per class (`/mcp/pending`) would copy D-157's paths, but the agent's client would need one server entry per class. A key in `_meta` would need the agent's client to set it.
+3. **A second listen address.** `--also-listen <IP>:<port>`, repeatable, as in D-156:
+   - each address is named; `0.0.0.0` and `::` are refused;
+   - the address file lists every bound address, loopback first;
+   - `--listen` and the check address stay loopback;
+   - `Origin` is still validated on every address.
+
+   D-85 is unchanged for a contained VioletFish run.
+4. **`monotonic_ns` on every event.** Linux's `CLOCK_MONOTONIC` in nanoseconds, beside `at` and `unix_us`, as in D-159. `libc` is already a dependency of `kh-receiver`, at the version the workspace locks. So this adds no crate to the workspace.
+
+**Unclear in the request, for AgentOutlaw to confirm.** "A plain credential carrying the call's class and commit delay" is read here as: the class comes with each call, and the commit delay is the receiver's, one for all its calls, as in `kh-receiver`. If the benchmark needs a commit delay per call, that is a further change, and it has to be asked for.
+
 ## 3. How it fits what exists, unchanged where possible
 
 | Part | MCP calls |
@@ -228,6 +252,10 @@ On Linux, contained, with random credentials and decoy directories only, against
 | With `input_required` on: the first call gets outcome 1 and appends nothing; the retry with `inputResponses` and a new token is appended | D-197 |
 | Wrong `Mcp-Name` header: `-32020`, nothing appended | MCP 2026-07-28 |
 | The shared vectors: the MCP token verifies, and its digest is that of its body with the token emptied | D-194 |
+| Every event of a `tools/call` carries its `id` as sent, once as a string and once as a number, and every event carries `monotonic_ns`, which never decreases from one line to the next. Two calls with different ids are told apart in the log, with or without a token in their bodies | D-240 |
+| With the plain credential, `append` is appended at once with no check and no outcome. `append_pending` is answered "accepted" with an identifier, nothing is appended before the commit delay, then it is appended with no check | D-240, D-157 |
+| A registered call to the tool of another class than its token's: refused, nothing appended. A plain credential that is unset, empty, or the same as the registered one: the receiver does not start | D-240, D-150 |
+| `--also-listen` on a named address: answered there. `0.0.0.0` and `::`: refused. The address file lists loopback first | D-240, D-156 |
 
 **The gate and the server together** (contained, with the check service):
 
@@ -243,6 +271,7 @@ On Linux, contained, with random credentials and decoy directories only, against
 | `--mcp-drain` runs out: the gate closes the connection, the server cancels, outcome 1, logged | D-196 |
 | `--mcp` without `--check`; `--check` on an `--mcp` route with `--observed`, off Linux, without a held key, with `leased`, or with the server's port reachable by the agent: refused before the agent starts | D-191, D-75, D-79, D-85 |
 | `vf killhook calls` and a kill's report list the MCP call with its class and outcome | D-111, D-120 |
+| The `id` the agent sent with a `tools/call` is the `jsonrpc_id` of that call's events in the server's log, though the body the server received has the token in it | D-240 |
 
 **Not to be tested by this design:** stdio (not built, D-190); the Tasks extension (refused); MCP revisions before 2026-07-28 (refused); MCP's OAuth discovery and token refresh (the operator provisions a static bearer credential, as for any held key); and a receiving server that echoes the token in an encoded form (D-195).
 
@@ -306,3 +335,4 @@ D-190 to D-199, all Proposed, in `docs/DECISIONS.md`:
 | D-197 | A `tools/call` answered `input_required` gets outcome 1, aborted; its retry is a new call |
 | D-198 | The reference receiving MCP server is the crate `kh-mcp-receiver`, using `kh-receiver`'s library and no KillHook crate, decoy-only |
 | D-199 | Refusals on an MCP route are JSON-RPC errors (code `-31001`, HTTP 403); MCP requests are not metered as model calls |
+| D-240 | Added 21 December 2026, Proposed, from AgentOutlaw's D-36: `kh-mcp-receiver` logs each call's JSON-RPC id and `monotonic_ns` on every event, takes a plain credential whose call's class is named by its tool, and listens on named addresses beside loopback. Amends D-198 |

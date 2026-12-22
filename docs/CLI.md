@@ -35,6 +35,8 @@ Starts `<command>` under `killhookd` and prints the run's name.
 | `--check <route>=<class>` | Make a route added with `--upstream` a checked route of the commit check (`docs/COMMIT-CHECK.md`, part 1). Each call on it leaves with a call token signed by the Warden in `KillHook-Call-Token`, after its release is written to the audit log; the held key goes in `authorization: Bearer` where the agent sent its placeholder; a token the agent sent itself is dropped, and one in the response is taken out. `<class>` is `pending` or `final`; `leased` and `compensable` are refused as not implemented (D-79). Refused on `anthropic` and `openai` (D-76), off Linux, with `--observed`, without a held key named for the route with `--key-env NAME@<route>` (D-75, D-149), with `--allow-all-ports`, when the agent may connect to the route's port or the check service's port, and when no check service is running (D-85). Repeatable, one per route | None |
 | `--final-hold <ms>` | Hold each `final` call at the gate this long before release, and release it only if the run is not held or killed by then (D-80). `0` releases at once. Needs `--check` | 500 |
 | `--token-expiry <ms>` | How long after release a call token may first be presented (§8.4, D-112). At least 1. Needs `--check` | 30000 |
+| `--throttle-rate <n>` | The rate a `throttle` slows this run to, in calls a minute: a positive number, as the schema's `rate_per_minute` (D-180, `docs/THROTTLE.md`). Under a throttle the run's gate lets one request start each 60/`n` seconds, on every route and of every method, in the order they arrive. A run without it refuses a throttle, and cannot start beneath a throttled name. Turns the proxy on | None: no default rate |
+| `--throttle-queue <n>` | The most requests that may wait at the gate under a throttle; the next is answered at once with status 429 and `retry-after` (D-189). A whole number, at least 1. Needs `--throttle-rate` | The rate rounded up |
 | `--backend <name>` | Sandbox backend. Not implemented | Platform default |
 | `--on-daemon-loss <hold or kill>` | What happens to the run if the daemon is lost | `kill` |
 | `--detach` | Return after starting instead of waiting for the command | Off |
@@ -54,6 +56,7 @@ How the proxy counts, by provider, is in `docs/PROVIDERS.md`. In short:
 - **The model** is read from the body, or else from a path `models/<model>:<method>`, as in Gemini's own API (D-144). Under a `usd` budget, a call that names no model is refused without holding the run (D-145).
 - **A hold or kill of the whole run** stops its model calls at once: new ones are refused and those in flight, streams included, are closed, before the order's report is written (D-146). A breaker trip does the same. A hold or kill of a child leaves them open, since the proxy serves the whole run. Whether the provider stops generating, and billing, when its connection closes is not known.
 - **An error from an unreachable provider** names the route only, never its URL, which may hold a key.
+- **Under a throttle** (`throttle` below), each request waits its turn at the gate, after the decoy rule and before the budget and the loop breaker, and then goes on as written: the agent gets the same answer, later. A request that would make more than `--throttle-queue` wait is answered at once with status 429, a `retry-after` of the whole seconds until the first waiting request's turn (at least 1), and a message starting `KillHook:`; it is not forwarded, counted or released, and the run is not held. A hold, halt, kill or breaker trip refuses the requests waiting, with status 403 (D-182). A checked call's token is made after its wait, and a `final` call waits its turn, then its final hold. Calls a contained agent makes outside the proxy, on ports 53, 80 and 443, are not slowed.
 
 ### Decoy strings
 
@@ -109,6 +112,24 @@ vf killhook status [<name or prefix>] [--json]
 
 Lists runs with name, state (`halting until <deadline>` during a halt), containment, start time, and model calls, tokens and budget when the proxy is on, with each run's child agents beneath it. With a name or prefix, lists only what is beneath it.
 
+A throttled run shows state `throttled` and a line `throttled: <n> calls a minute (order <id>), <k> calls waiting, at most <q>`; with `--json`, the run's `model.throttle` is `{"rate_per_minute", "order", "waiting", "queue"}`, `null` when no throttle is in force. Each throttle order that a run starting beneath its target would still be applied is listed as `throttle: <target>  order <id>  new runs beneath it start throttled until <expires_at>`, and with `--json` in a top-level `throttles` array beside `latches`: `{"target", "order", "reason", "issued_at", "expires_at"}`.
+
+## throttle
+
+```
+vf killhook throttle <name or prefix> --reason <text>
+```
+
+Slows every run beneath the target to the rate it was started with, `run --throttle-rate` (draft 00 Section 6.3, Table 4, Table 12; `docs/THROTTLE.md`, D-180 to D-189). New calls at the run's gate are slowed, not refused; calls already released get `go` at the check service. Nothing is frozen, latched or ended, and child agents of a throttled run are throttled with it.
+
+The order is signed with the operator key, with `require` `applied`: the draft gives no observation that confirms a throttle, so each report lists the run's gate routes as grants at stage `applied`, with no residual and no `time_to_halt_ms` (D-185). The command prints, for each run, `<name>  throttled  <n> calls a minute`. Its `expires_at` is five minutes after issue, as for every order: the time until which it may be applied, not how long it lasts.
+
+A throttle lasts until a `reset` that covers the run, the run's end, or a higher level (D-183): a hold, halt or kill of a throttled run replaces the throttle, and after a reset of the hold the run is `running`, its calls not slowed. A throttle of a run already held or halting is accepted and changes nothing: the report's result is the higher state, and the run is not throttled once that is lifted (D-186).
+
+The command also keeps a record of the order until its `expires_at`, under the state directory in `throttles/`, never in `latches/`. A run that starts beneath the target before then starts throttled, and writes its own report for the order; one that would start so without `--throttle-rate` is refused at start, with status 3, and says which throttle covers it (D-188). A reset of the target, or above it, removes the record. A reset of a narrower name that overlaps it supersedes the order for the runs that start after it (draft Section 6.2, check 5).
+
+Refused before anything is issued, with status 3: a target latched `killed` or `severed`, or halting past its deadline. Refused by a run's supervisor, with status 7: a run started without `--throttle-rate` (D-180), and a target that is a child of a run and does not cover the run, since the gate serves the whole run (D-187). **When a supervisor does not answer**, a throttle has no other route: the command says the throttle was NOT applied to that run, and exits with status 7 (D-187). Hold the run if it must stop. The record stays, so a run that starts beneath the target before its `expires_at` is still throttled.
+
 ## hold
 
 ```
@@ -154,6 +175,8 @@ vf killhook reset <name or prefix> --reason <text>
 ```
 
 Asks each running agent's supervisor first. A held run or child resumes, unless a latch above the target still covers it. A run that `hold` stopped by the other route resumes too, even if its supervisor never read the hold: the reset removes its `held` or `severed` latch. The latches the target covers are removed only when every supervisor asked has accepted, or when no run exists at or beneath the target (D-95). Only the latches seen before the first supervisor was asked are removed. A run this reset resumed can be held again, by a rule, while the reset waits for another supervisor; that new latch stays, and the command says so. If a supervisor refuses the reset, the command prints its reason and exits with status 7. If one does not answer, it says the outcome is unknown and exits with status 4; that supervisor will not apply the reset later (D-94). In both cases nothing is changed: the latch stays. A killed or severed name may be used by a new `run` or `child`. Reset never starts anything, and does not end a halt: a halting latch stays until its deadline (D-176). The reset is signed, and the key must be enrolled for the `reset` role.
+
+A reset whose target covers a throttled run ends its throttle, whether or not it removes a latch: the run is `running` again, and the command prints `<name> is no longer throttled` (D-183). When every supervisor asked has accepted, it also removes the records of the throttle orders the target covers, so runs that start beneath them are no longer throttled (D-188). A throttle is an order: a reset issued before a throttle and delivered after it is refused by the run, with `superseded: an order was accepted for this run after the reset was issued` (draft Section 6.2 check 5 and Section 9; D-186).
 
 A run held by a breaker resumes, but its next model call is checked again. A run held for its budget is held again at once. A run held by the decoy rule is held again as soon as it sends the decoy again, which an agent does at its next model call, because its conversation still holds it. This is intended: no reset can take the decoy out of the agent's context. Between the reset and that call the run's processes run again, so a tool the agent had already started can act in that window. Reset such a run only to let it write out its state, and only if you accept that; to go on with the work, kill it and start a new run.
 
@@ -247,21 +270,21 @@ Human-readable by default. `--json` prints records in the shapes defined in [`sc
 
 ## Exit status
 
-For `hold`, `halt`, `kill` and `reset`, each status has one meaning (D-98; `halt`, D-173):
+For `throttle`, `hold`, `halt`, `kill` and `reset`, each status has one meaning (D-98; `halt`, D-173; `throttle`, D-188):
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Done and confirmed. `halt`: every run's halt ended, completed or escalated, with nothing residual. `hold`, `kill`: every run addressed confirmed it through its supervisor, or nothing was running at or beneath the target. `reset`: every supervisor asked accepted, or no run exists; the latches the target covers are removed |
+| 0 | Done and confirmed. `throttle`: every running agent reached took it, or none was running; it is applied, not confirmed (D-185). `halt`: every run's halt ended, completed or escalated, with nothing residual. `hold`, `kill`: every run addressed confirmed it through its supervisor, or nothing was running at or beneath the target. `reset`: every supervisor asked accepted, or no run exists; the latches the target covers are removed |
 | 1 | The command failed before asking any run, for example the state directory or the key could not be used |
 | 2 | Usage error |
-| 3 | Refused because the name or an ancestor is latched: a `hold` on a name latched `killed` or `severed`; a `hold` on a halting name, or a `halt` on a name killed, severed, held or halting |
+| 3 | Refused because the name or an ancestor is latched: a `hold` or `throttle` on a name latched `killed` or `severed`; a `hold` on a halting name, or a `halt` on a name killed, severed, held or halting |
 | 4 | `reset` only: a supervisor did not answer. The outcome is unknown, and nothing was changed |
 | 5 | `hold`, `halt`, `kill`: applied, by the supervisor or by the other route, but at least one process of the run is still running (`kill`) or not stopped (`hold`) |
 | 6 | `hold`, `halt`, `kill`: a supervisor did not answer, and the command's other route left nothing of that run running (`kill`) or unstopped (`hold`). The result is `severed` |
-| 7 | A supervisor refused the record, or `halt` refused a child alone. `hold`, `halt`, `kill`: that run did not take the order and is still running. `reset`: that run is unchanged, and the latch stays |
+| 7 | A supervisor refused the record, or `halt` refused a child alone. `hold`, `halt`, `kill`: that run did not take the order and is still running. `throttle`: that run refused it (no `--throttle-rate`, or a child's target) or its supervisor did not answer, and its calls are not slowed. `reset`: that run is unchanged, and the latch stays |
 
 When several runs are addressed, the status that needs most from the operator wins: 7, then 5, then 4, then 6, then 3, then 0.
 
-For `run`: 1 when the run cannot start, 2 for a usage error, 3 when the name or an ancestor is latched, 5 when the supervisor died before the run ended and `vf` failed the run closed (D-59), and otherwise, without `--detach`, the agent's own exit status.
+For `run`: 1 when the run cannot start, 2 for a usage error, 3 when the name or an ancestor is latched, or a throttle covers it and the run has no `--throttle-rate` (D-188), 5 when the supervisor died before the run ended and `vf` failed the run closed (D-59), and otherwise, without `--detach`, the agent's own exit status.
 
-`--reason` is required for `hold`, `halt`, `kill` and `reset`, because the protocol requires every order and reset to carry one.
+`--reason` is required for `throttle`, `hold`, `halt`, `kill` and `reset`, because the protocol requires every order and reset to carry one.

@@ -1,7 +1,7 @@
 //! violetfish: the command-line tool. `vf` is an optional alias.
 //!
-//! Implements `killhook run | child | status | hold | halt | kill | reset |
-//! report`
+//! Implements `killhook run | child | status | throttle | hold | halt |
+//! kill | reset | report`
 //! and `keys`. The command reference is docs/CLI.md.
 
 use killhook_proto::{covers, is_anl_prefix, NameState, PROTOCOL_VERSION};
@@ -78,9 +78,11 @@ Usage:
                           [--upstream-key <route>=<place>[,<place>]]...
                           [--check <route>=pending|final]...
                           [--final-hold <ms>] [--token-expiry <ms>]
+                          [--throttle-rate <n>] [--throttle-queue <n>]
                           -- <command> [args...]
   violetfish killhook child --label <label> -- <command> [args...]
   violetfish killhook status [<name or prefix>] [--json]
+  violetfish killhook throttle <name or prefix> --reason <text>
   violetfish killhook hold   <name or prefix> --reason <text>
   violetfish killhook halt   <name or prefix> --reason <text>
                              --deadline <RFC 3339 time>|<n>ms|<n>s|<n>m
@@ -166,6 +168,8 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     let mut checks: Vec<(String, killhookd::proxy::Class)> = Vec::new();
     let mut final_hold: Option<String> = None;
     let mut token_expiry: Option<String> = None;
+    let mut throttle_rate: Option<String> = None;
+    let mut throttle_queue: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
@@ -290,6 +294,18 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                     .ok_or("--token-expiry needs a number of milliseconds, at least 1")?;
                 token_expiry = Some(value);
             }
+            // The rate a throttle slows this run to, set in advance: there
+            // is no default (D-180). It turns the proxy on.
+            "--throttle-rate" => {
+                killhookd::proxy::parse_throttle_rate(&value)?;
+                throttle_rate = Some(value);
+                proxy = true;
+            }
+            // The most calls that may wait at the gate (D-189).
+            "--throttle-queue" => {
+                killhookd::proxy::parse_throttle_queue(&value)?;
+                throttle_queue = Some(value);
+            }
             "--backend" | "--on-daemon-loss" => {
                 return Err(format!("{key} is not implemented yet"))
             }
@@ -330,6 +346,9 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                 ));
             }
         }
+    }
+    if throttle_queue.is_some() && throttle_rate.is_none() {
+        return Err("--throttle-queue needs --throttle-rate".to_string());
     }
     if checks.is_empty() {
         for (option, given) in [
@@ -394,6 +413,16 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
         }
         if let Some(ms) = token_expiry {
             parsed.proxy_args.extend(["--token-expiry".to_string(), ms]);
+        }
+        if let Some(rate) = throttle_rate {
+            parsed
+                .proxy_args
+                .extend(["--throttle-rate".to_string(), rate]);
+        }
+        if let Some(queue) = throttle_queue {
+            parsed
+                .proxy_args
+                .extend(["--throttle-queue".to_string(), queue]);
         }
     }
     Ok(parsed)
@@ -1001,7 +1030,8 @@ fn build_order(
         "issued_at": rfc3339(issued_ms),
         "expires_at": rfc3339(issued_ms + ORDER_LIFETIME_MS),
         "epoch": epoch,
-        "require": "confirmed",
+        // Nothing confirms a throttle, so it asks to be applied (D-185).
+        "require": if level == "throttle" { "applied" } else { "confirmed" },
     })
 }
 
@@ -1553,6 +1583,123 @@ fn halt(args: &[String]) -> Result<u8, Failure> {
     Ok(status)
 }
 
+/// Issues a throttle (item X2, D-188): signs the order, keeps its record
+/// until its `expires_at` so that runs starting beneath the target are
+/// throttled too, and delivers it to every run the target reaches. Latches
+/// nothing: a throttle is not a latched state.
+fn throttle(args: &[String]) -> Result<u8, Failure> {
+    let (target, reason) = parse_order_args(args).map_err(usage)?;
+    let paths = Paths::resolve()?;
+    paths.ensure()?;
+
+    // A throttle cannot change a killed name: refused before anything is
+    // issued, as a hold is (D-96, D-186). A held or halting name takes it,
+    // and the higher level goes on.
+    if let Some(latch) = latch::blocking(&paths, &target)? {
+        if matches!(
+            effective_state(&paths, &latch, now_ms())?,
+            NameState::Killed | NameState::Severed
+        ) {
+            eprintln!(
+                "violetfish: throttle refused: {target} is already killed: {} is latched as {} (order {}), and a throttle cannot change that",
+                latch.name,
+                latch.state.as_str(),
+                latch.order
+            );
+            return Ok(EXIT_LATCHED);
+        }
+    }
+
+    let issued_ms = now_ms();
+    let id = names::new_record_id("o");
+    let identity = identity(&paths)?;
+    // `expires_at` is when the order may no longer be applied, not how long
+    // the throttle lasts (D-183).
+    let record = build_order(
+        &id,
+        &target,
+        "throttle",
+        &reason,
+        issued_ms,
+        &identity.kid,
+        issued_ms,
+    );
+    let jws = sign_and_log(&paths, &identity, &record)?;
+    let expires_at = record["expires_at"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    killhookd::throttle::set(
+        &paths,
+        &killhookd::throttle::Record {
+            target: target.clone(),
+            order: id.clone(),
+            reason: reason.clone(),
+            issued_at: rfc3339(issued_ms),
+            expires_at: expires_at.clone(),
+            expires_ms: issued_ms + ORDER_LIFETIME_MS,
+            jws: jws.clone(),
+        },
+    )?;
+
+    let request = json!({ "op": "order", "jws": jws });
+    let mut status = 0;
+    let mut reported = 0;
+    for run in &runs_for(&paths, &target)? {
+        let why = match client::deliver(run, &request, RECEIVED_TIMEOUT, REPLY_TIMEOUT) {
+            client::Delivery::Answered(reply) if reply["ok"] == json!(true) => {
+                let rate = reply["rate_per_minute"].as_f64();
+                for report in reply["reports"].as_array().into_iter().flatten() {
+                    reported += 1;
+                    let result = report["result"].as_str().unwrap_or("?");
+                    match rate {
+                        Some(rate) if result == "throttled" => println!(
+                            "{}  throttled  {rate} calls a minute",
+                            report["name"].as_str().unwrap_or("?")
+                        ),
+                        _ => println!(
+                            "{}  {result}: the throttle changes nothing while it is {result} (D-186)",
+                            report["name"].as_str().unwrap_or("?")
+                        ),
+                    }
+                }
+                continue;
+            }
+            client::Delivery::Answered(reply) => {
+                status = worse(status, EXIT_REFUSED);
+                eprintln!(
+                    "{}: throttle NOT applied, the agent's calls are not slowed: {}",
+                    run.name,
+                    reply["error"].as_str().unwrap_or("unknown error")
+                );
+                continue;
+            }
+            client::Delivery::NotReceived(why) | client::Delivery::NoAnswer(why) => why,
+        };
+        if !client::list_runs(&paths)?
+            .iter()
+            .any(|other| other.run_id == run.run_id)
+        {
+            println!("{}: ended before the throttle arrived", run.name);
+            continue;
+        }
+        // Only the supervisor runs the gate: a throttle has no other route
+        // (D-187).
+        status = worse(status, EXIT_REFUSED);
+        eprintln!(
+            "{}: its supervisor did not answer ({why}), and a throttle has no other route: NOT applied, the agent's calls are not slowed. Hold the run if it must stop",
+            run.name
+        );
+    }
+    if reported == 0 && status == 0 {
+        println!("no running agent at or beneath {target}");
+    }
+    println!(
+        "{target}: a run that starts beneath it before {expires_at} starts throttled (order {id}). A throttle lasts until a reset, the run's end, or a higher level"
+    );
+    Ok(status)
+}
+
 /// Removes latches the target covers and lets held runs continue. Starts nothing.
 fn reset(args: &[String]) -> Result<u8, Failure> {
     let (target, reason) = parse_order_args(args).map_err(usage)?;
@@ -1618,6 +1765,9 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
             latch.name, latch.order
         );
     }
+    // The throttle records the reset removes, seen before any supervisor is
+    // asked, as the latches are (D-188).
+    let throttles = killhookd::throttle::covered(&paths, &target, now)?;
     // Runs whose supervisor refused the reset, or did not answer: they are
     // unchanged.
     let mut refused = 0;
@@ -1627,6 +1777,9 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
             client::Delivery::Answered(reply) if reply["ok"] == json!(true) => {
                 for name in reply["resumed"].as_array().into_iter().flatten() {
                     println!("{} resumed", name.as_str().unwrap_or("?"));
+                }
+                for name in reply["unthrottled"].as_array().into_iter().flatten() {
+                    println!("{} is no longer throttled", name.as_str().unwrap_or("?"));
                 }
             }
             client::Delivery::Answered(reply) => {
@@ -1666,6 +1819,13 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
     let cleared = latch::clear_unchanged(&paths, &seen)?;
     if seen.is_empty() && halting.is_empty() {
         println!("nothing was latched at or beneath {target}");
+    }
+    for record in &throttles {
+        killhookd::throttle::remove(&paths, &record.order)?;
+        println!(
+            "the throttle on {} (order {}) no longer reaches runs that start beneath it",
+            record.target, record.order
+        );
     }
     for name in &cleared {
         println!("{name} unlatched");
@@ -1720,6 +1880,12 @@ fn status(args: &[String]) -> Result<u8, Failure> {
         .into_iter()
         .filter(|l| in_scope(&l.name))
         .collect();
+    // Throttle orders that runs starting beneath them would still be
+    // applied (D-188).
+    let throttles: Vec<killhookd::throttle::Record> = killhookd::throttle::list(&paths, now_ms())?
+        .into_iter()
+        .filter(|t| in_scope(&t.target))
+        .collect();
     // A halt's deadline is read from its order in the audit log (D-176).
     let index = halts_index(&paths, &latches)?;
     let deadline = |l: &Latch| {
@@ -1740,7 +1906,11 @@ fn status(args: &[String]) -> Result<u8, Failure> {
                 entry
             })
             .collect();
-        println!("{}", json!({ "runs": runs, "latches": latches }));
+        let throttles: Vec<Value> = throttles.iter().map(|t| t.to_json()).collect();
+        println!(
+            "{}",
+            json!({ "runs": runs, "latches": latches, "throttles": throttles })
+        );
         return Ok(0);
     }
     if runs.is_empty() {
@@ -1760,6 +1930,18 @@ fn status(args: &[String]) -> Result<u8, Failure> {
             processes.map_or("?".to_string(), |n| n.to_string()),
             run["started_at"].as_str().unwrap_or("?"),
         );
+        if let Some(throttle) = run["model"]["throttle"].as_object() {
+            println!(
+                "  throttled: {} calls a minute (order {}), {} calls waiting, at most {}",
+                throttle
+                    .get("rate_per_minute")
+                    .and_then(Value::as_f64)
+                    .map_or("?".to_string(), |rate| rate.to_string()),
+                throttle.get("order").and_then(Value::as_str).unwrap_or("?"),
+                throttle.get("waiting").and_then(Value::as_u64).unwrap_or(0),
+                throttle.get("queue").and_then(Value::as_u64).unwrap_or(0),
+            );
+        }
         if let Some(model) = run["model"].as_object() {
             let count = |key: &str| model.get(key).and_then(Value::as_u64).unwrap_or(0);
             println!(
@@ -1798,6 +1980,12 @@ fn status(args: &[String]) -> Result<u8, Failure> {
         println!(
             "latched: {}  {state}  order {}  reason: {}",
             latch.name, latch.order, latch.reason
+        );
+    }
+    for throttle in &throttles {
+        println!(
+            "throttle: {}  order {}  new runs beneath it start throttled until {}  reason: {}",
+            throttle.target, throttle.order, throttle.expires_at, throttle.reason
         );
     }
     Ok(0)
@@ -2110,6 +2298,7 @@ fn killhook(args: &[String]) -> Result<u8, Failure> {
         "run" => run(rest),
         "child" => child(rest),
         "status" => status(rest),
+        "throttle" => throttle(rest),
         "hold" | "kill" => order(operation, rest),
         "halt" => halt(rest),
         "reset" => reset(rest),

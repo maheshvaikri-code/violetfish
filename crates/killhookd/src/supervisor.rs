@@ -114,6 +114,9 @@ struct Shared {
     proxy: Option<Proxy>,
     /// The halt in force on the whole run, until it ends (D-170).
     halt: Mutex<Option<Halt>>,
+    /// The reports of throttle orders applied at the run's start (D-188),
+    /// given again if `vf` delivers one of them too.
+    start_reports: Mutex<Vec<Value>>,
 }
 
 /// A halt the supervisor has accepted and not yet ended.
@@ -404,6 +407,29 @@ fn check_halt(shared: &Shared, payload: &Value, target: &str, expires: u64) -> R
     }
 }
 
+/// Refusals of a throttle the run cannot apply (`docs/THROTTLE.md` part 8).
+const CHILD_THROTTLE: &str = "a throttle applies at the run's gate, which serves the whole run, so it cannot throttle one child (D-187). Throttle the run, or hold the child";
+const NO_THROTTLE_RATE: &str = "this run was started without --throttle-rate, so it cannot be throttled: VioletFish has no default rate (D-180). Hold the run if it must stop";
+
+/// The checks on a throttle that has passed the common ones: it must cover
+/// the whole run (D-187), and the run must have a rate (D-180). Checked
+/// before the order is accepted, so a refusal leaves its id unused and the
+/// run's epoch as it was (D-91), whatever state the run is in.
+fn check_throttle(shared: &Shared, target: &str) -> Result<(), String> {
+    if !covers(target, &shared.spec.name) {
+        return Err(CHILD_THROTTLE.to_string());
+    }
+    if shared
+        .proxy
+        .as_ref()
+        .and_then(Proxy::throttle_rate)
+        .is_none()
+    {
+        return Err(NO_THROTTLE_RATE.to_string());
+    }
+    Ok(())
+}
+
 /// The reason a supervisor refuses a reset whose sender has gone (D-94).
 const GIVEN_UP: &str = "late: the command that sent it has given up waiting for an answer";
 
@@ -427,7 +453,7 @@ fn accept(
     let verified = sign::verify(&shared.paths, jws, role)?;
     let id = verified.payload.get("id").cloned().unwrap_or(Value::Null);
     let kid = verified.kid;
-    check(shared, kind, role, &kid, verified.payload, late)
+    check(shared, kind, role, &kid, verified.payload, late, now_ms())
         .map_err(|reason| log_refusal(shared, kind, &id, &kid, reason))
 }
 
@@ -583,7 +609,8 @@ fn shown(name: &str) -> String {
 }
 
 /// The checks on a signed record's content, in order: type and version,
-/// the members it may have, then what each member says.
+/// the members it may have, then what each member says. `now` is the time
+/// it is checked at.
 fn check(
     shared: &Shared,
     kind: &str,
@@ -591,6 +618,7 @@ fn check(
     kid: &str,
     payload: Value,
     late: bool,
+    now: u64,
 ) -> Result<Accepted, String> {
     let text = |key: &str| payload.get(key).and_then(Value::as_str);
     if text("type") != Some(kind) || text("v") != Some(PROTOCOL_VERSION) {
@@ -616,8 +644,7 @@ fn check(
     }
     if kind == "order" {
         match text("level").and_then(Level::parse) {
-            Some(Level::Kill | Level::Hold | Level::Halt) => {}
-            Some(_) => return Err("this level is not implemented yet".to_string()),
+            Some(Level::Kill | Level::Hold | Level::Halt | Level::Throttle) => {}
             None => return Err("unknown level".to_string()),
         }
         // Checked on receipt (D-171): a halt must carry a deadline (6.2
@@ -643,7 +670,6 @@ fn check(
     if text("issued_at").and_then(parse_rfc3339).is_none() {
         return Err(format!("{kind}'s issued_at is not an RFC 3339 time"));
     }
-    let now = now_ms();
     let expires = text("expires_at")
         .and_then(parse_rfc3339)
         .ok_or_else(|| format!("{kind} has no readable expiry"))?;
@@ -669,6 +695,9 @@ fn check(
     if level == Some("halt") {
         check_halt(shared, &payload, target, expires)?;
     }
+    if level == Some("throttle") {
+        check_throttle(shared, target)?;
+    }
     // A reset whose sender gave up was reported to the operator with its
     // outcome unknown; applying it now would be a result nobody reported
     // (D-94). A late order only stops, and is applied.
@@ -681,8 +710,9 @@ fn check(
         return Err(format!("replayed: this run has already acted on {id}"));
     }
     if role == Role::Reset && epoch <= shared.last_stop.load(Ordering::SeqCst) {
+        // Any order counts, a throttle too (§6.2 check 5, §9; D-186).
         return Err(
-            "superseded: this run was held or killed after the reset was issued".to_string(),
+            "superseded: an order was accepted for this run after the reset was issued".to_string(),
         );
     }
     sign::accept_record(
@@ -738,14 +768,23 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
             reply["latched"] = json!(true);
             return reply;
         }
+        // A throttle this run was applied at its start, delivered by `vf`
+        // as well: the two met as the run started (D-188).
+        Err(message) if message.starts_with("replayed") => {
+            return match started_with(shared, request) {
+                Some(report) => throttle_reply(shared, report),
+                None => refuse(&message),
+            };
+        }
         Err(message) => return refuse(&message),
     };
     // The level was checked before the order was accepted (D-91).
     let level = match order.payload["level"].as_str().and_then(Level::parse) {
         Some(level @ (Level::Kill | Level::Hold)) => level,
         Some(Level::Halt) => return apply_halt(shared, &order),
-        Some(_) => {
-            return refuse_record(shared, "order", &order, "this level is not implemented yet")
+        Some(Level::Throttle) => {
+            let report = apply_throttle(shared, &order);
+            return throttle_reply(shared, report);
         }
         None => return refuse_record(shared, "order", &order, "unknown level"),
     };
@@ -778,7 +817,9 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
         let names = {
             let mut children = shared.children.lock().unwrap();
             refresh_children(&shared.tracker, &mut children);
-            children.retain(|c| !(c.ended && c.state == NameState::Running));
+            children.retain(|c| {
+                !(c.ended && matches!(c.state, NameState::Running | NameState::Throttled))
+            });
             addressed(&children, &order.target)
         };
         for name in names {
@@ -856,6 +897,171 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
         }
     }
     json!({ "ok": true, "reports": reports })
+}
+
+/// Applies an accepted throttle of the whole run (item X2): the gate slows
+/// the run's calls to its rate (D-181), and the run and its running
+/// children show `throttled`, until a reset, the run's end or a higher
+/// level (D-183). On a run held, halting, killed or severed it changes
+/// nothing: the higher level applies, and replaces the throttle at once
+/// (§6.3, D-186). It never clears a latch or a trip, and never continues a
+/// process. Returns the report, which is on record.
+fn apply_throttle(shared: &Shared, order: &Accepted) -> Value {
+    let mut state = shared.state.lock().unwrap();
+    let result = match *state {
+        NameState::Running | NameState::Throttled => {
+            if let Some(proxy) = &shared.proxy {
+                proxy.throttle(&order.id);
+            }
+            NameState::Throttled
+        }
+        higher => higher,
+    };
+    // On record before the state shows, as for every order.
+    let report = throttle_report(shared, &order.id, result);
+    if result == NameState::Throttled {
+        *state = NameState::Throttled;
+        for child in shared.children.lock().unwrap().iter_mut() {
+            if child.state == NameState::Running {
+                child.state = NameState::Throttled;
+            }
+        }
+        drop(state);
+        write_run_record(shared);
+    }
+    report
+}
+
+/// A throttle's report (D-185): one item for each route of the run's gate,
+/// at stage `applied`, since the draft gives no observation that confirms a
+/// throttle; no residual, no `time_to_halt_ms`, no `calls`.
+fn throttle_report(shared: &Shared, order: &str, result: NameState) -> Value {
+    let at = now_rfc3339();
+    let items: Vec<Value> = shared
+        .proxy
+        .as_ref()
+        .map(Proxy::route_kinds)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(route, checked)| {
+            json!({
+                "item": "grant",
+                "ref": format!("route:{route}"),
+                "kind": if checked { "tool" } else { "model" },
+                "stage": "applied",
+                "at": at,
+                "basis": "direct",
+                "window_ms": 0,
+            })
+        })
+        .collect();
+    let report = json!({
+        "type": "report",
+        "v": PROTOCOL_VERSION,
+        "id": names::new_report_id(),
+        "order": order,
+        "name": shared.spec.name,
+        "items": items,
+        "residual": [],
+        "result": result.as_str(),
+        "reported_by": reporter(),
+        "reported_at": now_rfc3339(),
+    });
+    let _ = audit::append(&shared.paths, &report);
+    report
+}
+
+/// The reply to a throttle: its report, and the run's rate for `vf` to show.
+fn throttle_reply(shared: &Shared, report: Value) -> Value {
+    json!({
+        "ok": true,
+        "reports": [report],
+        "rate_per_minute": shared.proxy.as_ref().and_then(Proxy::throttle_rate),
+    })
+}
+
+/// The report of the throttle in `request`, if this run was applied it at
+/// its start (D-188).
+fn started_with(shared: &Shared, request: &Value) -> Option<Value> {
+    let jws = request.get("jws").and_then(Value::as_str)?;
+    let verified = sign::verify(&shared.paths, jws, Role::Stop).ok()?;
+    let id = verified.payload.get("id")?.as_str()?;
+    shared
+        .start_reports
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|report| report["order"] == id)
+        .cloned()
+}
+
+/// The throttle orders whose records cover a run named `name` starting at
+/// `now`, verified as any order is (D-188): signed by a key enrolled for
+/// stop, of level throttle, and the order the record names. A record that
+/// fails is ignored, and said so: it can throttle nothing.
+fn start_throttles(paths: &Paths, name: &str, now: u64) -> Result<Vec<sign::Verified>, String> {
+    let records = crate::throttle::covering(paths, name, now)
+        .map_err(|e| format!("not startable: throttle records cannot be read: {e}"))?;
+    let mut orders = Vec::new();
+    for record in records {
+        match sign::verify(paths, &record.jws, Role::Stop) {
+            Ok(verified)
+                if verified.payload["level"] == "throttle"
+                    && verified.payload["id"] == record.order.as_str()
+                    && verified.payload["target"] == record.target.as_str() =>
+            {
+                orders.push(verified)
+            }
+            Ok(_) => eprintln!(
+                "killhookd: the throttle record of order {} does not match its signed order; ignored",
+                record.order
+            ),
+            Err(e) => eprintln!(
+                "killhookd: the throttle record of order {} is not a valid order ({e}); ignored",
+                record.order
+            ),
+        }
+    }
+    Ok(orders)
+}
+
+/// Applies at the run's start the throttle orders found before the agent
+/// started (D-188), each checked and accepted as if delivered at `now`, the
+/// time they were found. The gate was throttled before the agent started;
+/// if none is accepted, the throttle ends.
+fn apply_start_throttles(shared: &Shared, orders: Vec<sign::Verified>, now: u64) {
+    let _guard = shared.op.lock().unwrap();
+    let mut applied = false;
+    for verified in orders {
+        let id = verified.payload.get("id").cloned().unwrap_or(Value::Null);
+        match check(
+            shared,
+            "order",
+            Role::Stop,
+            &verified.kid,
+            verified.payload,
+            false,
+            now,
+        ) {
+            Ok(order) => {
+                let report = apply_throttle(shared, &order);
+                eprintln!(
+                    "killhook: {} starts throttled by order {}, which covers it",
+                    shared.spec.name, order.id
+                );
+                shared.start_reports.lock().unwrap().push(report);
+                applied = true;
+            }
+            Err(reason) => {
+                log_refusal(shared, "order", &id, &verified.kid, reason);
+            }
+        }
+    }
+    if !applied {
+        if let Some(proxy) = &shared.proxy {
+            proxy.end_throttle();
+        }
+    }
 }
 
 /// Accepts a halt of the whole run (D-170): new use is refused, use in
@@ -1049,7 +1255,12 @@ fn watch_halt(shared: &Shared) {
 /// nothing accepts it over a socket.
 fn breaker_hold(shared: &Shared, trip: &Trip) {
     let _guard = shared.op.lock().unwrap();
-    if *shared.state.lock().unwrap() != NameState::Running {
+    // A throttled run is held as any run is; the hold replaces the throttle
+    // (D-183, D-186).
+    if !matches!(
+        *shared.state.lock().unwrap(),
+        NameState::Running | NameState::Throttled
+    ) {
         return;
     }
     let issued_ms = now_ms();
@@ -1190,6 +1401,8 @@ fn apply_reset(shared: &Shared, request: &Value, late: bool) -> Value {
     };
     let run_name = shared.spec.name.as_str();
     let mut resumed = Vec::new();
+    // Runs whose throttle the reset ended (D-183).
+    let mut unthrottled = Vec::new();
     let mut state = shared.state.lock().unwrap();
     let mut children = shared.children.lock().unwrap();
     let live = refresh_children(&shared.tracker, &mut children);
@@ -1214,10 +1427,26 @@ fn apply_reset(shared: &Shared, request: &Value, late: bool) -> Value {
                 proxy.clear();
             }
             resumed.push(run_name.to_string());
+        } else if *state == NameState::Throttled {
+            // A reset that covers the run ends its throttle, whether or not
+            // it clears a latch (D-183). Nothing else changes.
+            if let Some(proxy) = &shared.proxy {
+                proxy.end_throttle();
+            }
+            *state = NameState::Running;
+            for child in children
+                .iter_mut()
+                .filter(|c| c.state == NameState::Throttled)
+            {
+                child.state = NameState::Running;
+            }
+            unthrottled.push(run_name.to_string());
         }
     } else if covers(run_name, &reset.target) {
         // A held run keeps its children held whatever is reset beneath it.
-        if *state == NameState::Running {
+        // A child of a throttled run goes back to being throttled with it.
+        if matches!(*state, NameState::Running | NameState::Throttled) {
+            let back = *state;
             for name in addressed(&children, &reset.target) {
                 if latched_above(shared, &name, &reset.target) {
                     continue;
@@ -1226,7 +1455,7 @@ fn apply_reset(shared: &Shared, request: &Value, late: bool) -> Value {
                 let mut members = BTreeSet::new();
                 for child in children.iter_mut().filter(|c| covers(&name, &c.name)) {
                     if child.state == NameState::Held {
-                        child.state = NameState::Running;
+                        child.state = back;
                         woke = true;
                     }
                     members.extend(child.members.iter().copied());
@@ -1256,10 +1485,11 @@ fn apply_reset(shared: &Shared, request: &Value, late: bool) -> Value {
             "type": "resumed",
             "reset": reset.id,
             "names": resumed,
+            "unthrottled": unthrottled,
             "at": now_rfc3339(),
         }),
     );
-    json!({ "ok": true, "resumed": resumed })
+    json!({ "ok": true, "resumed": resumed, "unthrottled": unthrottled })
 }
 
 /// Gives the calling process a name beneath the run, or beneath the child it
@@ -1269,7 +1499,10 @@ fn register_child(shared: &Shared, peer: i32, request: &Value) -> Value {
     let Some(label) = request.get("label").and_then(Value::as_str) else {
         return refuse("register_child needs a label");
     };
-    if *shared.state.lock().unwrap() != NameState::Running {
+    // A throttled run still runs: a child registered beneath it is
+    // throttled with it, since its calls pass the run's gate (D-188).
+    let run_state = *shared.state.lock().unwrap();
+    if !matches!(run_state, NameState::Running | NameState::Throttled) {
         return refuse("the run is not running");
     }
     let mut children = shared.children.lock().unwrap();
@@ -1283,7 +1516,7 @@ fn register_child(shared: &Shared, peer: i32, request: &Value) -> Value {
         .filter(|c| c.members.contains(&peer))
         .max_by_key(|c| c.name.len());
     let parent_name = match parent {
-        Some(parent) if parent.state != NameState::Running => {
+        Some(parent) if !matches!(parent.state, NameState::Running | NameState::Throttled) => {
             return refuse("the parent agent is not running")
         }
         Some(parent) => parent.name.clone(),
@@ -1320,7 +1553,7 @@ fn register_child(shared: &Shared, peer: i32, request: &Value) -> Value {
         name: name.clone(),
         root: peer,
         members: BTreeSet::from([peer]),
-        state: NameState::Running,
+        state: run_state,
         ended: false,
     });
     drop(children);
@@ -1391,7 +1624,7 @@ fn status(shared: &Shared) -> Value {
         .map(|c| {
             json!({
                 "name": c.name,
-                "state": if c.ended && c.state == NameState::Running { "ended" } else { c.state.as_str() },
+                "state": if c.ended && matches!(c.state, NameState::Running | NameState::Throttled) { "ended" } else { c.state.as_str() },
                 "root_pid": c.root,
                 "pids": c.members,
             })
@@ -1764,6 +1997,25 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
         }
         Err(e) => return refuse_start(format!("not startable: latches cannot be read: {e}")),
     }
+    // A throttle on a name above this run, whose order may still be applied,
+    // is applied at the start (D-188). Read after the record is written, as
+    // the latches are, so that either `vf` delivers the throttle to this run
+    // or this run finds its record.
+    let throttles_found_at = now_ms();
+    let start_throttles = match start_throttles(&paths, &spec.name, throttles_found_at) {
+        Ok(orders) => orders,
+        Err(why) => return refuse_start(why),
+    };
+    let rate = spec.proxy.as_ref().and_then(|config| config.throttle_rate);
+    if let (Some(first), None) = (start_throttles.first(), rate) {
+        // No default rate: it does not start unthrottled, which would
+        // loosen the order (D-180, D-188).
+        return refuse_start(format!(
+            "throttled by order {} on {}, which covers it, and a run beneath a throttle needs --throttle-rate: VioletFish has no default rate (D-180, D-188)",
+            first.payload["id"].as_str().unwrap_or("?"),
+            first.payload["target"].as_str().unwrap_or("?")
+        ));
+    }
 
     // The supervisor must outlive terminal signals aimed at the agent.
     set_signals(libc::SIG_IGN);
@@ -1780,6 +2032,11 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
         }
         None => (None, None),
     };
+    // Slowed from the agent's first call: the orders are accepted and
+    // reported once the run is set up, below.
+    if let (Some(first), Some(proxy)) = (start_throttles.first(), &proxy) {
+        proxy.throttle(first.payload["id"].as_str().unwrap_or("?"));
+    }
 
     // Build the file scope now and enforce it in the child just before the
     // agent starts.
@@ -1882,7 +2139,11 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
         last_stop: AtomicU64::new(0),
         proxy,
         halt: Mutex::new(None),
+        start_reports: Mutex::new(Vec::new()),
     });
+    if !start_throttles.is_empty() {
+        apply_start_throttles(&shared, start_throttles, throttles_found_at);
+    }
     if let Some(trips) = trips {
         let for_breakers = Arc::clone(&shared);
         thread::spawn(move || {
@@ -2028,6 +2289,7 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut decoys = false;
     let mut final_hold_ms = None;
     let mut token_expiry_ms = None;
+    let mut throttle_queue = None;
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
@@ -2114,6 +2376,14 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
                 .push(proxy::parse_check(&value)?),
             "--final-hold" => final_hold_ms = Some(parse_ms("--final-hold", &value, 0)?),
             "--token-expiry" => token_expiry_ms = Some(parse_ms("--token-expiry", &value, 1)?),
+            // The rate a throttle slows the run to, set in advance (D-180),
+            // and the most calls that may wait (D-189).
+            "--throttle-rate" => {
+                proxy
+                    .get_or_insert_with(proxy::Config::default)
+                    .throttle_rate = Some(proxy::parse_throttle_rate(&value)?)
+            }
+            "--throttle-queue" => throttle_queue = Some(proxy::parse_throttle_queue(&value)?),
             other => return Err(format!("unknown option {other}")),
         }
         i += 2;
@@ -2158,6 +2428,9 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     if !killhook_proto::is_anl_name(&name) {
         return Err(format!("`{name}` is not a valid name"));
     }
+    if throttle_queue.is_some() && proxy.as_ref().and_then(|c| c.throttle_rate).is_none() {
+        return Err("--throttle-queue needs --throttle-rate".to_string());
+    }
     let paths = Paths::from_dirs(
         &state_dir.ok_or("--state-dir is required")?,
         &sock_dir.ok_or("--sock-dir is required")?,
@@ -2165,6 +2438,7 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     if let Some(config) = proxy.as_mut() {
         config.final_hold_ms = final_hold_ms.unwrap_or(proxy::DEFAULT_FINAL_HOLD_MS);
         config.token_expiry_ms = token_expiry_ms.unwrap_or(proxy::DEFAULT_TOKEN_EXPIRY_MS);
+        config.throttle_queue = throttle_queue;
         if !config.checks.is_empty() {
             // The Warden's key signs the call tokens (D-77).
             let key = crate::warden::load_or_create(&paths)
