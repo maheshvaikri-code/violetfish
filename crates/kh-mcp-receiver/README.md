@@ -79,7 +79,7 @@ Requests are read in this order: `Origin`, the credential, the path, the method,
 | `append_final` | `final`; a token of another class is refused, nothing appended | `final` |
 | `append_pending` | `pending`; a token of another class is refused, nothing appended | `pending` |
 
-There is no tool for `leased` or `compensable`; a token of either class on `append` gets 501 (on the other two tools, the class mismatch is refused first, with 400). That `append` takes its token's class for a registered call is one reading of D-240, and is open (see "Open").
+There is no tool for `leased` or `compensable`; a token of either class on `append` gets 501 (on the other two tools, the class mismatch is refused first, with 400). That `append` takes its token's class for a registered call, and is `final` only for a plain call, is the reading of D-240 the owner accepted on 21 December 2026.
 
 ### The call token (Sections 8.4 to 8.7; D-193, D-194)
 
@@ -143,7 +143,6 @@ It does not compare the token's `expires_at` with its clock; the check service d
 
 ## Open
 
-- **`append` with a registered `pending` token** (D-240 against D-157). Built: `append` takes its token's class for a registered call, `final` only for a plain one. The other reading: `append` is always `final`, so a `pending` token on it is refused. For the owner.
 - **The check loop is copied from `kh-receiver`**, which keeps it private, where D-198 says this server uses `kh-receiver`'s library. Whether `kh-receiver` should export it instead is asked of the owner.
 - **A commit delay per call** (AgentOutlaw's request, D-240): not built. The commit delay is the server's, one for all its calls.
 
