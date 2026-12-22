@@ -1,4 +1,6 @@
-# Throttle: design before building (item X2)
+# Throttle (item X2)
+
+**Built on 21 December 2026**, as this note and D-180 to D-189 describe, after X1's halt landed. Part 12 says what was built, where, what was learned, and what was not tested. The parts before it are the design as written and amended before the build; where the build settled a detail they left open, part 12 says so.
 
 Written 20 December 2026 for the owner, before any code. It designs the `throttle` level of the KillHook draft, as it stands at [killhook/killhook ab87f5f](https://github.com/killhook/killhook/commit/ab87f5f), draft 00. Section numbers below are that commit's. Decisions D-180 to D-189 are this item's.
 
@@ -6,9 +8,9 @@ Amended the same day after the owner's answers. D-180, D-181, D-182, D-185 and D
 
 The owner's words: "X2 throttle: new calls slowed at the gate, released calls get go. The draft doesn't say how the rate is set. Propose it and record it as a question for the draft; do not choose silently."
 
-This item stops before building: X1 (halt) changes the same code, the levels a supervisor accepts, the order command, the proxy's refusal of new calls, and the check service's verdict rules. X1 lands first and X2 is rebased on it, as the owner set.
+Amended again on 21 December 2026: the owner accepted D-184, D-186, D-188 and D-189 as proposed, and X2 was built ahead of X6.
 
-The tests are written and shown failing (part 10). They test the proposals, not the draft, where the draft is silent; each such test says so.
+The tests were written and shown failing before the build (part 10), and pass after it. They test the proposals, not the draft, where the draft is silent; each such test says so.
 
 ## Where each decision stands
 
@@ -18,18 +20,18 @@ The tests are written and shown failing (part 10). They test the proposals, not 
 | D-181 | Slowed is a delay, not a 429 for the rate; every request on every route of the run's gate, one rate per run (part 2) | Accepted, provisional until draft 01 |
 | D-182 | A call waiting at the gate is refused by a hold, halt, kill or breaker trip; a final call waits, then its final hold (part 3) | Accepted, provisional until draft 01 |
 | D-183 | A throttle ends at a reset, at the end of the run, or when a higher level replaces it; not at its order's `expires_at` (part 4) | Changed by the owner |
-| D-184 | The check service gives go under a throttle, with no new rule (part 5) | Proposed |
+| D-184 | The check service gives go under a throttle, with no new rule (part 5) | Accepted by the owner on 2026-12-21, built as proposed |
 | D-185 | The report: items at `applied`, no residual, no `time_to_halt_ms`, no `calls`; `require: "applied"` (part 6) | Accepted, provisional until draft 01 |
-| D-186 | With higher levels: a higher level replaces a throttle; the reset's refusal text names any order (part 7) | Proposed |
+| D-186 | With higher levels: a higher level replaces a throttle; the reset's refusal text names any order (part 7) | Accepted by the owner on 2026-12-21, built as proposed |
 | D-187 | A child-only target is refused; no other route when a supervisor does not answer (part 8) | Accepted, provisional until draft 01 |
-| D-188 | The command, and the record that throttles runs starting beneath the target before the order's `expires_at` (parts 4 and 9) | Proposed |
-| D-189 | At most the rate rounded up may wait, or `--throttle-queue <n>`; the next call gets 429 at once (part 2) | Proposed |
+| D-188 | The command, and the record that throttles runs starting beneath the target before the order's `expires_at` (parts 4 and 9) | Accepted by the owner on 2026-12-21, built as proposed |
+| D-189 | At most the rate rounded up may wait, or `--throttle-queue <n>`; the next call gets 429 at once (part 2) | Accepted by the owner on 2026-12-21, built as proposed |
 
 ## Open for the owner
 
-1. **The waiting calls (D-189).** At `n` calls a minute, `ceil(n)` calls may wait, about one minute of calls; `run --throttle-queue <n>` sets another number. The next call is refused at once with HTTP 429 and `retry-after`. See part 2.
-2. **Runs that start beneath a throttled name (D-188).** A run that starts before the order's `expires_at` is throttled from its start, because until then the order may still be applied; one that starts after is not. See part 4.
-3. **No time limit (D-183).** The owner allowed one as a `run` option. None is proposed: see part 4.
+1. **No time limit (D-183).** The owner allowed one as a `run` option. None is proposed or built: see part 4.
+
+D-188 and D-189, open here before, were accepted on 21 December 2026.
 
 ## What the draft settles
 
@@ -247,7 +249,7 @@ Not tested by this item: a throttle of a child (refused, D-187); a supervisor th
 
 ## 11. What building it would change
 
-For the coordinator, to see the overlap with X1. Files and functions as at `origin/main` fa30401.
+For the coordinator, to see the overlap with X1. Files and functions as at `origin/main` fa30401. Part 12 says what the build did change.
 
 | File | Function or item | Change | Also changed by X1 |
 | --- | --- | --- | --- |
@@ -278,6 +280,29 @@ For the coordinator, to see the overlap with X1. Files and functions as at `orig
 | `crates/violetfish/tests/m2.rs` | `t2_...` | the `throttle` case (part 10) | maybe, for `halt` |
 
 No new dependency: a condition variable and a clock are in the standard library.
+
+## 12. As built (21 December 2026)
+
+**Where.** The gate is `crates/killhookd/src/proxy.rs`: `take_turn` is the wait (D-181, D-189), called in `serve` after the decoy rule and the route and before the budget and the loop breaker; `Proxy::throttle`, `end_throttle`, `throttle_rate` and `route_kinds` are new; `halt`, `refuse_new` and `clear` now also end a throttle and wake the calls waiting. The supervisor (`supervisor.rs`) accepts level `throttle` (`check_throttle`, `apply_throttle`, `throttle_report`), ends a throttle on a reset that covers the run (`apply_reset`), holds a throttled run on a breaker trip (`breaker_hold`), lets a child register beneath a throttled run, and applies at start the throttle records that cover the run (`start_throttles`, `apply_start_throttles`). The records are `crates/killhookd/src/throttle.rs`, in `throttles/` under the state directory. `vf` (`main.rs`) has `killhook throttle`, `run --throttle-rate` and `--throttle-queue`, the throttle lines in `status`, and the records' removal in `reset`. The check service (`check.rs`, `calls.rs`) is unchanged but for a comment: `x2b` and `x2i` show it gives go (D-184).
+
+**Details the build settled within the decisions:**
+
+- *Refused before acceptance.* A throttle the run cannot apply, one whose target is a child alone (D-187) or one for a run without `--throttle-rate` (D-180), is refused in the supervisor's checks, before the order is accepted, as a level not applied was before (D-91): its id stays unused and the run's epoch does not rise. This check comes before the run's state is looked at, so a held run without a rate refuses a throttle rather than accepting it with no effect (D-186). Either way nothing changes for the run; only the reply and `vf`'s exit status (7, not 0) differ. See "Ambiguities" below.
+- *The rate is a number.* `--throttle-rate` takes any finite number above 0, `0.5` included; the default queue is then `ceil(0.5)` = 1. `--throttle-queue` takes a whole number of at least 1 and needs `--throttle-rate`.
+- *The wait.* Each request is given the turn 60/`n` seconds after the last start, or now if that has passed, and the last start moves to that turn; so turns are taken in the order of arrival with no burst. The time of the last start is kept with or without a throttle. A request finds the run already held, halting or killed: it is not made to wait, and the gate refuses it as before. A waiting request woken by a hold, halt, kill or trip is refused with 403 and the gate's usual reason; one woken by a reset goes on at once.
+- *The 429.* Status `429 Too Many Requests`, header `retry-after`, and a body shaped as the gate's other refusals, `error.type` `killhook_refused`, message `KillHook: this run is throttled at <n> calls a minute, and <k> calls are already waiting at the gate, the most that may wait; this call was not sent. Try again in <s> s`.
+- *A second throttle* on a throttled run is accepted and reported `throttled`; the run keeps the first order's id in `status`, since the rate is the run's (D-181).
+- *The record.* Each record is a file named by the order's id and holds the target, order id, reason, `issued_at`, `expires_at` and the order as signed. A starting supervisor verifies the signed order as it verifies any order it receives, and applies only one that verifies, of level `throttle`, matching the record. It throttles the gate before the agent starts, then accepts each order with the time it found it and writes its report; if none is accepted, the throttle ends. The order is accepted through the same checks as a delivered one, so draft Section 6.2 check 5 applies: a reset with a higher epoch whose target overlaps the throttle's, a narrower one included, supersedes it for runs starting after that reset.
+- *Delivered and found at start.* A run that starts while `vf killhook throttle` is delivering may both find the record and receive the order: the supervisor answers the delivery with the report it wrote at start, not as a replay.
+- *A refused start* beneath a throttle without a rate exits with status 3, as a start refused because of the name's state does.
+- *The reset's text* (D-186): `superseded: an order was accepted for this run after the reset was issued`.
+- *The reply* to a throttle carries `rate_per_minute` beside the reports, for `vf` to print; the report itself has only the schema's members.
+
+**Learned.** A child cannot register beneath a run that is not `running`, and a breaker held only a `running` run: both would have changed with a new state. A throttled run is still running for both, so both accept `throttled` too. The clippy lint `single_element_loop` made the change to `m2.rs`'s `t2` keep its throttle case, now refused for the missing rate, rather than drop it.
+
+**Ambiguities met.** One combination is not settled by the decisions: a throttle on a held run that has no `--throttle-rate`. D-180 says such a run refuses a throttle; D-186 says a throttle on a held run is accepted and changes nothing. The build refuses it (D-180's check comes first), which is also what not building the combination would do: the run stays held either way. For the owner to confirm.
+
+**Not tested** (beyond part 10's list): a second throttle on a throttled run; a throttle on a halting run (accepted, result `halting`, by D-186), and a halt of a throttled run; a breaker trip on a throttled run (the hold path is the same as for any run, and `x2d` and `x2k` show a hold refusing the waiting calls); a child registering beneath a throttled run; a run started while `vf killhook throttle` is delivering (the replay answer); a record whose signed order does not verify; a narrower reset superseding a record; `status`'s text lines; macOS and `--observed`; the 429 against a real provider SDK's retries.
 
 ## Questions for the draft
 
