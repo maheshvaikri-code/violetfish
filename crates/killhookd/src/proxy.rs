@@ -3690,4 +3690,64 @@ mod tests {
         assert!(seen.recv_timeout(Duration::from_millis(300)).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
+
+    /// D-189 on an MCP route, D-199 as amended by the owner on 2026-12-21:
+    /// a call beyond the calls that may wait under a throttle is refused at
+    /// once with HTTP 429 and a retry-after, as on any route, and its body
+    /// is a JSON-RPC error with the request's id, code -31001, its message
+    /// beginning `KillHook:` and saying the run is throttled and the queue
+    /// is full. Nothing reaches the server and nothing is released.
+    #[test]
+    fn a_call_beyond_the_queue_on_an_mcp_route_gets_429_as_a_json_rpc_error() {
+        let (gate, root) = mcp_gate("queue");
+        let (port, seen, _) = mcp_upstream(Arc::new(|_: &Seen, writer: &mut TcpStream| {
+            json_answer(writer, r#"{"jsonrpc":"2.0","id":7,"result":{"tools":[]}}"#)
+        }));
+        // 6 a minute, one may wait.
+        let proxy = mcp_proxy(&gate, port, |config| {
+            config.throttle_rate = Some(6.0);
+            config.throttle_queue = Some(1);
+        });
+        assert!(proxy.throttle("o-5"));
+        let list = mcp_post(&mcp_body("tools/list", "{}"), "");
+        assert!(answer(proxy.port(), &list).starts_with("HTTP/1.1 200"));
+        assert!(seen.recv_timeout(Duration::from_secs(5)).is_ok());
+        let proxy_port = proxy.port();
+        let waiting = thread::spawn(move || answer(proxy_port, &list));
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(proxy.stats()["throttle"]["waiting"], 1);
+
+        let began = Instant::now();
+        let refused = answer(proxy.port(), &mcp_post(&tools_call(), ""));
+        assert!(began.elapsed() < Duration::from_secs(1));
+        assert!(refused.starts_with("HTTP/1.1 429"), "{refused}");
+        let head = refused[..refused.find("\r\n\r\n").unwrap()].to_ascii_lowercase();
+        assert!(head.contains("content-type: application/json"), "{head}");
+        let retry: u64 = head
+            .lines()
+            .find_map(|line| line.strip_prefix("retry-after: "))
+            .and_then(|value| value.trim().parse().ok())
+            .expect("a retry-after");
+        assert!((1..=10).contains(&retry), "{retry}");
+        let error = answer_body(&refused);
+        assert_eq!(error["jsonrpc"], "2.0", "{error}");
+        assert_eq!(error["id"], 7, "{error}");
+        assert_eq!(error["error"]["code"], mcp::REFUSAL_CODE, "{error}");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("KillHook: this run is throttled"),
+            "{message}"
+        );
+        assert!(message.contains("already waiting at the gate"), "{message}");
+        assert!(proxy.stats()["tripped"].is_null(), "the run is not held");
+        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(entries(&gate, "call_released").is_empty());
+
+        // The hold frees the call that waits, refused as D-199 says.
+        proxy.halt("held by order o-6");
+        let answered = waiting.join().unwrap();
+        assert!(answered.starts_with("HTTP/1.1 403"), "{answered}");
+        assert_eq!(answer_body(&answered)["id"], 7);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
