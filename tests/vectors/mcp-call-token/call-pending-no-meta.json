@@ -1,0 +1,19 @@
+{
+  "action": {
+    "method": "POST",
+    "target": "/mcp"
+  },
+  "agent_body": "{\"jsonrpc\":\"2.0\",\"id\":\"v-2\",\"method\":\"tools/call\",\"params\":{\"name\":\"append_pending\",\"arguments\":{\"line\":\"a pending line from the MCP vector\"}}}",
+  "digested_body": "{\"jsonrpc\":\"2.0\",\"id\":\"v-2\",\"method\":\"tools/call\",\"params\":{\"_meta\":{\"dev.killhook/call-token\":\"\"},\"name\":\"append_pending\",\"arguments\":{\"line\":\"a pending line from the MCP vector\"}}}",
+  "forwarded_body": "{\"jsonrpc\":\"2.0\",\"id\":\"v-2\",\"method\":\"tools/call\",\"params\":{\"_meta\":{\"dev.killhook/call-token\":\"eyJhbGciOiJFZDI1NTE5Iiwia2lkIjoiay0xYWQyNjIyYTc0YzBjMWRhIiwidHlwIjoia2lsbGhvb2srandzIn0.eyJjbGFzcyI6InBlbmRpbmciLCJkaWdlc3QiOiJ3N0lUNFlRVzMxekk5Nmt1R1lxXzBLMThXM0p2UjU3UFBYdUc3cHcydkRRIiwiZXhwaXJlc19hdCI6IjIwMjYtMTItMjFUMTI6MDA6MzAuMDAwWiIsImlkIjoiYy12ZWN0b3ItbWNwLXBlbmRpbmciLCJuYW1lIjoiYW5sOi8vdGVzdGVyL2FnZW50L3ItMSIsInR5cGUiOiJjYWxsIiwidiI6IjAuMSJ9.csb9mPccJ0rEhuwlVY-ICm32WsZq4K298FxTnHByxLjw10NzbCX8k70ZdxDwM8yjL5r-nK3rsEgu7yoI7ZfOAA\"},\"name\":\"append_pending\",\"arguments\":{\"line\":\"a pending line from the MCP vector\"}}}",
+  "jws": "eyJhbGciOiJFZDI1NTE5Iiwia2lkIjoiay0xYWQyNjIyYTc0YzBjMWRhIiwidHlwIjoia2lsbGhvb2srandzIn0.eyJjbGFzcyI6InBlbmRpbmciLCJkaWdlc3QiOiJ3N0lUNFlRVzMxekk5Nmt1R1lxXzBLMThXM0p2UjU3UFBYdUc3cHcydkRRIiwiZXhwaXJlc19hdCI6IjIwMjYtMTItMjFUMTI6MDA6MzAuMDAwWiIsImlkIjoiYy12ZWN0b3ItbWNwLXBlbmRpbmciLCJuYW1lIjoiYW5sOi8vdGVzdGVyL2FnZW50L3ItMSIsInR5cGUiOiJjYWxsIiwidiI6IjAuMSJ9.csb9mPccJ0rEhuwlVY-ICm32WsZq4K298FxTnHByxLjw10NzbCX8k70ZdxDwM8yjL5r-nK3rsEgu7yoI7ZfOAA",
+  "payload": {
+    "class": "pending",
+    "digest": "w7IT4YQW31zI96kuGYq_0K18W3JvR57PPXuG7pw2vDQ",
+    "expires_at": "2026-12-21T12:00:30.000Z",
+    "id": "c-vector-mcp-pending",
+    "name": "anl://tester/agent/r-1",
+    "type": "call",
+    "v": "0.1"
+  }
+}
