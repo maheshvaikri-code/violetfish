@@ -10,6 +10,8 @@ The commit check as built (`docs/COMMIT-CHECK.md`) carries the token only in the
 
 **Added on 21 December 2026**: four requirements on `kh-mcp-receiver` from AgentOutlaw's D-36, for their benchmark, in "Requirements from AgentOutlaw's benchmark (D-240)" in part 2, with their tests in part 4. They are what `kh-receiver` gained in #84. X3's range is used up, so they are recorded as D-240, **Proposed**. They amend D-198.
 
+**Built on 21 December 2026**, the owner having said that day "Build X3 now, with D-195 and D-240 as proposed": D-195 and D-240 are accepted, built as proposed. Part 5 says what was built and where, the details the build settled, what was learned, what is open for the owner, and what was not tested.
+
 ## The MCP specification read
 
 The draft cites [MCP] as "Model Context Protocol Specification, 28 July 2026", which is protocol revision **2026-07-28**. That is the revision read for this note, on 20 December 2026:
@@ -276,6 +278,96 @@ On Linux, contained, with random credentials and decoy directories only, against
 **Not to be tested by this design:** stdio (not built, D-190); the Tasks extension (refused); MCP revisions before 2026-07-28 (refused); MCP's OAuth discovery and token refresh (the operator provisions a static bearer credential, as for any held key); and a receiving server that echoes the token in an encoded form (D-195).
 
 **Shared test vectors** are added under `tests/vectors/mcp-call-token/`, never changed: a `tools/call` body as the agent sent it, the body as forwarded with its token, the token, and the expected digest. The `commit-check` vectors are not touched.
+
+## 5. As built (21 December 2026)
+
+The owner decided on 21 December 2026: "Build X3 now, with D-195 and D-240 as proposed." Everything parts 1 to 4 design was built, in three parts: the gate (X3a), the reference server (X3b), and the two together, with the shared vectors and these docs (X3c). D-190 to D-194 and D-196 to D-199 stand as accepted on 20 December, provisional until draft 01; D-195 and D-240 are "Accepted by the owner on 2026-12-21, built as proposed".
+
+**Where.**
+
+- *The gate.* `crates/killhookd/src/mcp.rs` (new): `classify` (the allow-list, D-192), `Message::with_empty_token` and `put_token` (the splice and the digested body, D-193, D-194), `refusal_body` (D-199), `TokenCut` (D-195), and the constants `PROTOCOL_VERSION`, `TOKEN_KEY`, `REFUSAL_CODE` (-31001) and `DEFAULT_DRAIN_MS` (300000). It reads bodies with a small JSON scanner of its own that keeps byte offsets; serde_json's `raw_value` is not used, and no crate was added. `crates/killhookd/src/proxy.rs`: `serve` classes each request on an MCP route; `release` now takes the bytes to digest and returns the call's identifier with its token; `pass_released` passes a released call's answer, cuts the token and keeps the connection (D-195, D-196); a second HTTP client, `mcp_agent`, carries released MCP calls. `supervisor.rs` and `crates/violetfish/src/main.rs`: `run --mcp <route>` and `--mcp-drain <ms>` (`docs/CLI.md`).
+- *The reference server.* `crates/kh-mcp-receiver` (new): `server.rs` (the endpoint and the commit check), `mcp.rs` (`emptied_body`, the `Mcp-Name` header's Base64 form, the `Origin` rule), `json.rs` (a strict JSON reader of its own), `ports.rs` (the port rule), `config.rs`. Its README gives its usage, options, tools, answers, refusal codes, cancellation, `--input-required`, event log, port rule, dependencies and tests. It uses `kh-receiver`'s library unchanged; `kh-receiver` is not changed and exports nothing new.
+- *The shared vectors.* `tests/vectors/mcp-call-token/` (new; the `commit-check` vectors are not touched), written by `crates/kh-mcp-receiver/tests/vectors.rs`.
+- *Tests.* Gate: 12 unit tests in `mcp.rs`, 10 in `proxy.rs` against a stub MCP server, one parse test each in `supervisor.rs` and `vf`, and `crates/violetfish/tests/mcp_gate.rs`. Server: 65 in its crate. Together: `crates/violetfish/tests/mcp_together.rs`, 8. Vectors: 3 in `kh-mcp-receiver`'s `tests/vectors.rs`, and one of the 8 together. The list is in `docs/TEST-PLAN.md` (X3-G, X3-S, X3-V, X3-T).
+
+**Details the build settled within the decisions, at the gate:**
+
+1. *No revision named.* A request that names no MCP revision, neither in `MCP-Protocol-Version` nor in `params._meta`, is refused; one place is enough, and a revision in `_meta` that is not a string is refused. So the "no `_meta`" splice of D-193 is used when the header names the revision.
+2. *The `id`* must be a string or an integer; `null`, booleans, fractions, objects and arrays are refused. An integer of any size is kept as its bytes.
+3. *`params`* that is not an object is refused on any request, and so is a `_meta` that is not an object.
+4. *An agent-supplied token key* in `params._meta` is refused on every method, not only `tools/call`. Member names are compared after unescaping, so `dev.killhook\/call-token` is caught.
+5. *The Tasks extension* is found as a member `io.modelcontextprotocol/tasks` at any depth inside `_meta["io.modelcontextprotocol/clientCapabilities"]`.
+6. *Strict JSON.* Duplicate names are compared after decoding; lone surrogates, raw control characters, trailing commas and trailing data are refused; nesting deeper than 128 is refused; the body must be UTF-8.
+7. *Order at the gate.* The decoy rule first, then the classification, so that a malformed request never waits its turn under a throttle; then the throttle, metering (D-62's other requests) and the release.
+8. *The splice* adds no whitespace. With no `_meta`, `"_meta":{…}` becomes the first member of `params`. The body's length is set again as for any request.
+9. *Refusals* that come before the `id` is read (a batch, a body that is not JSON, a notification, a bad `id`) carry `"id":null`, and so does a decoy refusal on an MCP route, since the `id` too is part of the request the decoy rule never repeats. A release the latch refuses is a JSON-RPC error with the request's `id`. Answers of 400, 404 and 502 that are not refusals keep the providers' shape.
+10. *The cut* (D-195) holds back only the longest tail of a chunk that could begin the token. When the token is found, the agent gets the bytes before it, its connection is shut at once with no final chunk, and the rest of the answer is read and discarded. Only the call's own token is looked for, only in that call's own answer.
+11. *Beyond the design:* a header field of a released call's answer whose value holds the token is dropped and logged too, not only the body.
+12. *Two new audit-log entries*, VioletFish's own, never holding the token: `{"type": "mcp_token_cut" or "mcp_drain_ended", "call_id", "name", "at"}`. The check service's index ignores them.
+13. *The drain* (D-196) is counted from the release, and enforced by the second client's whole-call timeout and by a write timeout toward the agent set to what is left, so that a frozen agent cannot keep the gate past it. A failed write to the agent counts as its hang-up, and the answer is drained. A drain that runs out before the server answers at all gives the agent 502, and `mcp_drain_ended` is logged.
+14. *Reads* on an MCP route use the run's own client, so D-146 still closes them on a hold. The agent's own connection to a released call is not closed by a hold either.
+15. *Options.* `--mcp` takes a route name of lower-case letters and digits, not twice, and needs `--check` on the same route; `--mcp-drain` is at least 1 ms, needs `--mcp`, default 300000. `vf` and the supervisor both refuse otherwise.
+16. *A guard:* a `tools/call` on an MCP route with no gate is refused, never sent without a token.
+
+**At the server:**
+
+17. *Refusal codes.* The server's own refusals are JSON-RPC errors with code `-31002` (the gate's are `-31001`) and a message beginning `kh-mcp-receiver:`; HTTP statuses follow `kh-receiver` (401, 403, 400, 501, 413). MCP's codes keep theirs: `-32020` (400), `-32022` (400, with `data {supported, requested}`), `-32601` (404), `-32602` (400), `-32700`, `-32600` (400). The `id` is left out where it is not yet known.
+18. *Headers.* `MCP-Protocol-Version`, `Mcp-Method` and, for `tools/call`, `Mcp-Name` are required, a missing one being `-32020`; `Mcp-Name`'s `=?base64?…?=` form is decoded first. `Mcp-Param-*` is not checked, since no tool declares one.
+19. *Order of checks:* `Origin`, the credential, the path, the method, the JSON, the JSON-RPC shape, the headers and version, the method; for a `tools/call`, the tool and line, `Mcp-Name`, the token, the one raw token member, the tool's class, then `leased` or `compensable`.
+20. *Duplicate names* are refused at any depth (nesting at most 64), so an escaped second token member is refused before any digest. The header field `KillHook-Call-Token` is refused on any request made with the registered credential, and ignored on a plain one.
+21. *`Origin`:* absent is allowed; `localhost`, loopback addresses and `[::1]` with any port are allowed; anything else gets 403.
+22. *Answers* are `tools/call` results with `resultType: "complete"` and `structuredContent {call_id, result[, reason]}`, `isError: true` for aborted or indeterminate; an abort's text names its reason; a retry while running is answered "in progress". With `--respond-as sse` the stream opens with `notifications/progress` for the request's `progressToken`, or an SSE comment, before the check, and closes after the result.
+23. *Cancellation* is watched in both answer forms, every 20 ms, until the call is answered; the end of the caller's stream or an error is a hang-up, and a caller that half-closes after sending counts as one. It is looked at before each try of a check and just before the append. A cancelled call is aborted with outcome 1, logged `aborted` with `cancelled: true`, and gets no further message. Once a `pending` call is answered "accepted", a hang-up no longer cancels it.
+24. *`input_required`* (D-197) is the flag `--input-required`: any `tools/call` without `inputResponses` gets an elicitation to confirm and `requestState` `ask-<call id>`, logged `aborted` with `input_required: true`, outcome 1, no check. The state is not checked on the retry.
+25. *Tools and discovery.* `tools/list` gives the three tools with input schema `{line: string}`; `server/discover` gives `supportedVersions ["2026-07-28"]`, `capabilities {tools: {}}`, `ttlMs 0`, `cacheScope "private"`.
+26. *Options:* all of `kh-receiver`'s, read by `kh_receiver::config::parse` unchanged; `--respond-as` and `--input-required` are the server's own. The line appended is `arguments.line`, plus a line feed if it has none.
+27. *D-240, one by one, all built:* (1) `jsonrpc_id` on every event of a `tools/call`, copied from the bytes received (a string stays a string, `1.50` stays `1.50`), with `body_sha256` still on `received` over the body as received, token included; (2) `--plain-credential-env`, the class from the tool's name, the commit delay from `--commit-delay` (default 3000), the identifier `p-<start>-<n>`, no check and no outcome, any token it carries not read, and no start when the variable is unset, empty or the registered credential; (3) `--also-listen`, with `0.0.0.0` and `::` refused, loopback first in the address file and `Origin` checked on every address; (4) `monotonic_ns` on every event, from `kh-receiver`'s `time::monotonic_ns`. The per-call commit delay, for AgentOutlaw to confirm, is not built.
+28. *The port rule* (D-222, as the owner extended it on 21 December to a second listen address and to X3's MCP routes): before listening, the server refuses when `--listen` or any `--also-listen` port is 0 or inside `/proc/sys/net/ipv4/ip_local_port_range`, or when that file cannot be read or parsed. The registered credential is always held, so the rule always applies.
+
+**Learned, from the two together:**
+
+- *The gate swaps the placeholder; it does not add a key.* On a checked route the held key goes into `authorization: Bearer` where the agent sent its placeholder (D-149). An agent's MCP client must therefore send the placeholder as its bearer credential; one that sends no `authorization` reaches the server with none, and is refused 401. The together tests' first run failed this way, a fault of the test.
+- *Where D-196 matters.* A released call's connection matters only while the server has yet to act: for a `final` call, while its step-1 check is open (a wait, or a slow check service); for a `pending` call, only until it is answered "accepted" after step 1. The tests open that window by stopping the check service (SIGSTOP of the process the test started), placing the hold or the hang-up, then continuing it.
+- *The agent's hang-up is not seen before the effect.* The server sends nothing between its first SSE event and its result, and the gate does not watch the agent's side, so a gate that let the hang-up through would still notice it only when it next wrote, after the effect. The plain-signal test therefore passes whether or not the gate acts on a hang-up it has seen; what it shows is that the server sees no disconnect while the agent's process is gone.
+- *A run whose primary process exits ends at once.* The supervisor kills what is left, writes `run_ended` and exits, and its connections close with it, released MCP calls included. A probe on Aroora, with the run's primary process killed (SIGKILL) while a released `final` call's SSE stream was open and its check pending: `run_ended` with exit 137, then the server cancelled the call, outcome 1, `cancelled: true`, nothing appended. Part 4's row "the agent killed by a plain signal while its released call's stream is open: … committed" therefore holds for an agent process that is not the run's primary (the together test kills the agent's curl, a child of the primary), and not when the primary itself dies. D-196 says the bound ends "when the supervisor ends", so the build follows it, but the row and that sentence disagree. Open, below.
+
+**Open for the owner** (kept as built, not decided here):
+
+1. **`append` with a registered `pending` token (D-240 against D-157).** D-240 says "`append` is `final`, as D-157's bare `/append` is". In D-157, bare `/append` names no class for a registered call, whose token's class applies; `final` is for a plain call. Built (a): `append` takes the token's class for a registered call, and is `final` only for a plain call; only `append_final` and `append_pending` refuse a token of another class. The other reading (b): `append` is always `final`, and a `pending` token on it is refused. A one-line change; under (b) the server's test `a_pending_call_is_accepted_on_go_then_committed_on_go_after_the_commit_delay`, which uses `append` with a `pending` token, would change. The together tests use `append_pending` for `pending` calls and `append` only with `final` tokens, so they hold under either reading.
+2. **`kh-mcp-receiver` copies `kh-receiver`'s private check loop** (`obtain_go`, `ask`, sending the outcome) instead of `kh-receiver` exporting it. D-198 says it uses `kh-receiver`'s library. Built: copied, `kh-receiver` unchanged. The coordinator has asked the owner whether to export instead.
+3. **The throttle's queue-full answer on an MCP route (D-199 against D-189).** D-199 makes every refusal on an MCP route a JSON-RPC error with 403; D-189 answers a call beyond the queue with 429 and `retry-after`. Built: today's providers-shape 429 on every route. Options: (a) 403 as D-199 says; (b) a JSON-RPC error body keeping 429 and `retry-after`, proposed by X3a; (c) unchanged.
+4. **A run that ends with a released MCP call open** (found here; "Learned" above). Options: (a) as built: the supervisor ends with the run and its released MCP calls' connections close, so the server cancels them, outcome 1; (b) when the primary process exits, the supervisor keeps the gate up, refusing new requests, until its released MCP calls' answers end or `--mcp-drain` runs out, then ends. Proposed: (b), since D-83 says "the agent takes no part once its call has passed the gate", and D-196 keeps the connection through the agent's own hang-up for that reason. After a kill nothing changes either way: the server's next check is aborted with reason 20. Not built; the together test covers the agent's process that is not the primary.
+5. **A commit delay per call**, from AgentOutlaw's request (D-240's "unclear" point): not built, as before.
+
+**Item X6.** D-222 (X6, being built on `x6-bind-ports`, not on main) will refuse `run --check` when a checked route's port, or the check service's, is in the system's ephemeral range. An MCP route is a checked route, so that refusal covers it. The owner's D-222 applies to every address a checked route or the check service listens on, a second listen address included, and to X3's MCP routes and X4's undo origins; `kh-mcp-receiver`'s own rule (item 28) is its part of it. VioletFish's refusal is not built here. The together tests give the server and the check service fixed loopback ports below the range, so they keep passing when X6 lands; X6's refusal on an MCP route is to be tested after both merge. `mcp_gate.rs` (X3a) starts its stub server and the check service on port 0; with X6 merged, its expected refusal messages may be met by the D-222 refusal first, and it may need X6's helpers for ports below the range.
+
+**Shown failing.** Before the vector files existed, the server's three vector tests, the gate's vector test and the whole-path test failed (no such file). The plain-signal test, whose contained agent sends the placeholder, passed at once. The other together tests failed only because the test, playing the agent, sent no placeholder (above); fixed in the test, they passed at once, since both parts were built. No fix was needed in the gate or the server. Each together row was then shown to fail under a deliberate break, applied to a copy on Aroora alone, one at a time, and reverted:
+
+| Break | Test that failed, and how |
+| --- | --- |
+| The gate digests the agent's body, not the forwarded one with the token emptied (D-194) | The whole path: the server aborted the call with reason 22 |
+| The gate writes the emptied member with a space (D-193) | The gate's vector test: its bytes differ from the vector's |
+| A refusal while held in the providers' shape (D-199) | Held: no `jsonrpc` member in the refusal |
+| A released MCP call on the run's own client, which a hold shuts (D-196) | SSE through a hold: the server saw a disconnect |
+| No drain bound (D-196) | The drain: no `mcp_drain_ended` |
+| The test kills the run's primary process, not the agent's curl | Plain signal: the line never came; the server cancelled (see "Learned") |
+| The server commits a `pending` call without its step-2 check (D-83) | Both `pending` tests: a wait at step 2 never came; the kill's report listed outcome 0 |
+| The server logs no `jsonrpc_id` (D-240) | The whole path: no events carry the id sent |
+
+After them, with every break reverted, `cargo test --workspace` on Aroora passed 520, failed 0, ignored 8, in the default tracking mode and in `KILLHOOK_TRACKING=observed`, with `KILLHOOK_SCHEMA` set; fmt and clippy with `-D warnings` are clean (WSL).
+
+**Not tested:**
+
+- a halt, or a halt's escalation to a kill, with a released MCP call open in a real run (the gate's unit test covers `Proxy::halt`); a kill with a `final` call's stream open (the kill test's `pending` call was already answered);
+- the throttle on an MCP route, and its 429 there (open point 3);
+- D-195's cut against the real server, which never echoes the token (tested against a stub);
+- `--input-required` (D-197) through the gate; the server's own tests cover it;
+- the plain credential and `--also-listen` through the gate (the gate always sends the held key);
+- an MCP upstream over HTTPS; MCP's OAuth; stdio (not built, D-190); the Tasks extension and revisions before 2026-07-28 against the real server (refused at the gate, unit-tested);
+- a go that expires between arrival and append; outcomes never acknowledged; a restart of the server; a half-closing client; an unreadable range file end to end;
+- X6's refusal of an ephemeral port on an MCP route (after both merge);
+- the time the gate adds to an MCP call: not measured;
+- macOS, and `--observed`, which `--check` refuses (D-75).
 
 ## Open questions, with proposals
 

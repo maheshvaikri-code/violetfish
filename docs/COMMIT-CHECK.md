@@ -333,7 +333,7 @@ What they show:
 
 - The draft's open question of whether an unknown, indeterminate, partial or undo-failed outcome makes a report "severed" is not answered here: for now it does not change the result (D-120).
 - No undo, no leases, no approval by a person.
-- No MCP: the gate is the HTTP proxy, so a token is carried only in the HTTP header field. The `_meta` form of §8.4 is not built.
+- No MCP here: this design carries the token only in the HTTP header field. The `_meta` form of §8.4 was built later, on 21 December 2026, as item X3 (`docs/MCP-CALL-TOKEN.md`, D-190 to D-199, D-240): on a route marked `run --mcp`, each `tools/call` carries the token in `params._meta` and never in a header field, its digest is over the body with the token's value emptied, and the reference receiving MCP server is `kh-mcp-receiver`. Every other checked route is as described here.
 - No registration exchange: `kh-receiver` takes its registration as start-up options, which §8.7 leaves to each receiving system.
 - No receiving system other than the reference one. A real service honours tokens only if it implements §8.4 to §8.7.
 - Not on macOS, and not with `--observed`.
