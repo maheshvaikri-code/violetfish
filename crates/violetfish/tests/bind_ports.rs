@@ -648,7 +648,9 @@ fn allow_bind_is_refused_for_the_check_services_port_and_a_loopback_routes_port(
         assert!(env.agent_log().is_empty(), "{options:?}: the agent ran");
     };
     let service_text = service_port.to_string();
-    let expected = format!("violetfish: --allow-bind {service_port}: that is the check service's port (D-223)");
+    let expected = format!(
+        "violetfish: --allow-bind {service_port}: that is the check service's port (D-223)"
+    );
     refused(&["--allow-bind", &service_text], &expected);
     env.stop(service);
     refused(&["--allow-bind", &service_text], &expected);
@@ -661,7 +663,9 @@ fn allow_bind_is_refused_for_the_check_services_port_and_a_loopback_routes_port(
                 "--allow-bind",
                 &route_text,
             ],
-            &format!("violetfish: --allow-bind {route_port}: that is the port of route `local` (D-223)"),
+            &format!(
+                "violetfish: --allow-bind {route_port}: that is the port of route `local` (D-223)"
+            ),
         );
     }
 }

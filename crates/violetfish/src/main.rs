@@ -71,6 +71,7 @@ Usage:
                           [--allow-ro <path>]... [--allow-rw <path>]...
                           [--observed] [--allow-unix-sockets]
                           [--allow-port <n>]... [--allow-all-ports]
+                          [--allow-bind <n>]...
                           [--key-env <NAME>[@<route>]...]... [--decoys <file>]
                           [--proxy] [--budget <n>calls|<n>tok|<amount>usd]
                           [--prices <file>] [--loop-limit <n>|off]
@@ -142,6 +143,10 @@ struct RunArgs {
     /// TCP ports allowed beyond the defaults.
     allow_ports: Vec<u16>,
     allow_all_ports: bool,
+    /// TCP ports the agent may bind besides port 0 (D-221).
+    allow_binds: Vec<u16>,
+    /// Warnings to print before the run starts (D-224).
+    warnings: Vec<String>,
     /// Variables whose values the proxy holds instead of the agent.
     key_env: Vec<String>,
     /// The operator's file of decoy strings, if the decoy rule is on.
@@ -245,6 +250,12 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--allow-port" => parsed
                 .allow_ports
                 .push(killhookd::supervisor::parse_port(&value)?),
+            "--allow-bind" => {
+                let port = killhookd::supervisor::parse_bind_port(&value)?;
+                if !parsed.allow_binds.contains(&port) {
+                    parsed.allow_binds.push(port);
+                }
+            }
             "--budget" => {
                 killhookd::proxy::Budget::parse(&value)?;
                 budget = Some(value);
@@ -325,6 +336,20 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     if parsed.allow_all_ports && !parsed.allow_ports.is_empty() {
         return Err("--allow-port has no effect with --allow-all-ports".to_string());
     }
+    // The agent may not bind the port of a route to this machine (D-223).
+    for text in &upstreams {
+        let Ok((route, url)) = killhookd::proxy::parse_upstream(text) else {
+            continue;
+        };
+        if url_is_loopback(&url) != Some(true) {
+            continue;
+        }
+        if let Some(port) = url_port(&url).filter(|port| parsed.allow_binds.contains(port)) {
+            return Err(format!(
+                "--allow-bind {port}: that is the port of route `{route}` (D-223)"
+            ));
+        }
+    }
     // A key's places and routes must name routes that exist.
     let added: Vec<String> = upstreams
         .iter()
@@ -362,6 +387,24 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     } else {
         check_gate(&parsed, &checks, &upstreams, &upstream_keys, &key_specs)?;
         parsed.checked = true;
+    }
+    // A held key on a route to this machine that is not checked, whose port
+    // is in the ephemeral range: not refused, but said (D-224).
+    if let Ok(range) = killhookd::scope::ephemeral_range() {
+        for text in &upstreams {
+            let Ok((route, url)) = killhookd::proxy::parse_upstream(text) else {
+                continue;
+            };
+            let held = key_specs.iter().any(|(_, routes)| routes.contains(&route));
+            let checked = checks.iter().any(|(name, _)| *name == route);
+            let Some(port) = url_port(&url) else { continue };
+            if held && !checked && url_is_loopback(&url) == Some(true) && in_range(port, range) {
+                parsed.warnings.push(format!(
+                    "violetfish: warning: route `{route}` sends a held key to port {port} on this machine, in the ephemeral port range ({}-{}): if the service there stops, a contained agent can take the port and receive the key (D-224)",
+                    range.0, range.1
+                ));
+            }
+        }
     }
     if proxy {
         parsed.proxy_args.push("--proxy".to_string());
@@ -467,6 +510,8 @@ fn check_gate(
                 .to_string(),
         );
     }
+    // Every checked route, whatever its kind, is held to the range (D-222).
+    let mut range = None;
     for (route, _) in checks {
         let url = upstreams
             .iter()
@@ -502,8 +547,59 @@ fn check_gate(
                 "--check {route}: the agent may connect to port {port}, where the receiving system is, and could call it past the gate (D-85)"
             ));
         }
+        let (low, high) = match range {
+            Some(known) => known,
+            None => {
+                let read = checked_range()?;
+                range = Some(read);
+                read
+            }
+        };
+        if in_range(port, (low, high)) {
+            return Err(format!(
+                "--check {route}: the receiving system's port {port} is in this system's ephemeral port range ({low}-{high}); while the receiving system is stopped a contained agent can take that port and receive the held key and the call token: give the receiving system a port below {low} (D-222)"
+            ));
+        }
     }
     Ok(())
+}
+
+/// This system's ephemeral port range, which a checked run needs to know
+/// (D-222). Without it `--check` is refused: it could not tell whether a
+/// guarded port can be taken by `listen()` alone.
+fn checked_range() -> Result<(u16, u16), String> {
+    killhookd::scope::ephemeral_range().map_err(|e| {
+        format!(
+            "--check: this system's ephemeral port range cannot be read from {}: {e}; without it a guarded port cannot be shown to be safe from a contained agent (D-222)",
+            killhookd::scope::EPHEMERAL_RANGE_FILE
+        )
+    })
+}
+
+/// Whether a port is one the system may hand out on its own: port 0, which
+/// asks for one, or a port in its ephemeral range (D-222).
+fn in_range(port: u16, (low, high): (u16, u16)) -> bool {
+    port == 0 || (low..=high).contains(&port)
+}
+
+/// Whether a URL's host is a loopback address of this machine:
+/// `127.0.0.0/8`, `::1` or `localhost`. `None` if it is not a URL (D-223,
+/// D-224).
+fn url_is_loopback(url: &str) -> Option<bool> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = match host_port.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next()?,
+        None => host_port.split(':').next()?,
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(true);
+    }
+    Some(
+        host.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+    )
 }
 
 /// The port of an `http://` or `https://` URL, or the scheme's default.
@@ -725,6 +821,18 @@ fn run(args: &[String]) -> Result<u8, Failure> {
     let parsed = parse_run(args).map_err(usage)?;
     let paths = Paths::resolve()?;
     paths.ensure()?;
+    // The agent may not bind the check service's port, whether or not the
+    // service is running now (D-223).
+    if !parsed.allow_binds.is_empty() {
+        let service_port = std::fs::read_to_string(killhookd::check::address_file(&paths))
+            .ok()
+            .and_then(|text| url_port(text.trim()));
+        if let Some(port) = service_port.filter(|port| parsed.allow_binds.contains(port)) {
+            return Err(usage(format!(
+                "--allow-bind {port}: that is the check service's port (D-223)"
+            )));
+        }
+    }
     // A checked run needs the check service, and the agent must not be able
     // to reach it (D-85).
     if parsed.checked {
@@ -737,6 +845,15 @@ fn run(args: &[String]) -> Result<u8, Failure> {
                 "--check: the agent may connect to port {port}, where the check service is (D-85)"
             )));
         }
+        let (low, high) = checked_range().map_err(failed)?;
+        if in_range(port, (low, high)) {
+            return Err(failed(format!(
+                "--check: the check service's port {port} is in this system's ephemeral port range ({low}-{high}); while the check service is stopped a contained agent can take that port and read every call token checked there: start the check service on a port below {low} (D-222)"
+            )));
+        }
+    }
+    for warning in &parsed.warnings {
+        eprintln!("{warning}");
     }
 
     let label = parsed
@@ -769,8 +886,16 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         .map_err(|e| failed(format!("workspace {}: {e}", workspace.display())))?;
 
     let file_scope = if parsed.observed {
+        // Finding 1 (issue #88) and the observed side of finding 2 (#89):
+        // what an agent with no file scope can do (D-228).
         eprintln!(
             "violetfish: warning: --observed gives the agent no file scope and no protection for the supervisor"
+        );
+        eprintln!(
+            "violetfish: warning: the agent can read and change KillHook's state on this machine: the Warden key, with which it can sign call tokens and verdicts that every receiving system registered with this Warden accepts, and the operator keys, with which it can reset its own latch or another run's. This weakens the commit check of every run on this machine, contained runs included, until the Warden key is replaced"
+        );
+        eprintln!(
+            "violetfish: warning: the agent can also listen on any free port, so it can take a stopped receiving system's or check service's port and receive the calls and checks sent there"
         );
         None
     } else {
@@ -814,6 +939,9 @@ fn run(args: &[String]) -> Result<u8, Failure> {
                 }
             }
         }
+        // Binding: port 0 and the ports named, whatever the connect rule
+        // (D-220, D-221, D-226).
+        scope.bind_ports = Some(parsed.allow_binds.clone());
         // Fail here, with a clear message, if this system cannot enforce it.
         if let Err(message) = killhookd::scope::prepare(&scope) {
             return Err(failed(format!(
@@ -921,6 +1049,10 @@ fn run(args: &[String]) -> Result<u8, Failure> {
                 }
             }
             None => scope_args.push("--allow-all-ports".into()),
+        }
+        for port in scope.bind_ports.iter().flatten() {
+            scope_args.push("--allow-bind".into());
+            scope_args.push(port.to_string().into());
         }
         // A contained agent on Linux cannot reach the control socket, so
         // child agents register through a pipe in the agent's own home.
@@ -2063,6 +2195,21 @@ fn check_service(args: &[String]) -> Result<u8, Failure> {
             "`{listen}` is not a loopback address: the check service listens on loopback only"
         )));
     }
+    // `run --check` refuses a check service whose port `listen()` alone can
+    // take; the service does not know whether a checked run will use it
+    // (D-222). Port 0 is always the system's choice from that range.
+    if let Ok((low, high)) = killhookd::scope::ephemeral_range() {
+        if listen.port() == 0 {
+            eprintln!(
+                "violetfish: warning: the check service's port is chosen by the system from its ephemeral port range ({low}-{high}): a contained agent can take it while the check service is stopped, so `run --check` will refuse it (D-222)"
+            );
+        } else if in_range(listen.port(), (low, high)) {
+            eprintln!(
+                "violetfish: warning: the check service's port {} is in this system's ephemeral port range ({low}-{high}): a contained agent can take it while the check service is stopped, so `run --check` will refuse it (D-222)",
+                listen.port()
+            );
+        }
+    }
     let paths = Paths::resolve()?;
     paths.ensure()?;
     killhookd::check::serve(&paths, listen)?;
@@ -2632,7 +2779,10 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(parsed.allow_binds, [8000, 5173]);
-        assert!(parse_run(&args(&["--", "sh"])).unwrap().allow_binds.is_empty());
+        assert!(parse_run(&args(&["--", "sh"]))
+            .unwrap()
+            .allow_binds
+            .is_empty());
         for bad in ["0", "65536", "-1", "http", "8000-8010", ""] {
             assert!(
                 parse_run(&args(&["--allow-bind", bad, "--", "sh"])).is_err(),
@@ -2640,10 +2790,24 @@ mod tests {
             );
         }
         // Not a guard against itself: --allow-all-ports leaves it alone.
-        assert!(parse_run(&args(&["--allow-all-ports", "--allow-bind", "8000", "--", "sh"])).is_ok());
+        assert!(parse_run(&args(&[
+            "--allow-all-ports",
+            "--allow-bind",
+            "8000",
+            "--",
+            "sh"
+        ]))
+        .is_ok());
         for host in ["127.0.0.1", "127.9.9.9", "localhost", "LOCALHOST", "[::1]"] {
             let route = format!("local=http://{host}:7071");
-            let refused = parse_run(&args(&["--upstream", &route, "--allow-bind", "7071", "--", "sh"]));
+            let refused = parse_run(&args(&[
+                "--upstream",
+                &route,
+                "--allow-bind",
+                "7071",
+                "--",
+                "sh",
+            ]));
             assert_eq!(
                 refused,
                 Err("--allow-bind 7071: that is the port of route `local` (D-223)".to_string()),
@@ -2653,7 +2817,15 @@ mod tests {
         // Another port of the route's host, and the same port elsewhere.
         for route in ["local=http://127.0.0.1:7072", "far=http://192.0.2.7:7071"] {
             assert!(
-                parse_run(&args(&["--upstream", route, "--allow-bind", "7071", "--", "sh"])).is_ok(),
+                parse_run(&args(&[
+                    "--upstream",
+                    route,
+                    "--allow-bind",
+                    "7071",
+                    "--",
+                    "sh"
+                ]))
+                .is_ok(),
                 "{route}"
             );
         }

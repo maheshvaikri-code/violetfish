@@ -2270,6 +2270,16 @@ pub fn parse_port(value: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("--allow-port needs a port from 1 to 65535, not `{value}`"))
 }
 
+/// A TCP port a contained agent may bind besides port 0: 1 to 65535
+/// (D-221).
+pub fn parse_bind_port(value: &str) -> Result<u16, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| format!("--allow-bind needs a port from 1 to 65535, not `{value}`"))
+}
+
 /// Parses the arguments of `killhookd supervise`.
 pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut name = None;
@@ -2283,6 +2293,7 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut allow_unix_sockets = false;
     let mut allow_all_ports = false;
     let mut tcp_ports: Vec<u16> = Vec::new();
+    let mut bind_ports: Vec<u16> = Vec::new();
     // Each held key's variable, with the routes it may go to (D-141).
     let mut key_env: Vec<(String, Vec<String>)> = Vec::new();
     let mut register_dir: Option<PathBuf> = None;
@@ -2342,6 +2353,7 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
                 .push(PathBuf::from(value)),
             "--register-dir" => register_dir = Some(PathBuf::from(value)),
             "--allow-port" => tcp_ports.push(parse_port(&value)?),
+            "--allow-bind" => bind_ports.push(parse_bind_port(&value)?),
             "--key-env" => key_env.push(proxy::parse_key_env(&value)?),
             "--upstream-key" => proxy
                 .get_or_insert_with(proxy::Config::default)
@@ -2460,6 +2472,9 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
             scope.allow_unix_sockets = allow_unix_sockets;
             // Only the ports named; none at all if none are.
             scope.tcp_ports = (!allow_all_ports).then_some(tcp_ports);
+            // Binding is always restricted, whatever the connect rule:
+            // port 0 and the ports named (D-220, D-221, D-226).
+            scope.bind_ports = Some(bind_ports);
             scope
         }),
         proxy,
