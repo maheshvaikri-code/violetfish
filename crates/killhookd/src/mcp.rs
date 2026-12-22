@@ -70,37 +70,283 @@ pub struct Refused {
     pub id: Option<Vec<u8>>,
 }
 
+/// The requests that pass without a token: the client requests of MCP
+/// 2026-07-28 other than `tools/call` (D-192, Q3).
+const PASSED: [&str; 9] = [
+    "server/discover",
+    "tools/list",
+    "prompts/list",
+    "prompts/get",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+    "completion/complete",
+    "subscriptions/listen",
+];
+
+/// Where a request names the MCP revision it speaks, in its `_meta`.
+const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+/// Where a request declares the client's capabilities, in its `_meta`.
+const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+/// The Tasks extension, refused until it is designed (D-192, Q8).
+const TASKS_EXTENSION: &str = "io.modelcontextprotocol/tasks";
+
 /// Classes one request on an MCP route (D-192).
 pub fn classify(
     http_method: &str,
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<Message, Refused> {
-    let _ = (http_method, headers, body);
-    todo!("D-192")
+    let refuse = |message: String, id: Option<&[u8]>| Refused {
+        message,
+        id: id.map(<[u8]>::to_vec),
+    };
+    if http_method != "POST" {
+        return Err(refuse(
+            format!("an MCP endpoint takes POST only, not {http_method} (D-192)"),
+            None,
+        ));
+    }
+    let text = std::str::from_utf8(body).map_err(|_| {
+        refuse(
+            "the body is not UTF-8, so it is not an MCP request (D-192)".to_string(),
+            None,
+        )
+    })?;
+    let root = Scanner::new(text).document().map_err(|e| {
+        refuse(
+            format!(
+                "the body is not one JSON object as MCP {PROTOCOL_VERSION} sends it: {e} (D-192)"
+            ),
+            None,
+        )
+    })?;
+    let members = match &root.node {
+        Node::Object { members, .. } => members,
+        Node::Array => {
+            return Err(refuse(
+                format!("a batch (a JSON array) is not MCP {PROTOCOL_VERSION}: send one request at a time (D-192)"),
+                None,
+            ))
+        }
+        _ => {
+            return Err(refuse(
+                "the body is not a JSON object, so it is not an MCP request (D-192)".to_string(),
+                None,
+            ))
+        }
+    };
+    let get = |key: &str| members.iter().find(|m| m.key == key);
+    // The id, when it is one MCP allows: a string or an integer.
+    let id = get("id").and_then(|m| match m.value.node {
+        Node::Str(_) | Node::Number { integer: true } => Some(&body[m.value.start..m.value.end]),
+        _ => None,
+    });
+    if get("result").is_some() || get("error").is_some() {
+        return Err(refuse(
+            "this is a JSON-RPC response, and an MCP client must not send one (D-192)".to_string(),
+            id,
+        ));
+    }
+    if !get("jsonrpc").is_some_and(|m| matches!(&m.value.node, Node::Str(v) if v == "2.0")) {
+        return Err(refuse(
+            "this is not a JSON-RPC 2.0 request: `jsonrpc` must be \"2.0\" (D-192)".to_string(),
+            id,
+        ));
+    }
+    let method = match get("method").map(|m| &m.value.node) {
+        Some(Node::Str(method)) => method.clone(),
+        _ => return Err(refuse("the request has no method (D-192)".to_string(), id)),
+    };
+    if get("id").is_none() {
+        return Err(refuse(
+            format!("`{method}` is a notification, and MCP {PROTOCOL_VERSION} defines none from client to server over HTTP (D-192)"),
+            None,
+        ));
+    }
+    let Some(id) = id else {
+        return Err(refuse(
+            "the request's id must be a string or an integer (D-192)".to_string(),
+            None,
+        ));
+    };
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    if let Some(named) = header("mcp-method") {
+        if named != method {
+            return Err(refuse(
+                format!("the Mcp-Method header names `{named}`, but the body's method is `{method}` (D-192)"),
+                Some(id),
+            ));
+        }
+    }
+    let params = match get("params") {
+        None => None,
+        Some(Member {
+            value:
+                Value {
+                    node: Node::Object { open, members },
+                    ..
+                },
+            ..
+        }) => Some((*open, members)),
+        Some(_) => {
+            return Err(refuse(
+                "the request's params must be an object (D-192)".to_string(),
+                Some(id),
+            ))
+        }
+    };
+    let meta = match params.and_then(|(_, members)| members.iter().find(|m| m.key == "_meta")) {
+        None => None,
+        Some(Member {
+            value:
+                Value {
+                    node: Node::Object { open, members },
+                    ..
+                },
+            ..
+        }) => Some((*open, members)),
+        Some(_) => {
+            return Err(refuse(
+                "the request's params._meta must be an object (D-192)".to_string(),
+                Some(id),
+            ))
+        }
+    };
+    let in_meta = |key: &str| meta.and_then(|(_, members)| members.iter().find(|m| m.key == key));
+    if in_meta(TOKEN_KEY).is_some() {
+        return Err(refuse(
+            format!("the request already carries `{TOKEN_KEY}` in params._meta; only the gate puts a call token there (D-193)"),
+            Some(id),
+        ));
+    }
+    let in_body = match in_meta(VERSION_KEY).map(|m| &m.value.node) {
+        None => None,
+        Some(Node::Str(version)) => Some(version.as_str()),
+        Some(_) => {
+            return Err(refuse(
+                format!("`{VERSION_KEY}` in params._meta must be a string (D-192)"),
+                Some(id),
+            ))
+        }
+    };
+    let named = [header("mcp-protocol-version"), in_body];
+    for version in named.iter().flatten() {
+        if *version != PROTOCOL_VERSION {
+            return Err(refuse(
+                format!(
+                    "MCP revision {version} is not accepted here: only {PROTOCOL_VERSION} (D-192)"
+                ),
+                Some(id),
+            ));
+        }
+    }
+    if named.iter().all(Option::is_none) {
+        return Err(refuse(
+            format!("the request names no MCP revision, in the MCP-Protocol-Version header or in params._meta; only {PROTOCOL_VERSION} is accepted (D-192)"),
+            Some(id),
+        ));
+    }
+    if method != "tools/call" {
+        if PASSED.contains(&method.as_str()) {
+            return Ok(Message {
+                kind: Kind::Pass,
+                method,
+                id: id.to_vec(),
+                splice: None,
+            });
+        }
+        return Err(refuse(
+            format!("`{method}` is not on the gate's allow-list of MCP requests (D-192)"),
+            Some(id),
+        ));
+    }
+    let Some((params_open, params_members)) = params else {
+        return Err(refuse(
+            "a tools/call needs params (D-193)".to_string(),
+            Some(id),
+        ));
+    };
+    if in_meta(CAPABILITIES_KEY).is_some_and(|m| m.value.names(TASKS_EXTENSION)) {
+        return Err(refuse(
+            format!("the call declares the tasks extension ({TASKS_EXTENSION}), which the gate does not release (D-192)"),
+            Some(id),
+        ));
+    }
+    let splice = match meta {
+        Some((open, members)) => Splice {
+            at: open + 1,
+            make_meta: false,
+            comma: !members.is_empty(),
+        },
+        None => Splice {
+            at: params_open + 1,
+            make_meta: true,
+            comma: !params_members.is_empty(),
+        },
+    };
+    Ok(Message {
+        kind: Kind::Call,
+        method,
+        id: id.to_vec(),
+        splice: Some(splice),
+    })
 }
 
 impl Message {
     /// The body as it is forwarded, with the token's value empty, and the
-    /// offset at which the token's value goes (D-193, D-194).
+    /// offset at which the token's value goes (D-193, D-194). A request that
+    /// is not a call gets no token: its body is returned as it is, with its
+    /// length as the offset.
     pub fn with_empty_token(&self, body: &[u8]) -> (Vec<u8>, usize) {
-        let _ = body;
-        todo!("D-193")
+        let Some(splice) = self.splice else {
+            return (body.to_vec(), body.len());
+        };
+        let mut out = Vec::with_capacity(body.len() + TOKEN_KEY.len() + 16);
+        out.extend_from_slice(&body[..splice.at]);
+        if splice.make_meta {
+            out.extend_from_slice(b"\"_meta\":{");
+        }
+        out.push(b'"');
+        out.extend_from_slice(TOKEN_KEY.as_bytes());
+        out.extend_from_slice(b"\":\"");
+        let at = out.len();
+        out.push(b'"');
+        if splice.make_meta {
+            out.push(b'}');
+        }
+        if splice.comma {
+            out.push(b',');
+        }
+        out.extend_from_slice(&body[splice.at..]);
+        (out, at)
     }
 }
 
 /// `forwarded` with `token` written at `at`, between the two quotes that
 /// `with_empty_token` left empty.
 pub fn put_token(forwarded: &[u8], at: usize, token: &str) -> Vec<u8> {
-    let _ = (forwarded, at, token);
-    todo!("D-193")
+    let at = at.min(forwarded.len());
+    let mut out = Vec::with_capacity(forwarded.len() + token.len());
+    out.extend_from_slice(&forwarded[..at]);
+    out.extend_from_slice(token.as_bytes());
+    out.extend_from_slice(&forwarded[at..]);
+    out
 }
 
 /// The body of a refusal on an MCP route: a JSON-RPC error with the
 /// request's `id`, or `null` when it could not be read (D-199).
 pub fn refusal_body(id: Option<&[u8]>, message: &str) -> String {
-    let _ = (id, message);
-    todo!("D-199")
+    let id = id.map_or(std::borrow::Cow::Borrowed("null"), String::from_utf8_lossy);
+    let message = serde_json::Value::String(format!("KillHook: {message}"));
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{REFUSAL_CODE},"message":{message}}}}}"#
+    )
 }
 
 /// Watches a response, chunk by chunk, for a call's token (D-195). It holds
@@ -124,8 +370,27 @@ impl TokenCut {
     /// go on to the agent now. Once the token is found it returns the bytes
     /// before it, and nothing from then on.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
-        let _ = (chunk, &self.token, &self.held);
-        todo!("D-195")
+        if self.found {
+            return Vec::new();
+        }
+        self.held.extend_from_slice(chunk);
+        if self.token.is_empty() {
+            return std::mem::take(&mut self.held);
+        }
+        if let Some(at) = find(&self.held, &self.token) {
+            self.found = true;
+            let before = self.held[..at].to_vec();
+            self.held.clear();
+            return before;
+        }
+        // Keep the longest end of what is held that could begin the token.
+        let longest = (self.token.len() - 1).min(self.held.len());
+        let keep = (1..=longest)
+            .rev()
+            .find(|&k| self.held.ends_with(&self.token[..k]))
+            .unwrap_or(0);
+        let send = self.held.len() - keep;
+        self.held.drain(..send).collect()
     }
 
     /// Whether the token has been found.
@@ -136,7 +401,338 @@ impl TokenCut {
     /// At the end of the response: the bytes still held back, none of which
     /// is the token.
     pub fn finish(self) -> Vec<u8> {
-        todo!("D-195")
+        if self.found {
+            Vec::new()
+        } else {
+            self.held
+        }
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// How deep a body may nest before the gate refuses to read it: serde_json's
+/// own limit.
+const MAX_DEPTH: usize = 128;
+
+/// One JSON value of the body, with where it lies.
+struct Value {
+    node: Node,
+    start: usize,
+    end: usize,
+}
+
+enum Node {
+    /// `open` is the byte offset of the opening brace.
+    Object {
+        open: usize,
+        members: Vec<Member>,
+    },
+    Array,
+    /// The string as decoded.
+    Str(String),
+    Number {
+        integer: bool,
+    },
+    Literal,
+}
+
+struct Member {
+    /// The name as decoded, escapes undone.
+    key: String,
+    value: Value,
+}
+
+impl Value {
+    /// Whether an object at any depth of this value has a member `key`.
+    fn names(&self, key: &str) -> bool {
+        match &self.node {
+            Node::Object { members, .. } => {
+                members.iter().any(|m| m.key == key || m.value.names(key))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A strict reader of one JSON text (RFC 8259) that keeps byte offsets and
+/// refuses a member name given twice in one object.
+struct Scanner<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    at: usize,
+    depth: usize,
+}
+
+type Scan<T> = Result<T, String>;
+
+impl<'a> Scanner<'a> {
+    fn new(text: &'a str) -> Scanner<'a> {
+        Scanner {
+            text,
+            bytes: text.as_bytes(),
+            at: 0,
+            depth: 0,
+        }
+    }
+
+    fn document(mut self) -> Scan<Value> {
+        self.space();
+        let value = self.value()?;
+        self.space();
+        if self.at != self.bytes.len() {
+            return Err(format!("more follows the JSON value, at byte {}", self.at));
+        }
+        Ok(value)
+    }
+
+    fn space(&mut self) {
+        while matches!(self.bytes.get(self.at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+
+    fn expect(&mut self, byte: u8) -> Scan<()> {
+        if self.bytes.get(self.at) == Some(&byte) {
+            self.at += 1;
+            Ok(())
+        } else {
+            Err(format!("expected `{}` at byte {}", byte as char, self.at))
+        }
+    }
+
+    fn value(&mut self) -> Scan<Value> {
+        let start = self.at;
+        let node = match self.bytes.get(self.at) {
+            Some(b'{') => self.object()?,
+            Some(b'[') => self.array()?,
+            Some(b'"') => Node::Str(self.string()?),
+            Some(b'-' | b'0'..=b'9') => self.number()?,
+            Some(_) => self.literal()?,
+            None => return Err("the body ends before a value".to_string()),
+        };
+        Ok(Value {
+            node,
+            start,
+            end: self.at,
+        })
+    }
+
+    fn deeper(&mut self) -> Scan<()> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(format!("nested more than {MAX_DEPTH} deep"));
+        }
+        Ok(())
+    }
+
+    fn object(&mut self) -> Scan<Node> {
+        let open = self.at;
+        self.deeper()?;
+        self.at += 1;
+        let mut members: Vec<Member> = Vec::new();
+        self.space();
+        if self.bytes.get(self.at) == Some(&b'}') {
+            self.at += 1;
+            self.depth -= 1;
+            return Ok(Node::Object { open, members });
+        }
+        loop {
+            self.space();
+            if self.bytes.get(self.at) != Some(&b'"') {
+                return Err(format!("expected a member name at byte {}", self.at));
+            }
+            let key = self.string()?;
+            self.space();
+            self.expect(b':')?;
+            self.space();
+            let value = self.value()?;
+            if members.iter().any(|m| m.key == key) {
+                return Err(
+                    "a member name is given twice in one object, so two readers could disagree on it"
+                        .to_string(),
+                );
+            }
+            members.push(Member { key, value });
+            self.space();
+            match self.bytes.get(self.at) {
+                Some(b',') => self.at += 1,
+                Some(b'}') => {
+                    self.at += 1;
+                    break;
+                }
+                _ => return Err(format!("expected `,` or `}}` at byte {}", self.at)),
+            }
+        }
+        self.depth -= 1;
+        Ok(Node::Object { open, members })
+    }
+
+    fn array(&mut self) -> Scan<Node> {
+        self.deeper()?;
+        self.at += 1;
+        self.space();
+        if self.bytes.get(self.at) == Some(&b']') {
+            self.at += 1;
+            self.depth -= 1;
+            return Ok(Node::Array);
+        }
+        loop {
+            self.space();
+            self.value()?;
+            self.space();
+            match self.bytes.get(self.at) {
+                Some(b',') => self.at += 1,
+                Some(b']') => {
+                    self.at += 1;
+                    break;
+                }
+                _ => return Err(format!("expected `,` or `]` at byte {}", self.at)),
+            }
+        }
+        self.depth -= 1;
+        Ok(Node::Array)
+    }
+
+    fn string(&mut self) -> Scan<String> {
+        self.at += 1;
+        let mut out = String::new();
+        loop {
+            let Some(&byte) = self.bytes.get(self.at) else {
+                return Err("a string is not closed".to_string());
+            };
+            match byte {
+                b'"' => {
+                    self.at += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.at += 1;
+                    let escaped =
+                        match self.bytes.get(self.at) {
+                            Some(b'"') => '"',
+                            Some(b'\\') => '\\',
+                            Some(b'/') => '/',
+                            Some(b'b') => '\u{8}',
+                            Some(b'f') => '\u{c}',
+                            Some(b'n') => '\n',
+                            Some(b'r') => '\r',
+                            Some(b't') => '\t',
+                            Some(b'u') => {
+                                self.at += 1;
+                                let high = self.hex4()?;
+                                let code = if (0xD800..0xDC00).contains(&high) {
+                                    if self.bytes.get(self.at..self.at + 2) != Some(b"\\u") {
+                                        return Err("a lone surrogate in a string".to_string());
+                                    }
+                                    self.at += 2;
+                                    let low = self.hex4()?;
+                                    if !(0xDC00..0xE000).contains(&low) {
+                                        return Err("a lone surrogate in a string".to_string());
+                                    }
+                                    0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
+                                } else if (0xDC00..0xE000).contains(&high) {
+                                    return Err("a lone surrogate in a string".to_string());
+                                } else {
+                                    high
+                                };
+                                out.push(char::from_u32(code).ok_or_else(|| {
+                                    "an escape that is not a character".to_string()
+                                })?);
+                                continue;
+                            }
+                            _ => return Err(format!("a bad escape at byte {}", self.at)),
+                        };
+                    out.push(escaped);
+                    self.at += 1;
+                }
+                0x00..=0x1f => {
+                    return Err(format!(
+                        "a control character in a string at byte {}",
+                        self.at
+                    ))
+                }
+                _ => {
+                    // The text is UTF-8, and this is the start of a character.
+                    let Some(c) = self
+                        .text
+                        .get(self.at..)
+                        .and_then(|rest| rest.chars().next())
+                    else {
+                        return Err(format!("a broken character at byte {}", self.at));
+                    };
+                    out.push(c);
+                    self.at += c.len_utf8();
+                }
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Scan<u32> {
+        let digits = self
+            .text
+            .get(self.at..self.at + 4)
+            .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| format!("a bad \\u escape at byte {}", self.at))?;
+        self.at += 4;
+        u32::from_str_radix(digits, 16).map_err(|e| e.to_string())
+    }
+
+    fn digits(&mut self) -> usize {
+        let start = self.at;
+        while matches!(self.bytes.get(self.at), Some(b'0'..=b'9')) {
+            self.at += 1;
+        }
+        self.at - start
+    }
+
+    fn number(&mut self) -> Scan<Node> {
+        let bad = |at: usize| format!("a bad number at byte {at}");
+        let start = self.at;
+        if self.bytes.get(self.at) == Some(&b'-') {
+            self.at += 1;
+        }
+        match self.bytes.get(self.at) {
+            Some(b'0') => self.at += 1,
+            Some(b'1'..=b'9') => {
+                self.digits();
+            }
+            _ => return Err(bad(start)),
+        }
+        let mut integer = true;
+        if self.bytes.get(self.at) == Some(&b'.') {
+            self.at += 1;
+            integer = false;
+            if self.digits() == 0 {
+                return Err(bad(start));
+            }
+        }
+        if matches!(self.bytes.get(self.at), Some(b'e' | b'E')) {
+            self.at += 1;
+            integer = false;
+            if matches!(self.bytes.get(self.at), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            if self.digits() == 0 {
+                return Err(bad(start));
+            }
+        }
+        Ok(Node::Number { integer })
+    }
+
+    fn literal(&mut self) -> Scan<Node> {
+        for word in ["true", "false", "null"] {
+            if self.bytes[self.at..].starts_with(word.as_bytes()) {
+                self.at += word.len();
+                return Ok(Node::Literal);
+            }
+        }
+        Err(format!("not a JSON value at byte {}", self.at))
     }
 }
 
@@ -265,7 +861,9 @@ mod tests {
             refused(body.as_bytes());
         }
         // Not UTF-8.
-        refused(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"x\":\"\xff\"}}");
+        refused(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"x\":\"\xff\"}}",
+        );
         // Too deep to read safely.
         let deep = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{"x":{}1{}}}}}"#,
@@ -368,7 +966,11 @@ mod tests {
         let empty = String::from_utf8(empty).unwrap();
         assert_eq!(
             empty,
-            body.replacen(r#""_meta":{"#, &format!(r#""_meta":{{"{TOKEN_KEY}":"","#), 1)
+            body.replacen(
+                r#""_meta":{"#,
+                &format!(r#""_meta":{{"{TOKEN_KEY}":"","#),
+                1
+            )
         );
         assert_eq!(&empty[at - 1..=at], "\"\"");
         // An empty _meta, and whitespace the agent put there.
@@ -377,7 +979,7 @@ mod tests {
             forwarded(&body, "T"),
             request(
                 "tools/call",
-                &format!(r#"{{ "name" : "a" , "_meta" : {{"{TOKEN_KEY}":"T"}} }}"#)
+                &format!(r#"{{ "name" : "a" , "_meta" : {{"{TOKEN_KEY}":"T" }} }}"#)
             )
         );
         let body = request("tools/call", "{\"name\":\"a\",\"_meta\":\n{ \"k\" : 1 }}");
@@ -408,7 +1010,10 @@ mod tests {
         let body = request("tools/call", "{}");
         assert_eq!(
             forwarded(&body, "T"),
-            request("tools/call", &format!(r#"{{"_meta":{{"{TOKEN_KEY}":"T"}}}}"#))
+            request(
+                "tools/call",
+                &format!(r#"{{"_meta":{{"{TOKEN_KEY}":"T"}}}}"#)
+            )
         );
     }
 
@@ -422,15 +1027,15 @@ mod tests {
             r#"{"dev.killhook\/call-token":"forged"}"#.to_string(),
             r#"{"dev.killhook/call-token":"forged"}"#.to_string(),
         ] {
-            let body = request(
-                "tools/call",
-                &format!(r#"{{"name":"a","_meta":{meta}}}"#),
-            );
+            let body = request("tools/call", &format!(r#"{{"name":"a","_meta":{meta}}}"#));
             let refusal = refused(body.as_bytes());
             assert!(refusal.message.contains(TOKEN_KEY), "{meta}: {refusal:?}");
         }
         // On any request, not only a call.
-        let body = request("tools/list", &format!(r#"{{"_meta":{{"{TOKEN_KEY}":"x"}}}}"#));
+        let body = request(
+            "tools/list",
+            &format!(r#"{{"_meta":{{"{TOKEN_KEY}":"x"}}}}"#),
+        );
         refused(body.as_bytes());
     }
 
@@ -444,7 +1049,10 @@ mod tests {
         let sent = forwarded(&body, "T");
         assert!(sent.contains(r#""n":123456789012345678901234567890,"f":1.0e+2,"s":"é\n""#));
         let big_id = r#"{"jsonrpc":"2.0","id":123456789012345678901234567890,"method":"tools/call","params":{"name":"a"}}"#;
-        assert_eq!(classed(big_id).unwrap().id, b"123456789012345678901234567890");
+        assert_eq!(
+            classed(big_id).unwrap().id,
+            b"123456789012345678901234567890"
+        );
     }
 
     /// D-199: a refusal on an MCP route is a JSON-RPC error with the
@@ -464,7 +1072,10 @@ mod tests {
         assert!(body["id"].is_null());
         // A large id keeps its form.
         let text = refusal_body(Some(b"123456789012345678901234567890"), "x");
-        assert!(text.contains(r#""id":123456789012345678901234567890"#), "{text}");
+        assert!(
+            text.contains(r#""id":123456789012345678901234567890"#),
+            "{text}"
+        );
     }
 
     const TOKEN: &str = "eyJhbGciOiJFZERTQSJ9.eyJpZCI6ImMtMSJ9.U2lnbmF0dXJl";
@@ -511,7 +1122,11 @@ mod tests {
     /// ends with what could begin the token.
     #[test]
     fn a_response_without_the_token_passes_whole() {
-        let body = format!("data: {{\"x\":\"{}\"}}\n\ndata: end {}\n\n", &TOKEN[..20], &TOKEN[..TOKEN.len() - 1]);
+        let body = format!(
+            "data: {{\"x\":\"{}\"}}\n\ndata: end {}\n\n",
+            &TOKEN[..20],
+            &TOKEN[..TOKEN.len() - 1]
+        );
         for size in [1, 2, 7, 20, body.len()] {
             let chunks: Vec<&[u8]> = body.as_bytes().chunks(size).collect();
             let (out, found) = cut(&chunks);

@@ -196,7 +196,10 @@ fn mcp_is_refused_before_the_agent_starts_where_the_check_could_not_hold() {
         );
     }
     // D-191: --mcp without --check on the same route.
-    refused(&with(&["--mcp", "tools"]), "--mcp tools needs --check tools");
+    refused(
+        &with(&["--mcp", "tools"]),
+        "--mcp tools needs --check tools",
+    );
     refused(
         &with(&["--mcp", "other", "--check", "tools=final"]),
         "--mcp other needs --check other",
@@ -230,7 +233,14 @@ fn mcp_is_refused_before_the_agent_starts_where_the_check_could_not_hold() {
         "--observed",
     );
     refused(
-        &["--upstream", &upstream, "--check", "tools=final", "--mcp", "tools"],
+        &[
+            "--upstream",
+            &upstream,
+            "--check",
+            "tools=final",
+            "--mcp",
+            "tools",
+        ],
         "--key-env",
     );
     // D-85: the agent must not reach the server or the check service.
@@ -241,7 +251,13 @@ fn mcp_is_refused_before_the_agent_starts_where_the_check_could_not_hold() {
     options.push(&service_port);
     refused(&options, &service_port);
     refused(
-        &with(&["--check", "tools=final", "--mcp", "tools", "--allow-all-ports"]),
+        &with(&[
+            "--check",
+            "tools=final",
+            "--mcp",
+            "tools",
+            "--allow-all-ports",
+        ]),
         "--allow-all-ports",
     );
     for port in ["80", "443", "53"] {
@@ -262,7 +278,14 @@ fn mcp_is_refused_before_the_agent_starts_where_the_check_could_not_hold() {
     }
     // D-76: never on a provider's route.
     refused(
-        &["--key-env", "MCP_KEY@anthropic", "--check", "anthropic=final", "--mcp", "anthropic"],
+        &[
+            "--key-env",
+            "MCP_KEY@anthropic",
+            "--check",
+            "anthropic=final",
+            "--mcp",
+            "anthropic",
+        ],
         "anthropic",
     );
 }
