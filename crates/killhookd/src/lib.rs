@@ -14,6 +14,7 @@ pub mod check;
 pub mod client;
 pub mod decoy;
 pub mod latch;
+pub mod mcp;
 pub mod names;
 pub mod paths;
 pub mod procs;
