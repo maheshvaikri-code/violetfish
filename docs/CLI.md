@@ -280,7 +280,7 @@ A port in this system's ephemeral range, port 0 included, is not refused, but `r
 
 ```text
 violetfish: warning: the check service's port 41207 is in this system's ephemeral port range (32768-60999): a contained agent can take it while the check service is stopped, so `run --check` will refuse it (D-222)
-violetfish: warning: the check service's port is chosen by the system from its ephemeral port range (32768-60999): a contained agent can take it while the check service is stopped, so `run --check` will refuse it (D-222)
+violetfish: warning: the check service's port will be chosen by the system from its ephemeral port range (32768-60999); run --check will refuse it: give --listen a port below 32768 (D-222)
 ```
 
 The second is for port 0. Start it on a port below the range, such as `127.0.0.1:7070`.
