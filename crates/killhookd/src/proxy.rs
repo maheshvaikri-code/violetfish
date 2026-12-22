@@ -1549,10 +1549,23 @@ const HOP_BY_HOP: [&str; 9] = [
 /// A refusal on an MCP route: a JSON-RPC error with the request's id, or
 /// `null` when it is not known, code -31001, HTTP 403 (D-199).
 fn respond_mcp(stream: &mut TcpStream, id: Option<&[u8]>, message: &str) -> io::Result<()> {
+    respond_mcp_with(stream, "403 Forbidden", "", id, message)
+}
+
+/// A JSON-RPC refusal on an MCP route with another status and extra header
+/// lines: the throttle's queue-full answer, 429 with `retry-after` (D-189;
+/// D-199 as amended by the owner on 2026-12-21).
+fn respond_mcp_with(
+    stream: &mut TcpStream,
+    status: &str,
+    extra: &str,
+    id: Option<&[u8]>,
+    message: &str,
+) -> io::Result<()> {
     let body = crate::mcp::refusal_body(id, message);
     write!(
         stream,
-        "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     )?;
     stream.flush()
@@ -1669,15 +1682,28 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     // A throttle slows every request that would go, on every route and of
     // every method, before the budget and the loop breaker, so that a call
     // refused while it waited is not counted (D-181). Beyond the calls that
-    // may wait, 429 at once (D-189).
+    // may wait, 429 at once (D-189); on an MCP route its body is a JSON-RPC
+    // error with the request's id, the one refusal there that is not 403
+    // (D-199 as amended by the owner on 2026-12-21).
     if let Err(beyond) = take_turn(state) {
-        return respond_json_with(
-            &mut writer,
-            "429 Too Many Requests",
-            &format!("retry-after: {}\r\n", beyond.retry_after),
-            "killhook_refused",
-            &beyond.message,
-        );
+        let status = "429 Too Many Requests";
+        let retry_after = format!("retry-after: {}\r\n", beyond.retry_after);
+        return match &message {
+            Some(message) => respond_mcp_with(
+                &mut writer,
+                status,
+                &retry_after,
+                Some(&message.id),
+                &beyond.message,
+            ),
+            None => respond_json_with(
+                &mut writer,
+                status,
+                &retry_after,
+                "killhook_refused",
+                &beyond.message,
+            ),
+        };
     }
 
     let model = parsed
