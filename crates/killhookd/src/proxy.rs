@@ -1766,6 +1766,15 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
                 }
             }
         }
+        // A `tools/call` never leaves without a token. `run` and the
+        // supervisor refuse `--mcp` without `--check`, so this is a guard.
+        _ if mcp_call.is_some() => {
+            return respond_mcp(
+                &mut writer,
+                mcp_id.flatten(),
+                "this MCP route is not checked, so its tools/call cannot be released (D-191)",
+            );
+        }
         _ => {}
     }
 
@@ -3660,6 +3669,25 @@ mod tests {
         let id = crate::warden::verify(&gate.key.public_b64(), &token).unwrap()["id"].clone();
         let cuts = entries(&gate, "mcp_token_cut");
         assert!(cuts.iter().any(|cut| cut["call_id"] == id), "{cuts:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D-191, D-193: a `tools/call` never leaves without a token, even on an
+    /// MCP route the gate was not told to check, which `run` refuses.
+    #[test]
+    fn a_tools_call_on_an_unchecked_mcp_route_is_not_sent() {
+        let (gate, root) = mcp_gate("unchecked");
+        let (port, seen, _) = mcp_upstream(Arc::new(|_: &Seen, writer: &mut TcpStream| {
+            json_answer(writer, r#"{"jsonrpc":"2.0","id":7,"result":{}}"#)
+        }));
+        let proxy = mcp_proxy(&gate, port, |config| {
+            config.checks.clear();
+            config.gate = None;
+        });
+        let answered = answer(proxy.port(), &mcp_post(&tools_call(), ""));
+        assert!(answered.starts_with("HTTP/1.1 403"), "{answered}");
+        assert_eq!(answer_body(&answered)["id"], 7);
+        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 }
