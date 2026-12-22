@@ -596,10 +596,15 @@ fn url_is_loopback(url: &str) -> Option<bool> {
     if host.eq_ignore_ascii_case("localhost") {
         return Some(true);
     }
-    Some(
-        host.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback()),
-    )
+    // An IPv4 address written as IPv6 (`::ffff:127.0.0.1`) is the IPv4 one.
+    Some(host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+        match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or(v6.is_loopback(), |v4| v4.is_loopback()),
+            v4 => v4.is_loopback(),
+        }
+    }))
 }
 
 /// The port of an `http://` or `https://` URL, or the scheme's default.
@@ -2846,6 +2851,18 @@ mod tests {
         ] {
             assert_eq!(url_is_loopback(url), expected, "{url}");
         }
+    }
+
+    #[test]
+    fn an_ipv4_mapped_loopback_host_is_loopback() {
+        assert_eq!(
+            url_is_loopback("http://[::ffff:127.0.0.1]:7071"),
+            Some(true)
+        );
+        assert_eq!(
+            url_is_loopback("http://[::ffff:192.0.2.7]:7071"),
+            Some(false)
+        );
     }
 
     /// D-222: a port is in the range when it lies between the two bounds,
