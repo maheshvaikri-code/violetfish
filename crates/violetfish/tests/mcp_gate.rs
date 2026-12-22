@@ -7,9 +7,10 @@
 //! together are tested elsewhere.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::io::Read;
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -59,32 +60,47 @@ impl Env {
         command
     }
 
-    /// Starts the check service, and returns its port.
+    /// Starts the check service on a port below the ephemeral range (D-222
+    /// refuses `--check` with one in it), and returns its port. Another
+    /// process may take the port first: then it tries another.
     fn check_service(&mut self) -> u16 {
         let file = self.state().join("warden/check-address");
-        let child = self
-            .vf()
-            .args(["killhook", "check-service", "--listen", "127.0.0.1:0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        self.services.push(child);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(port) = fs::read_to_string(&file).ok().and_then(|text| {
-                text.trim()
-                    .trim_end_matches('/')
-                    .rsplit(':')
-                    .next()
-                    .and_then(|port| port.parse().ok())
-            }) {
+        for _ in 0..5 {
+            let _ = fs::remove_file(&file);
+            let port = common::free_port_below_ephemeral_range();
+            let mut child = self
+                .vf()
+                .args(["killhook", "check-service", "--listen"])
+                .arg(format!("127.0.0.1:{port}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let started = loop {
+                if fs::read_to_string(&file)
+                    .map(|text| {
+                        text.trim()
+                            .trim_end_matches('/')
+                            .ends_with(&format!(":{port}"))
+                    })
+                    .unwrap_or(false)
+                {
+                    break true;
+                }
+                if child.try_wait().ok().flatten().is_some() {
+                    break false;
+                }
+                assert!(Instant::now() < deadline, "no check address");
+                sleep(Duration::from_millis(20));
+            };
+            self.services.push(child);
+            if started {
                 return port;
             }
-            assert!(Instant::now() < deadline, "no check address");
-            sleep(Duration::from_millis(20));
         }
+        panic!("the check service did not start");
     }
 
     /// `vf killhook run` with a held key for the `tools` route and `options`;
@@ -113,6 +129,7 @@ impl Drop for Env {
             let _ = service.kill();
             let _ = service.wait();
         }
+        common::check_records(&self.root);
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -126,7 +143,9 @@ struct Stub {
 
 impl Stub {
     fn start() -> Stub {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        // Below the ephemeral range: D-222 refuses a checked route with a
+        // port in it before the checks this file is about.
+        let listener = common::listener_below_ephemeral_range();
         let port = listener.local_addr().unwrap().port();
         let connections = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&connections);
