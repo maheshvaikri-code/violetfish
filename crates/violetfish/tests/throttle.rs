@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -68,8 +68,10 @@ const STUB_BODY: &str =
     r#"{"id":"msg_1","content":"ok","usage":{"input_tokens":10,"output_tokens":5}}"#;
 
 impl Stub {
+    /// On a free port below the ephemeral range, which a checked run
+    /// requires of a receiving system (D-222).
     fn start() -> Stub {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let listener = common::listener_below_ephemeral_range();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
@@ -332,24 +334,40 @@ impl Env {
         self.warden().sign(&token)
     }
 
-    /// Starts `vf killhook check-service` on a port the system chooses.
+    /// Starts `vf killhook check-service` on a free port below the
+    /// ephemeral range, which a checked run requires (D-222); another if
+    /// that one was taken.
     fn check_service(&self) -> Service {
         let file = self.state().join("warden/check-address");
         let _ = fs::remove_file(&file);
-        let child = self
-            .vf()
-            .args(["killhook", "check-service", "--listen", "127.0.0.1:0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        self.services.borrow_mut().push(child);
-        let address = wait_until("the check address", || {
-            fs::read_to_string(&file)
-                .ok()
-                .filter(|text| !text.is_empty())
-        });
+        let mut started = None;
+        for _ in 0..5 {
+            let port = common::free_port_below_ephemeral_range();
+            let mut child = self
+                .vf()
+                .args(["killhook", "check-service", "--listen"])
+                .arg(format!("127.0.0.1:{port}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let address = wait_until("the check address", || {
+                if let Some(text) = fs::read_to_string(&file)
+                    .ok()
+                    .filter(|text| !text.is_empty())
+                {
+                    return Some(Some(text));
+                }
+                child.try_wait().ok().flatten().map(|_| None)
+            });
+            self.services.borrow_mut().push(child);
+            if address.is_some() {
+                started = address;
+                break;
+            }
+        }
+        let address = started.expect("the check service did not start");
         Service {
             host: address
                 .trim()
