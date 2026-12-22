@@ -1343,7 +1343,9 @@ fn t2_an_order_whose_level_is_not_applied_leaves_no_trace() {
     let (name, identity) = waiting_run(&env, "t-level");
     hold_run(&env, &name, &identity);
     let later = now_ms() + 600_000;
-    for (level, says) in [("throttle", "not implemented"), ("pause", "unknown level")] {
+    // A throttle is built (item X2), but this run was started without
+    // `--throttle-rate`, so it cannot apply one (D-180).
+    for (level, says) in [("throttle", "--throttle-rate"), ("pause", "unknown level")] {
         let mut record = order(&name, level, &identity.kid, now_ms(), later);
         record["id"] = json!(format!("o-t{level}"));
         let reply = env.send(&json!({ "op": "order", "jws": identity.sign(&record) }));
