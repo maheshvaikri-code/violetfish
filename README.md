@@ -69,6 +69,10 @@ vf killhook run --name try -- sh -c 'echo hi > note.txt && cat note.txt'   # its
 
 To run a real agent, put its command after `--`, and see `docs/CLI.md` for what to allow it: `--env` for the variables it needs, `--allow-ro` for tools under your home, and the model proxy with a budget.
 
+## Troubleshooting
+
+- **"Permission denied" when the agent starts a server on a port.** A contained agent on Linux may bind only ports you name. Add `--allow-bind <port>` for each port it serves on, for example `vf killhook run --allow-bind 8000 -- python3 -m http.server 8000`. See "Troubleshooting" in `docs/CLI.md`.
+
 ## What it will do in 0.1
 
 ```

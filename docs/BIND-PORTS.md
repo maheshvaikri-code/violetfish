@@ -1,12 +1,20 @@
 # A contained agent must not listen on a checked route's port or the check service's port (item X6)
 
-Written 20 December 2026, before any code, for the owner's review. Item X6 of `docs/NEXT-WORK.md`, from track X5's finding 2 (D-219, issue #89). Decisions D-220 to D-228, all Proposed; D-229 is not used. The failing probes are written and committed; nothing else is built. The order of builds is X1, X6, X2, X3, X4, X7, X5, so X6 is built after X1 lands.
+**Built on 21 December 2026**, as this note and D-220 to D-228 describe, after X1's halt (#95) and X2's throttle (#93) landed. Part 12 says what was built, where, what was learned, and what was not tested. The parts before it are the design as written and amended before the build; where the build settled a detail they left open, part 12 says so.
+
+Written 20 December 2026, before any code, for the owner's review. Item X6 of `docs/NEXT-WORK.md`, from track X5's finding 2 (D-219, issue #89). Decisions D-220 to D-228 were proposed then; D-229 was not used. The failing probes were written and committed first. The order of builds is X1, X6, X2, X3, X4, X7, X5, so X6 is built after X1 lands.
+
+Amended on 21 December 2026 after the owner's answers, which were: "X6 (#97): D-220 to D-228 accepted as proposed. D-222 option (a) is right; my instruction's premise was wrong and your probe 3 shows why." D-221 and D-223 to D-228 are accepted as proposed, provisional until draft 01. Three additions:
+
+- **D-220.** Before merge, the real-agent check includes an agent that starts a server on a fixed port, run with and without `--allow-bind`: session 4 of `docs/REAL-AGENT-RUNBOOK.md`, for the owner. `docs/CLI.md` and `README.md` have a troubleshooting entry for "Permission denied" on bind. The range form of `--allow-bind` is proposed as a follow-up: D-229, not built (part 2).
+- **D-222**, option (a), applies to every address a checked route or the check service listens on, including a second listen address, and to X3's MCP routes and X4's undo origins. Part 3 says what covers each. For a receiving system's own listen addresses the owner accepted the same day that `kh-receiver` refuses to start when any of them is in the ephemeral range and it holds a credential; that is built in a pull request of its own, not this one.
+- **D-228.** The clause "until the Warden key is replaced" stays. Replacing the Warden key is track X8 in `docs/NEXT-WORK.md`, design first, after X5 (part 8).
 
 This note also gives the exact text for X5's finding 1 (issue #88), which the owner asked to have stated in `docs/THREAT-MODEL.md` and in `--observed`'s warning in X6's pull request (part 8).
 
 ## Open questions for the owner
 
-Each has a proposal; nothing that depends on one is built until the owner answers.
+Each has a proposal; nothing that depends on one is built until the owner answers. All were answered on 21 December 2026 (above): each proposal accepted, with the additions to D-220, D-222 and D-228.
 
 1. **Item X's premise is not enough on its own (D-222).** Landlock's TCP bind right refuses `bind()`. It does not see a `listen()` on a socket that was never bound, which the kernel answers by giving the socket a free port from its ephemeral range (32768 to 60999 by default). An agent with no port allowed for bind took a chosen port this way after 11 320 tries in a C test, and in probe 3, in Perl, after 46 539 and 51 983 tries, inside a test binary that finished in about 2.5 seconds. So the bind rule closes the route only for ports outside the ephemeral range. Proposed: `run --check` is refused when the checked route's port or the check service's port is in the system's ephemeral range. This changes the harness of 14 existing tests in `cc.rs`, which start the check service and the receiving system on port 0 (part 3).
 2. **Which runs get the bind rule (D-220).** Proposed: every contained Linux run, not only runs with `--check`, because the agent of any run on the machine can take a stopped receiving system's or check service's port. An agent that starts a server on a fixed port then needs `--allow-bind`.
@@ -70,7 +78,7 @@ An allow-list, like the connect rule:
 - **port 0**, always: the system chooses a free port from its ephemeral range. Refusing it would protect nothing, because `listen()` on an unbound socket gets the same ports and the bind rule does not see it (above), and it would break every tool that asks for any free port, test runners and language servers among them;
 - **each port named with `--allow-bind <n>`** (1 to 65535, repeatable), for an agent that must serve on a known port.
 
-Options considered: a range form (`--allow-bind 3000-3999`) is left out of a first build; ranges can be added later as one rule per port.
+Options considered: a range form (`--allow-bind 3000-3999`) is left out of a first build; ranges can be added later as one rule per port. **D-229, proposed as a follow-up at the owner's request (21 December 2026), not built:** `--allow-bind 8000-8010` adds a rule for each port in the range, and is refused, as D-223, when the range holds the check service's port or a loopback route's port.
 
 ### 3. The ephemeral range (D-222)
 
@@ -82,9 +90,16 @@ Because `listen()` on an unbound socket reaches any free port in the ephemeral r
 
 The range is read at the start of the run from `/proc/sys/net/ipv4/ip_local_port_range`, which IPv6 uses too. It belongs to the network namespace, which the agent shares with the supervisor. Changing it needs root, which is outside the threat model.
 
+**Scope (the owner, 21 December 2026).** D-222 applies to every address a checked route or the check service listens on, including a second listen address, and to X3's MCP routes and X4's undo origins. What covers each:
+
+- *A checked route's port.* `run` refuses it, whatever the route's host, since the run cannot always tell whether an address is this machine's. Every checked route is held to it, whatever its kind: the check is made in `check_gate` for each `--check`, after its D-85 check. X3's MCP routes (`--check` on an `--mcp` route, branches `x3a-gate` and `x3b-mcp-receiver`, not on main) are covered when they are checked there; X3's integration must test that such a route on a port in the range is refused.
+- *The check service's port.* `run --check` refuses it; `vf killhook check-service` warns. The check service has one address.
+- *A receiving system's listen addresses.* The run knows only the route's URL, which names one address of the receiving system; `kh-receiver --also-listen` adds others (D-156), which the run does not know. Today, on this branch: a second address outside the range is covered by the bind rule (D-220); one inside it is covered by nothing. The owner accepted on 21 December 2026 that `kh-receiver` refuses to start when any of its listen addresses, its `--listen` or any `--also-listen`, is in the ephemeral range and it holds a credential. It always holds one: `--credential-env` is required. That refusal is built in its own pull request, failing test first, not in X6's. `kh-mcp-receiver` (X3) gets the same rule. A third-party receiving system is its operator's to keep out of the range; the threat model lists it.
+- *X4's undo origins.* X4 is not built. When it is, the rule applies to them: an undo origin that listens on this machine must not be in the range, and is refused as a checked route is.
+
 Options considered:
 
-- **(a) Refuse, as above.** Proposed. It is the only option that closes the route with what Landlock offers today, and it costs the operator nothing but choosing a port below 32768 for the check service and the receiving system.
+- **(a) Refuse, as above.** Proposed, and accepted by the owner on 21 December 2026. It is the only option that closes the route with what Landlock offers today, and it costs the operator nothing but choosing a port below 32768 for the check service and the receiving system.
 - (b) Also accept a port in the range that is in `net.ipv4.ip_local_reserved_ports`. The kernel documents that reserved ports are never handed out automatically, so this would be safe. Setting the list needs root, and it is not tested here (changing a system setting on the shared test machine is not mine to do). Not proposed for a first build; it can be added with a test.
 - (c) A system-call filter on `listen`. The filter cannot see whether a socket is bound, so it can only refuse `listen` outright, which ends every server, those on allowed ports included. Rejected.
 - (d) Move the check service, and `kh-receiver`, to UNIX-socket addresses in KillHook's state directory, which the agent can neither reach nor create files in. This removes ports from the question entirely, and is what X5's D-216 suggests for macOS. It changes how receiving systems reach the check address, and a third-party receiving system speaks TCP anyway. Left to X5's build.
@@ -149,7 +164,7 @@ violetfish: warning: the agent can read and change KillHook's state on this mach
 violetfish: warning: the agent can also listen on any free port, so it can take a stopped receiving system's or check service's port and receive the calls and checks sent there
 ```
 
-"Until the Warden key is replaced" is true, but there is no command to replace it today; the fix is a later item (item X). If the owner prefers, that clause goes.
+"Until the Warden key is replaced" is true, but there is no command to replace it today; the fix is a later item (item X). If the owner prefers, that clause goes. **The owner kept it (21 December 2026). Replacing the Warden key is track X8 in `docs/NEXT-WORK.md`, design first, after X5.**
 
 **`docs/THREAT-MODEL.md`.** Under "Defences and where they sit", a new row after the commit check's:
 
@@ -204,3 +219,35 @@ Not changed: `proxy.rs`, `calls.rs`, `check.rs`, `kh-receiver`, the macOS sandbo
 - **macOS.** The same route is open there: the profile allows binding any port. Changing the profile is not this track's to do; X5's design covers macOS, and the threat model says it is open.
 - **`--observed` runs.** No Landlock, so no bind rule. Stated in the warning and the threat model; a fix is a later item.
 - **Tested only on Aroora**, kernel 7.0, Landlock ABI 8. The ephemeral range was the default there (32768 to 60999).
+
+## 12. As built (21 December 2026)
+
+**Where.** `crates/killhookd/src/scope.rs`: `FileScope` has `bind_ports` (`None` means binding is not restricted; `FileScope::system()` gives an empty list); `bind_rule_ports` gives port 0 and the listed ports; `imp::prepare` handles `AccessNet::BindTcp` whenever `bind_ports` is set, beside the connect rule, which it handles only when the connect list is set, so `--allow-all-ports` leaves the bind rule (D-226); `EPHEMERAL_RANGE_FILE`, `parse_port_range` and `ephemeral_range` read the range. `crates/killhookd/src/supervisor.rs`: `--allow-bind <n>` and `parse_bind_port`; every contained scope gets a bind list. `crates/violetfish/src/main.rs`: `run --allow-bind`; D-222 in `check_gate`, for each checked route after its D-85 check, and in `run` for the check service after its D-85 check (`checked_range`, `in_range`); D-223 for loopback routes in `parse_run` and for the check service in `run`; the D-224 warnings, worked out in `parse_run` and printed in `run` once the refusals have passed (`url_is_loopback`); the three `--observed` lines; the warning in `check_service`. Tests: `crates/violetfish/tests/bind_ports.rs`, the new agent `tests/agents/bind_serve.pl`, unit tests in the three files; the harness of `cc.rs` and `throttle.rs` and new helpers in `tests/common/mod.rs` (below). Nothing in `proxy.rs`, `calls.rs`, `check.rs`, `kh-receiver`, the macOS profile or the wire format.
+
+**Details the build settled within the decisions:**
+
+- *Port 0 counts as in the range* for D-222: it asks the system for a port from it. So `check-service --listen 127.0.0.1:0` warns. Part 8 has no text for that case, since the port is not known until the service has bound it; the build prints `violetfish: warning: the check service's port is chosen by the system from its ephemeral port range (32768-60999): a contained agent can take it while the check service is stopped, so `run --check` will refuse it (D-222)`. For the owner to confirm.
+- *D-222 on a checked route ignores the route's host.* Part 3 names the port only; a non-loopback address can still be this machine's.
+- *Loopback*, for D-223 and D-224: `127.0.0.0/8`, `::1`, `localhost` in any case, and an IPv4 loopback address written as IPv6 (`[::ffff:127.0.0.1]`).
+- *D-223 for the check service* reads `warden/check-address` whether or not the service answers there, since the stopped service is the case that matters; with no file, nothing is refused. It exits with status 2, as part 8 says, although it is checked in `run` rather than while the options are read.
+- *The range cannot be read*: `--check` is refused, exit status 2, naming the file; the D-224 and check-service warnings are left out.
+- *`--allow-bind`* takes one port, 1 to 65535, and a port given twice is listed once. With `--observed` it is accepted and does nothing, as `--allow-port` is. It does not let the agent connect to the port.
+- *Order of output*: the D-224 warnings come after every refusal has passed and before the other warnings of a contained run.
+
+**Tests changed on purpose (D-222).** Their assertions are unchanged; only the ports their services listen on, now a free port below the range, tried again if taken (helpers in `tests/common/mod.rs`):
+
+- `cc.rs`: `Env::check_service`, `Receiver::start` and the end-to-end `Env::receiver`, the harness of the 14 tests of part 3. The tests that start only the check service get the same port.
+- `throttle.rs`: `Env::check_service` and `Stub::start`, for `x2b_a_call_released_before_a_throttle_and_checked_after_it_gets_go`, which starts a checked run. Part 3 did not list it: X2 landed after the note was written. The other throttle tests share the harness.
+- `scope.rs`'s unit tests `macos_profile_names_every_path_and_escapes_them` and `detects_paths_that_would_expose_protected_state`: their `FileScope` literals gain `bind_ports: None`, to compile.
+
+`halt.rs` and `x4_probe.rs` start a check service on port 0 but no checked run; they are unchanged, and the service now warns into a discarded stderr.
+
+**Before and after.** Before the build, on Aroora (kernel 7.0, Landlock ABI 8), 12 of the 13 tests in `bind_ports.rs` failed, the three probes among them: the agent bound the stopped receiving system's port and got the held key and a token; bound the stopped check service's port and got six requests; and, by `listen()` alone, got a port in the range after 9 237 tries, and the held key and a token. Port 0 passed, as a guard. After it, 13 of 13, and `cc.rs` 28 of 28, `throttle.rs` 12 of 12 and `cargo test --workspace` (437 passed, 7 ignored), in both tracking modes.
+
+**A fake agent with a fixed-port server**, on Aroora, as the run's command: `python3 -m http.server 18765 --bind 127.0.0.1`. Without `--allow-bind` it stopped at once with `PermissionError: [Errno 13] Permission denied` and nothing listened; with `--allow-bind 18765` it served, and `curl` from outside the run got 200. The real-agent check the owner asked for is session 4 of `docs/REAL-AGENT-RUNBOOK.md`; it was not run here.
+
+**Learned.** The note's list of tests to change was written before X2 landed, and missed `throttle.rs`; any later test that starts a checked run, X3's and X4's among them, needs a port below the range too, as do AgentOutlaw's checked runs. A port in both the connect list and the bind list is two Landlock rules, which the kernel merges.
+
+**Ambiguities met.** The check service's warning for port 0 (above). Nothing else the decisions left open was needed.
+
+**Not tested:** the real-agent check (for the owner, before merge); macOS, where the profile still allows any bind, and `--observed`, which has no rule; a kernel without Landlock ABI 4, which a contained run refuses already for want of ABI 6; a range other than the default 32768 to 60999, and a range that cannot be read; a hunt over IPv6, or for an even port in the range; `net.ipv4.ip_local_reserved_ports` (option b); `kh-receiver --also-listen` in the range, which is the other pull request's; X3's MCP routes, which are not on main; X4's undo origins, not built; a third-party receiving system; UDP (D-225). In about 30 runs of `bind_ports.rs` in parallel, one failed once, early, in the default mode, and its output was not kept; 28 runs after it, and the runs in observed mode, passed.
