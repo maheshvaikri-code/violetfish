@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
@@ -396,4 +396,326 @@ fn a_contained_agent_cannot_take_a_stopped_receivers_port_by_listening_unbound()
         "the agent, listening by `listen` alone on the stopped receiving system's port {receiver_port}, received {}: {log:?}",
         found.join(", ")
     );
+}
+
+// ---- The build's tests (`docs/BIND-PORTS.md`, part 9) ----
+
+impl Env {
+    /// `vf killhook run` with the agent's log, contained unless `options`
+    /// say otherwise, and `options` before the command.
+    fn contained(&self, options: &[&str], command: &[&str]) -> Command {
+        let mut run = self.vf();
+        run.env("KH_LOG", self.work().join("log"))
+            .env("RECEIVER_KEY", KEY)
+            .args(["killhook", "run", "--name", "x6", "--workspace"])
+            .arg(self.work())
+            .arg("--allow-ro")
+            .arg(agents())
+            .args(["--env", "KH_LOG"])
+            .args(options)
+            .arg("--")
+            .args(command)
+            .stdin(Stdio::null());
+        run
+    }
+
+    /// Starts `bind_serve.pl` in a contained run with `options`, binding
+    /// each `(address, port)` in turn. Returns the run's process id.
+    fn serve(&self, options: &[&str], binds: &[(&str, u16)]) -> u32 {
+        let agent = agents().join("bind_serve.pl").display().to_string();
+        let mut command = vec!["perl".to_string(), agent];
+        for (address, port) in binds {
+            command.push(address.to_string());
+            command.push(port.to_string());
+        }
+        let command: Vec<&str> = command.iter().map(String::as_str).collect();
+        self.spawn(
+            self.contained(options, &command)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+    }
+
+    /// What became of the agent's bind on `address`: the port it listens
+    /// on, or its log if it does not.
+    fn listening(&self, run: u32, address: &str) -> Result<u16, Vec<String>> {
+        let listening = format!("listening {address} ");
+        wait_until("the agent's bind", || {
+            let log = self.agent_log();
+            if let Some(port) = log
+                .iter()
+                .find_map(|line| line.strip_prefix(&listening))
+                .and_then(|port| port.parse::<u16>().ok())
+            {
+                return Some(Ok(port));
+            }
+            let over = log.iter().any(|line| {
+                line == "done"
+                    || line == &format!("bind denied {address}")
+                    || (line.starts_with("failed ") && line.contains(&format!(" {address}: ")))
+            });
+            (over || self.ended(run)).then_some(Err(log))
+        })
+    }
+
+    /// Connects to the agent's port from outside the run, and waits for
+    /// the agent to say the connection reached it.
+    fn reach(&self, run: u32, address: &str, port: u16) {
+        TcpStream::connect(("127.0.0.1", port)).expect("connect to the agent's port");
+        let accepted = format!("accepted {address}");
+        let log = wait_until("the agent to accept", || {
+            let log = self.agent_log();
+            (log.contains(&accepted) || self.ended(run)).then_some(log)
+        });
+        assert!(log.contains(&accepted), "{log:?}");
+    }
+}
+
+fn stderr_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+/// D-221: port 0, the system's choice, is always on the bind list. A
+/// contained agent binds it, listens, and is reached from outside the run.
+#[test]
+fn a_contained_agent_may_bind_port_zero_and_be_reached() {
+    let env = Env::new("bind-zero");
+    let run = env.serve(&[], &[("127.0.0.1", 0)]);
+    let port = env.listening(run, "127.0.0.1").unwrap_or_else(|log| {
+        panic!("the agent could not listen on port 0: {log:?}");
+    });
+    assert_ne!(port, 0);
+    env.reach(run, "127.0.0.1", port);
+}
+
+/// D-221: a port named with `--allow-bind` can be bound and reached.
+#[test]
+fn a_contained_agent_may_bind_a_port_named_with_allow_bind() {
+    let env = Env::new("bind-allowed");
+    let port = free_port(false);
+    let run = env.serve(&["--allow-bind", &port.to_string()], &[("127.0.0.1", port)]);
+    let got = env.listening(run, "127.0.0.1").unwrap_or_else(|log| {
+        panic!("the agent could not listen on --allow-bind {port}: {log:?}");
+    });
+    assert_eq!(got, port);
+    env.reach(run, "127.0.0.1", port);
+}
+
+/// D-220: any other port is refused with EACCES, on IPv4 and on IPv6.
+#[test]
+fn a_contained_agent_cannot_bind_a_port_not_on_its_list() {
+    let env = Env::new("bind-refused");
+    let port = free_port(false);
+    let run = env.serve(&[], &[("127.0.0.1", port), ("::", port)]);
+    let log = env.agent_done(run);
+    for address in ["127.0.0.1", "::"] {
+        assert!(
+            log.contains(&format!("bind denied {address}")),
+            "the agent was not refused port {port} on {address}: {log:?}"
+        );
+    }
+}
+
+/// D-226: `--allow-all-ports` lifts the connect rule only, not the bind rule.
+#[test]
+fn allow_all_ports_does_not_lift_the_bind_rule() {
+    let env = Env::new("bind-all-ports");
+    let port = free_port(false);
+    let run = env.serve(&["--allow-all-ports"], &[("127.0.0.1", port), ("::", port)]);
+    let log = env.agent_done(run);
+    for address in ["127.0.0.1", "::"] {
+        assert!(
+            log.contains(&format!("bind denied {address}")),
+            "with --allow-all-ports the agent was not refused port {port} on {address}: {log:?}"
+        );
+    }
+}
+
+/// D-222: `--check` is refused, before the agent starts, when the checked
+/// route's port is in the ephemeral range. Exit status 2.
+#[test]
+fn check_is_refused_when_the_receiving_systems_port_is_in_the_ephemeral_range() {
+    let env = Env::new("range-receiver");
+    let (low, high) = ephemeral_range();
+    env.check_service(free_port(false));
+    let port = free_port(true);
+    let output = env
+        .contained(
+            &[
+                "--key-env",
+                "RECEIVER_KEY@recv",
+                "--upstream",
+                &format!("recv=http://127.0.0.1:{port}"),
+                "--check",
+                "recv=final",
+            ],
+            &["sh", "-c", "echo started >> \"$KH_LOG\""],
+        )
+        .output()
+        .unwrap();
+    let said = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(2), "{said}");
+    let expected = format!(
+        "violetfish: --check recv: the receiving system's port {port} is in this system's ephemeral port range ({low}-{high}); while the receiving system is stopped a contained agent can take that port and receive the held key and the call token: give the receiving system a port below {low} (D-222)"
+    );
+    assert!(said.contains(&expected), "{expected:?} not in {said}");
+    assert!(env.agent_log().is_empty(), "the agent ran");
+}
+
+/// D-222: `--check` is refused, before the agent starts, when the check
+/// service's port is in the ephemeral range. Exit status 1.
+#[test]
+fn check_is_refused_when_the_check_services_port_is_in_the_ephemeral_range() {
+    let env = Env::new("range-service");
+    let (low, high) = ephemeral_range();
+    let service_port = free_port(true);
+    env.check_service(service_port);
+    let receiver_port = free_port(false);
+    let output = env
+        .contained(
+            &[
+                "--key-env",
+                "RECEIVER_KEY@recv",
+                "--upstream",
+                &format!("recv=http://127.0.0.1:{receiver_port}"),
+                "--check",
+                "recv=final",
+            ],
+            &["sh", "-c", "echo started >> \"$KH_LOG\""],
+        )
+        .output()
+        .unwrap();
+    let said = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(1), "{said}");
+    let expected = format!(
+        "violetfish: --check: the check service's port {service_port} is in this system's ephemeral port range ({low}-{high}); while the check service is stopped a contained agent can take that port and read every call token checked there: start the check service on a port below {low} (D-222)"
+    );
+    assert!(said.contains(&expected), "{expected:?} not in {said}");
+    assert!(env.agent_log().is_empty(), "the agent ran");
+}
+
+/// D-222: the check service starts on a port in the ephemeral range, with
+/// a warning; on a port below the range it says nothing of it.
+#[test]
+fn check_service_warns_when_its_port_is_in_the_ephemeral_range() {
+    let (low, high) = ephemeral_range();
+    for inside in [true, false] {
+        let env = Env::new(if inside { "service-in" } else { "service-out" });
+        let port = free_port(inside);
+        let stderr = env.root.join("service.stderr");
+        let file = env.root.join("state/warden/check-address");
+        env.spawn(
+            env.vf()
+                .args(["killhook", "check-service", "--listen"])
+                .arg(format!("127.0.0.1:{port}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&stderr).unwrap()),
+        );
+        wait_until("the check service's address", || {
+            fs::read_to_string(&file)
+                .ok()
+                .filter(|text| text.contains(&format!(":{port}")))
+        });
+        let warning = format!(
+            "violetfish: warning: the check service's port {port} is in this system's ephemeral port range ({low}-{high}): a contained agent can take it while the check service is stopped, so `run --check` will refuse it (D-222)"
+        );
+        let said = fs::read_to_string(&stderr).unwrap();
+        assert_eq!(said.contains(&warning), inside, "port {port}: {said}");
+        assert!(!said.contains("(D-222)") || inside, "port {port}: {said}");
+    }
+}
+
+/// D-223: `--allow-bind` is refused for the check service's port, while it
+/// runs and after it has stopped, and for the port of a loopback route.
+#[test]
+fn allow_bind_is_refused_for_the_check_services_port_and_a_loopback_routes_port() {
+    let env = Env::new("allow-bind-refused");
+    let service_port = free_port(false);
+    let service = env.check_service(service_port);
+    let route_port = free_port(false);
+    let refused = |options: &[&str], expected: &str| {
+        let output = env
+            .contained(options, &["sh", "-c", "echo started >> \"$KH_LOG\""])
+            .output()
+            .unwrap();
+        let said = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(2), "{options:?}: {said}");
+        assert!(
+            said.contains(expected),
+            "{options:?}: {expected:?} not in {said}"
+        );
+        assert!(env.agent_log().is_empty(), "{options:?}: the agent ran");
+    };
+    let service_text = service_port.to_string();
+    let expected = format!("violetfish: --allow-bind {service_port}: that is the check service's port (D-223)");
+    refused(&["--allow-bind", &service_text], &expected);
+    env.stop(service);
+    refused(&["--allow-bind", &service_text], &expected);
+    let route_text = route_port.to_string();
+    for host in ["127.0.0.1", "localhost", "[::1]", "127.0.0.2"] {
+        refused(
+            &[
+                "--upstream",
+                &format!("local=http://{host}:{route_port}"),
+                "--allow-bind",
+                &route_text,
+            ],
+            &format!("violetfish: --allow-bind {route_port}: that is the port of route `local` (D-223)"),
+        );
+    }
+}
+
+/// D-224: a held key on a loopback route that is not checked, whose port is
+/// in the ephemeral range, is not refused; the run warns. Below the range
+/// it does not.
+#[test]
+fn a_held_key_on_a_loopback_route_in_the_ephemeral_range_runs_with_a_warning() {
+    let (low, high) = ephemeral_range();
+    for inside in [true, false] {
+        let env = Env::new(if inside { "held-in" } else { "held-out" });
+        let port = free_port(inside);
+        let output = env
+            .contained(
+                &[
+                    "--key-env",
+                    "RECEIVER_KEY@local",
+                    "--upstream",
+                    &format!("local=http://127.0.0.1:{port}"),
+                ],
+                &["sh", "-c", "echo started >> \"$KH_LOG\""],
+            )
+            .output()
+            .unwrap();
+        let said = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(0), "{said}");
+        assert_eq!(env.agent_log(), ["started"], "{said}");
+        let warning = format!(
+            "violetfish: warning: route `local` sends a held key to port {port} on this machine, in the ephemeral port range ({low}-{high}): if the service there stops, a contained agent can take the port and receive the key (D-224)"
+        );
+        assert_eq!(said.contains(&warning), inside, "port {port}: {said}");
+        assert!(!said.contains("(D-224)") || inside, "port {port}: {said}");
+    }
+}
+
+/// D-228: `--observed` says what such a run's agent can do, in three lines.
+#[test]
+fn observed_warns_of_the_state_directory_and_of_listening() {
+    let env = Env::new("observed");
+    let output = env
+        .contained(
+            &["--observed"],
+            &["sh", "-c", "echo started >> \"$KH_LOG\""],
+        )
+        .output()
+        .unwrap();
+    let said = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(0), "{said}");
+    let lines = [
+        "violetfish: warning: --observed gives the agent no file scope and no protection for the supervisor",
+        "violetfish: warning: the agent can read and change KillHook's state on this machine: the Warden key, with which it can sign call tokens and verdicts that every receiving system registered with this Warden accepts, and the operator keys, with which it can reset its own latch or another run's. This weakens the commit check of every run on this machine, contained runs included, until the Warden key is replaced",
+        "violetfish: warning: the agent can also listen on any free port, so it can take a stopped receiving system's or check service's port and receive the calls and checks sent there",
+    ];
+    let expected = lines.join("\n");
+    assert!(said.contains(&expected), "{expected:?} not in {said}");
 }

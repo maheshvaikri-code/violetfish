@@ -596,6 +596,43 @@ mod tests {
         assert_eq!(FileScope::default().tcp_ports, None);
     }
 
+    /// D-220, D-221: the base scope restricts binding; its bind rule has port
+    /// 0 and each listed port, and nothing else.
+    #[test]
+    fn the_base_scope_binds_port_zero_and_the_listed_ports_only() {
+        assert_eq!(FileScope::system().bind_ports, Some(Vec::new()));
+        assert_eq!(bind_rule_ports(&FileScope::system()), Some(vec![0]));
+        let listed = FileScope {
+            bind_ports: Some(vec![8000, 5173]),
+            ..FileScope::system()
+        };
+        assert_eq!(bind_rule_ports(&listed), Some(vec![0, 8000, 5173]));
+        // Lifting the connect rule leaves the bind rule (D-226).
+        let open = FileScope {
+            tcp_ports: None,
+            ..listed.clone()
+        };
+        assert_eq!(bind_rule_ports(&open), Some(vec![0, 8000, 5173]));
+        // A scope built field by field restricts nothing it was not told to.
+        assert_eq!(bind_rule_ports(&FileScope::default()), None);
+    }
+
+    /// D-222: the range is read in the format of
+    /// `/proc/sys/net/ipv4/ip_local_port_range`.
+    #[test]
+    fn the_ephemeral_range_is_parsed_from_the_files_format() {
+        assert_eq!(parse_port_range("32768\t60999\n"), Some((32768, 60999)));
+        assert_eq!(parse_port_range("1024 65535"), Some((1024, 65535)));
+        for bad in ["", "32768", "x y", "60999\t32768", "0\t100", "1 70000", "1 2 3"] {
+            assert_eq!(parse_port_range(bad), None, "{bad:?}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (low, high) = ephemeral_range().unwrap();
+            assert!(low <= high);
+        }
+    }
+
     #[test]
     fn resolver_link_target_is_made_readable() {
         let dir = std::env::temp_dir().join(format!("kh-resolv-{}", std::process::id()));

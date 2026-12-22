@@ -2473,6 +2473,49 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
 mod tests {
     use super::*;
 
+    /// D-220, D-221, D-226: a contained run's scope always restricts
+    /// binding, to the ports named with `--allow-bind` besides port 0, with
+    /// or without `--allow-all-ports`.
+    #[test]
+    fn the_scope_takes_the_bind_list() {
+        let spec = |extra: &[&str]| {
+            let mut args: Vec<String> = [
+                "--name",
+                "anl://tester/agent/r-1",
+                "--run-id",
+                "r-1",
+                "--workspace",
+                "/nonexistent/work",
+                "--state-dir",
+                "/nonexistent/state",
+                "--sock-dir",
+                "/nonexistent/sock",
+                "--ro",
+                "/usr",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            args.extend(extra.iter().map(|s| s.to_string()));
+            args.extend(["--".to_string(), "sh".to_string()]);
+            parse_args(&args).map(|(_, spec)| spec)
+        };
+        let binds = |extra: &[&str]| spec(extra).unwrap().scope.unwrap().bind_ports;
+        assert_eq!(binds(&[]), Some(vec![]));
+        assert_eq!(
+            binds(&["--allow-bind", "8000", "--allow-bind", "3000"]),
+            Some(vec![8000, 3000])
+        );
+        assert_eq!(
+            binds(&["--allow-all-ports", "--allow-bind", "8000"]),
+            Some(vec![8000])
+        );
+        for bad in ["0", "65536", "x"] {
+            let refused = spec(&["--allow-bind", bad]).map(|_| ()).unwrap_err();
+            assert!(refused.contains("--allow-bind"), "{bad}: {refused}");
+        }
+    }
+
     #[test]
     fn ext_names_follow_the_schema_pattern() {
         for good in ["dev.killhook.example", "org.example-2", "a.b", "0.9-x.y"] {

@@ -2618,6 +2618,82 @@ mod tests {
         .is_err());
     }
 
+    /// D-221, D-223: `--allow-bind` takes ports 1 to 65535, repeatable,
+    /// and is refused for the port of a route on a loopback address.
+    #[test]
+    fn allow_bind_parses_and_is_refused_for_a_loopback_routes_port() {
+        let parsed = parse_run(&args(&[
+            "--allow-bind",
+            "8000",
+            "--allow-bind",
+            "5173",
+            "--",
+            "sh",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.allow_binds, [8000, 5173]);
+        assert!(parse_run(&args(&["--", "sh"])).unwrap().allow_binds.is_empty());
+        for bad in ["0", "65536", "-1", "http", "8000-8010", ""] {
+            assert!(
+                parse_run(&args(&["--allow-bind", bad, "--", "sh"])).is_err(),
+                "{bad}"
+            );
+        }
+        // Not a guard against itself: --allow-all-ports leaves it alone.
+        assert!(parse_run(&args(&["--allow-all-ports", "--allow-bind", "8000", "--", "sh"])).is_ok());
+        for host in ["127.0.0.1", "127.9.9.9", "localhost", "LOCALHOST", "[::1]"] {
+            let route = format!("local=http://{host}:7071");
+            let refused = parse_run(&args(&["--upstream", &route, "--allow-bind", "7071", "--", "sh"]));
+            assert_eq!(
+                refused,
+                Err("--allow-bind 7071: that is the port of route `local` (D-223)".to_string()),
+                "{host}"
+            );
+        }
+        // Another port of the route's host, and the same port elsewhere.
+        for route in ["local=http://127.0.0.1:7072", "far=http://192.0.2.7:7071"] {
+            assert!(
+                parse_run(&args(&["--upstream", route, "--allow-bind", "7071", "--", "sh"])).is_ok(),
+                "{route}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_hosts_of_urls() {
+        for (url, expected) in [
+            ("http://127.0.0.1:8080", Some(true)),
+            ("http://127.1.2.3:8080/v1", Some(true)),
+            ("http://localhost:11434", Some(true)),
+            ("http://[::1]:9931", Some(true)),
+            ("https://user@127.0.0.1:8443/", Some(true)),
+            ("https://api.example.com", Some(false)),
+            ("http://192.0.2.7:8080", Some(false)),
+            ("http://[2001:db8::1]:80", Some(false)),
+            ("not a url", None),
+        ] {
+            assert_eq!(url_is_loopback(url), expected, "{url}");
+        }
+    }
+
+    /// D-222: a port is in the range when it lies between the two bounds,
+    /// both included; port 0 is always the system's choice from it.
+    #[test]
+    fn ports_in_the_ephemeral_range() {
+        let range = (32768, 60999);
+        for (port, inside) in [
+            (0, true),
+            (32767, false),
+            (32768, true),
+            (41201, true),
+            (60999, true),
+            (61000, false),
+            (8000, false),
+        ] {
+            assert_eq!(in_range(port, range), inside, "{port}");
+        }
+    }
+
     #[test]
     fn environment_starts_empty() {
         let caller: BTreeMap<String, String> = [
