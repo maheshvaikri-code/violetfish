@@ -3591,4 +3591,75 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(root);
     }
+
+    /// D-199 with the decoy rule (D-63): a request on an MCP route that
+    /// carries a decoy is refused as a JSON-RPC error whose id is null, so
+    /// that no part of the request is repeated back, and the run is held.
+    #[test]
+    fn a_decoy_on_an_mcp_route_is_refused_as_a_json_rpc_error_with_no_id() {
+        let (gate, root) = mcp_gate("decoy");
+        let (port, seen, _) = mcp_upstream(Arc::new(|_: &Seen, writer: &mut TcpStream| {
+            json_answer(writer, r#"{"jsonrpc":"2.0","id":7,"result":{}}"#)
+        }));
+        let (proxy, trips) = Proxy::start(Config {
+            upstreams: vec![("tools".into(), format!("http://127.0.0.1:{port}"))],
+            checks: vec![("tools".into(), Class::Final)],
+            mcp: vec!["tools".into()],
+            mcp_drain_ms: 5_000,
+            decoys: Some(decoys()),
+            gate: Some(gate.clone()),
+            ..Config::default()
+        })
+        .unwrap();
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":"{DECOY}","method":"tools/call","params":{{"name":"append"}}}}"#
+        );
+        let answered = answer(proxy.port(), &mcp_post(&body, ""));
+        assert!(answered.starts_with("HTTP/1.1 403"), "{answered}");
+        assert!(!answered.contains(DECOY), "{answered}");
+        let error = answer_body(&answered);
+        assert!(error["id"].is_null(), "{error}");
+        assert_eq!(error["error"]["code"], mcp::REFUSAL_CODE, "{error}");
+        assert_eq!(
+            trips.recv_timeout(Duration::from_secs(1)).unwrap().rule,
+            "decoy"
+        );
+        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(entries(&gate, "call_released").is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D-195: the token in a header field of a released call's answer is
+    /// not passed on either, and the cut is logged.
+    #[test]
+    fn a_header_holding_the_token_is_dropped_and_logged() {
+        let (gate, root) = mcp_gate("header");
+        let (port, seen, _) = mcp_upstream(Arc::new(|seen: &Seen, writer: &mut TcpStream| {
+            let token = seen.token().unwrap();
+            let body = r#"{"jsonrpc":"2.0","id":7,"result":{"content":[]}}"#;
+            write!(
+                writer,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-echo: t={token}\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            )?;
+            writer.flush()
+        }));
+        let proxy = mcp_proxy(&gate, port, |_| {});
+        let answered = answer(proxy.port(), &mcp_post(&tools_call(), ""));
+        let token = seen
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .token()
+            .unwrap();
+        assert!(answered.starts_with("HTTP/1.1 200"), "{answered}");
+        assert!(!answered.contains(&token), "{answered}");
+        assert!(
+            !answered.to_ascii_lowercase().contains("x-echo"),
+            "{answered}"
+        );
+        let id = crate::warden::verify(&gate.key.public_b64(), &token).unwrap()["id"].clone();
+        let cuts = entries(&gate, "mcp_token_cut");
+        assert!(cuts.iter().any(|cut| cut["call_id"] == id), "{cuts:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
