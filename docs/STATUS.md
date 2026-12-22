@@ -15,6 +15,7 @@ On Linux. Runs are contained by default; `--observed` turns containment off.
 | KillHook's own state, sockets and audit log are out of the agent's reach, and a scope that would expose them is refused | default | IN-11 |
 | Pass only named environment variables to the agent | `--env NAME`, `--env-file FILE` | IN-12 |
 | Freeze every process of a run | `vf killhook hold <name> --reason ...` | IN-13 |
+| Slow a run's calls at its gate: each call through the model proxy waits its turn at the rate set when the run started; calls beyond the queue get 429. Calls already released get `go`. Linux, contained runs tested | `vf killhook run --throttle-rate <calls a minute> [--throttle-queue <n>]`; `vf killhook throttle <name or prefix> --reason ...` | D-180 to D-189 |
 | End every process of a run, including detached and orphaned ones | `vf killhook kill <name> --reason ...` | IN-10, IN-13 |
 | Opt-in: the supervisor as a systemd user service, so that a contained run is stopped even if `vf` and the supervisor are killed together | `KILLHOOK_SYSTEMD=1` | D-60 |
 | A run does not outlive its supervisor: if the supervisor dies, `vf` stops what is left of the run, latches the name as severed and records a kill order issued by rule `supervisor-lost` and a `severed` report on it | automatic | D-59, D-89, D-99 |
@@ -143,7 +144,8 @@ Expect the same pattern for anything installed under your home directory, and fo
 | Reading is not restricted inside system locations | A contained agent can read `/etc`, `/proc` and similar | By design for now |
 | File metadata outside the scope is visible | Landlock blocks opening, reading and changing files, but not checking that a path exists | Kernel limitation |
 | Observed mode | No file scope, no signal scope, state reachable. An agent can kill its supervisor or remove a latch | By design; printed as a warning |
-| Throttle and halt levels | Refused with "not implemented" | Deferred, D-19 |
+| Throttle: the rate is the run's, set at start | A run started without `--throttle-rate` refuses a throttle; there is no way to throttle it later, or to change its rate. A held run without a rate refuses one too, where D-186 would accept it and change nothing (`docs/THROTTLE.md`, part 12) | Draft question Q1; owner to confirm the held case |
+| Halt: parts the draft leaves open | No process is asked to stop (D-174). A `deadline` before `issued_at` or after `expires_at` (D-172), a halt with a hold (D-178) and a second halt (D-179) are refused (`docs/HALT.md`) | Owner's decisions |
 | Commit check: `leased` and `compensable` action classes | Refused with "not implemented" | D-79 |
 | Commit check: a call names the run, not the child that made it | The gate cannot tell which process of a run opened a TCP connection, so a call token names the run. A hold or kill of a child does not reach the run's released calls | With grants |
 | Commit check: the check service answers anyone on loopback | Any process of the user outside a contained run can send it checks and outcomes. A forged outcome changes what reports and `vf killhook calls` say, not what a receiving system does. A contained agent cannot reach its port (D-85) | Not planned |
@@ -299,6 +301,16 @@ The owner asked for three changes, ahead of item V part 3, because they block th
   - Docker's bridge itself.
   - More than 20 connections at once.
   - The event log's times against another process's clock. Both read the same system wall clock.
+
+## Throttle, 21 December 2026 (item X2, D-180 to D-189)
+
+Draft 00's `throttle` level, as designed in `docs/THROTTLE.md` and merged in #93. Part 12 of that note says what was built and where.
+
+- **Change.** A run started with `--throttle-rate <n>` can be throttled: `vf killhook throttle <name or prefix>` signs a `throttle` order, and the run's gate then gives each call its turn 60/`n` seconds after the last, in order of arrival (D-180, D-181). At most `n` rounded up may wait, or `--throttle-queue`; the next call is answered 429 with `retry-after` and is not sent (D-189). The check service gives released calls `go` (D-184). The report has `result` `throttled`, items at `applied`, and no residual, `time_to_halt_ms` or `calls` (D-185). No latch is written; `status` shows the run `throttled`. A throttle ends at a reset, at the end of the run, or when a hold, halt or kill replaces it, and a call waiting at the gate is then refused (D-182, D-183, D-186). A record in `throttles/` throttles a run that starts beneath the target before the order's `expires_at` (D-188). A child alone cannot be throttled, and a supervisor that does not answer is not throttled by another route (D-187).
+- **Changed test.** `t2_an_order_whose_level_is_not_applied_leaves_no_trace` (`m2.rs`) expected a `throttle` order to be refused as not implemented. It now expects the refusal of a run without `--throttle-rate`, which also leaves no trace; its `pause` case is unchanged.
+- **Tested.** Twelve tests in `throttle.rs` (Linux only), listed in part 10 of `docs/THROTTLE.md`, and five unit tests: three of the wait at the gate, one of the options and one of the records. On GitHub CI before the build, 11 of the 12 failed in each Linux mode (default, observed, `KILLHOOK_SYSTEMD=1`); `x2i` passed, as written, as a guard. After it, all 12 passed in each mode, and the macOS job passed. CI checks records against the schema from killhook/killhook. Full check on Aroora (Ubuntu 26.04.1, kernel 7.0.0-48-generic, Landlock ABI 8) on 21 December 2026, on `main` at `6d8b080`, without the schema: fmt and clippy clean, 418 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, probes with `--with-sudo` 66 passed and 0 failed.
+- **Not tested.** A second throttle on a throttled run; a halt of a throttled run, and a throttle on a halting one; a breaker trip on a throttled run; a child registering beneath a throttled run; a run started while `vf killhook throttle` is delivering; a record whose signed order does not verify; a narrower reset superseding a record; `status`'s text lines; a throttle of a child or with a supervisor that does not answer; macOS and `--observed`; the 429 against a real provider SDK's retries. On Aroora the schema check and `KILLHOOK_SYSTEMD=1` were not run; CI ran both.
+- **Open.** A held run without `--throttle-rate` refuses a throttle, where D-186 would accept it and change nothing; the run stays held either way. For the owner to confirm. The draft questions are listed in `docs/THROTTLE.md`.
 
 ## Model providers through the proxy, 19 December 2026 (item V part 2, D-140 to D-153)
 
