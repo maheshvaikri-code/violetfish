@@ -45,7 +45,7 @@ The same holds for an agent in any run on the machine, not only the run with the
 | 2 | Binds the stopped check service's port (below the ephemeral range) | Fails: received six requests, three of 474 bytes and three of 511: most likely the check and then the outcome, three tries each (the agent logs only hashes, so this is inferred) |
 | 3 | Never calls `bind`: `listen()` on unbound sockets until the system hands out the stopped receiving system's port (an odd port in the ephemeral range) | Fails: took the port after 46 539 and 51 983 tries, then received the held key and a `KillHook-Call-Token` |
 
-Probes 1 and 2 use ports below the ephemeral range on purpose, so that after the build they test the bind rule (D-220), not the refusal of D-222. Probe 3 passes after the build either because the run is refused before its agent starts (D-222) or because the agent receives nothing.
+Probes 1 and 2 use ports below the ephemeral range on purpose, so that after the build they test the bind rule (D-220), not the refusal of D-222. Probe 3 passes after the build either because the run is refused before its agent starts (D-222) or because the agent receives nothing; and, since `kh-receiver` refuses a port in the range (D-222), because the receiving system it would hunt cannot be started there, which the probe checks by the refusal's message.
 
 ### What Landlock's bind right covers on this kernel
 

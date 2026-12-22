@@ -59,7 +59,9 @@ pub struct CheckAddress {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
-    /// The loopback address, always listened on.
+    /// The loopback address, always listened on. Its port, like every
+    /// `also_listen` port, must be below the ephemeral range, and not 0:
+    /// refused at start, not here, since the range is read then (D-222).
     pub listen: SocketAddr,
     /// More addresses to listen on, each named, such as Docker's bridge
     /// address, so that a container can reach the receiver (D-156).

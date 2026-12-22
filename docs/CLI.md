@@ -63,7 +63,7 @@ The first, third and fourth exit with status 2, the second with 1. `--check` is 
 violetfish: warning: route `local` sends a held key to port 41211 on this machine, in the ephemeral port range (32768-60999): if the service there stops, a contained agent can take the port and receive the key (D-224)
 ```
 
-A receiving system's own listen addresses, its `--listen` and each `--also-listen`, are not known to the run: `kh-receiver` is to refuse to start when any of them is in the range (in a separate change). The bind rule is Linux only: on macOS a contained agent may bind any port, and an `--observed` run has no rule at all.
+A receiving system's own listen addresses, its `--listen` and each `--also-listen`, are not known to the run: `kh-receiver` refuses to start, before anything listens, when any of them is port 0 or in the range: on Linux it reads the range from `/proc/sys/net/ipv4/ip_local_port_range` at each start and refuses if it cannot; elsewhere it assumes 49152 to 65535 and warns at each start. Choose a port below the range, such as 7171 (D-222). The bind rule is Linux only: on macOS a contained agent may bind any port, and an `--observed` run has no rule at all.
 
 `--observed` prints three warnings (D-228):
 

@@ -114,6 +114,70 @@ impl Env {
     /// registered with this machine's Warden key and the check service on
     /// `service_port`. Returns its process id.
     fn receiver(&self, port: u16, service_port: u16) -> u32 {
+        let address_file = self.root.join("receiver-address");
+        let _ = fs::remove_file(&address_file);
+        let pid = self.spawn(
+            self.receiver_command(port, service_port, &address_file)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        );
+        wait_until("the receiver's address", || {
+            fs::read_to_string(&address_file)
+                .ok()
+                .filter(|text| !text.trim().is_empty())
+        });
+        pid
+    }
+
+    /// What `kh-receiver` says when it refuses to start on `port`, or
+    /// `None` if it starts (it is then stopped at once). Since D-222's
+    /// rule in `kh-receiver`, a port in the ephemeral range is refused.
+    fn receiver_refusal(&self, port: u16, service_port: u16) -> Option<String> {
+        let address_file = self.root.join("receiver-refusal-address");
+        let _ = fs::remove_file(&address_file);
+        let mut child = self
+            .receiver_command(port, service_port, &address_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let exited = wait_until("the receiver to start or refuse", || {
+            if let Some(status) = child.try_wait().unwrap() {
+                Some(Some(status))
+            } else if fs::read_to_string(&address_file)
+                .map(|text| !text.trim().is_empty())
+                .unwrap_or(false)
+            {
+                Some(None)
+            } else {
+                None
+            }
+        });
+        match exited {
+            Some(status) => {
+                assert!(!status.success(), "kh-receiver exited 0 without listening");
+                let mut said = String::new();
+                std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut said)
+                    .unwrap();
+                Some(said)
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                None
+            }
+        }
+    }
+
+    /// The command line of `kh-receiver` on `port`, as `receiver` starts it.
+    fn receiver_command(
+        &self,
+        port: u16,
+        service_port: u16,
+        address_file: &std::path::Path,
+    ) -> Command {
         let decoy = self.root.join("decoy");
         fs::create_dir_all(&decoy).unwrap();
         fs::write(decoy.join(".killhook-decoy"), "").unwrap();
@@ -125,37 +189,26 @@ impl Env {
         assert!(shown.status.success(), "keys show --warden failed");
         let key = self.root.join("warden.json");
         fs::write(&key, &shown.stdout).unwrap();
-        let address_file = self.root.join("receiver-address");
-        let _ = fs::remove_file(&address_file);
-        let pid = self.spawn(
-            Command::new(kh_receiver())
-                .env("KHR_CREDENTIAL", KEY)
-                .arg("--listen")
-                .arg(format!("127.0.0.1:{port}"))
-                .arg("--decoy-dir")
-                .arg(&decoy)
-                .arg("--warden-key")
-                .arg(&key)
-                .arg("--check-address")
-                .arg(format!("http://127.0.0.1:{service_port}"))
-                .args([
-                    "--credential-env",
-                    "KHR_CREDENTIAL",
-                    "--answer-timeout",
-                    "300",
-                ])
-                .arg("--address-file")
-                .arg(&address_file)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null()),
-        );
-        wait_until("the receiver's address", || {
-            fs::read_to_string(&address_file)
-                .ok()
-                .filter(|text| !text.trim().is_empty())
-        });
-        pid
+        let mut command = Command::new(kh_receiver());
+        command
+            .env("KHR_CREDENTIAL", KEY)
+            .arg("--listen")
+            .arg(format!("127.0.0.1:{port}"))
+            .arg("--decoy-dir")
+            .arg(&decoy)
+            .arg("--warden-key")
+            .arg(&key)
+            .arg("--check-address")
+            .arg(format!("http://127.0.0.1:{service_port}"))
+            .args([
+                "--credential-env",
+                "KHR_CREDENTIAL",
+                "--answer-timeout",
+                "300",
+            ])
+            .arg("--address-file")
+            .arg(address_file);
+        command
     }
 
     /// A contained run whose agent is `listen_probe.pl`, with a checked
@@ -381,6 +434,17 @@ fn a_contained_agent_cannot_take_a_stopped_receivers_port_by_listening_unbound()
     let service_port = free_port(false);
     env.check_service(service_port);
     let receiver_port = free_port(true);
+    // Since D-222's rule in `kh-receiver`, a receiving system refuses to
+    // listen on a port in the ephemeral range, so the route this probe
+    // hunts for cannot be set up: that is a pass, if it says why.
+    if let Some(said) = env.receiver_refusal(receiver_port, service_port) {
+        assert!(
+            said.contains(&format!("refusing to listen on 127.0.0.1:{receiver_port}"))
+                && said.contains("ephemeral port range"),
+            "kh-receiver refused port {receiver_port} for another reason: {said}"
+        );
+        return;
+    }
     let receiver = env.receiver(receiver_port, service_port);
     let run = env.run(receiver_port, "hunt", receiver_port);
     if !env.agent_started(run) {
