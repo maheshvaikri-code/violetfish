@@ -2,7 +2,7 @@
 
 The reference receiving MCP server for the KillHook call token in MCP `_meta`: draft Section 8.4's second form ("In the Model Context Protocol [MCP] it is carried in the `_meta` member of the request under the key `dev.killhook/call-token`"), as designed in `docs/MCP-CALL-TOKEN.md` (D-193, D-194, D-197, D-198, D-240). It is for tests and for AgentOutlaw's benchmark, not for production.
 
-It depends on no KillHook crate (D-198, as D-82 for `kh-receiver`). The wire records, D-73's digest, the HTTP reader and writer, the check client's transport, the times and the options it shares with `kh-receiver` are `kh-receiver`'s library, used unchanged; `kh-receiver` itself is not changed. The parts of the commit check loop that `kh-receiver` keeps private (asking for a go, one try, sending an outcome) are written again here; whether `kh-receiver` should export them instead is open (see "Open" below).
+It depends on no KillHook crate (D-198, as D-82 for `kh-receiver`). The wire records, D-73's digest, the HTTP reader and writer, the check client's transport, the times and the options it shares with `kh-receiver` are `kh-receiver`'s library. So is the commit check loop itself: asking at a step until a go or an abort, one try, the wait limit and the tries, checking again when a go runs out before the append, and sending the outcome are `kh_receiver::check`, which `kh-receiver` exports for this server and uses itself (the owner, 21 December 2026). The server gives it what differs: its events carry `jsonrpc_id`, a caller's hang-up cancels a call before each try and before the append, the effect is appending `arguments.line`, and its log lines begin `kh-mcp-receiver:`.
 
 It speaks the subset of MCP revision **2026-07-28** over Streamable HTTP that tests need, written by hand: one endpoint, `POST /mcp`, on loopback and on any other address named with `--also-listen`. It acts only on a decoy directory, one holding `.killhook-decoy`, and refuses to start on any other.
 
@@ -143,14 +143,13 @@ It does not compare the token's `expires_at` with its clock; the check service d
 
 ## Open
 
-- **The check loop is copied from `kh-receiver`**, which keeps it private, where D-198 says this server uses `kh-receiver`'s library. Whether `kh-receiver` should export it instead is asked of the owner.
 - **A commit delay per call** (AgentOutlaw's request, D-240): not built. The commit delay is the server's, one for all its calls.
 
 ## Dependencies
 
 | Crate | Why |
 | --- | --- |
-| `kh-receiver` (path) | The wire records, D-73's digest, the HTTP reader and writer, the check client's transport, the times, and the options shared with `kh-receiver` (D-198) |
+| `kh-receiver` (path) | The wire records, D-73's digest, the HTTP reader and writer, the commit check loop (`kh_receiver::check`), the times, and the options shared with `kh-receiver` (D-198) |
 | `serde_json` | Reads JSON-RPC requests; writes answers and events |
 | `sha2`, default features off | `body_sha256` |
 | `ed25519-dalek` (tests only) | The tests' stub Warden signs tokens and verdicts |

@@ -9,7 +9,10 @@
 //! digest (reason 22), retries and duplicates (reason 23), a `final` call
 //! checked at step 1, a `pending` call checked at step 1, accepted, held
 //! for the commit delay and checked at step 2 (D-83, D-84), the wait
-//! limit (21), unanswered tries (24), one outcome per call. What differs
+//! limit (21), unanswered tries (24), one outcome per call. Asking for a
+//! verdict, the wait limit, the tries and sending the outcome are
+//! `kh-receiver`'s own check loop, `kh_receiver::check`, not a copy (the
+//! owner, 21 December 2026). What differs
 //! is MCP: where the token is (D-193), what is digested (D-194), how the
 //! caller is answered (JSON or SSE), cancellation by a client that hangs
 //! up, `input_required` (D-197), and the event log's `jsonrpc_id` (D-240).
@@ -24,11 +27,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kh_receiver::config::{CheckAddress, Times};
+use kh_receiver::check::{Aborted, Checker};
 use kh_receiver::http::{self, ReadError, Request};
 use kh_receiver::receiver::{DECOY_MARKER, LINES_FILE};
 use kh_receiver::time;
-use kh_receiver::wire::{self, outcome, CallToken, Class, Verdict, WardenKey, CALL_TOKEN_HEADER};
+use kh_receiver::wire::{self, outcome, CallToken, Class, WardenKey, CALL_TOKEN_HEADER};
 use serde_json::{json, Value};
 
 use crate::config::{Options, Respond};
@@ -172,11 +175,14 @@ impl Server {
                 events,
                 plain_calls: AtomicU64::new(0),
                 started_ms: time::now_ms(),
-                key,
+                checker: Checker::new(
+                    key,
+                    base.check_address.clone(),
+                    base.times,
+                    "kh-mcp-receiver",
+                ),
                 credential,
                 plain,
-                check: base.check_address.clone(),
-                times: base.times,
                 respond: options.respond,
                 input_required: options.input_required,
                 lines,
@@ -301,6 +307,12 @@ enum Finish {
     Cancelled,
     /// Answered `input_required`, with this `requestState` (D-197).
     InputRequired(String),
+}
+
+impl From<Aborted> for Finish {
+    fn from(aborted: Aborted) -> Finish {
+        Finish::Aborted(aborted.0)
+    }
 }
 
 /// A `tools/call` result, for a call that is still in progress (None) or
@@ -577,11 +589,11 @@ struct Shared {
     events: Option<Mutex<File>>,
     plain_calls: AtomicU64,
     started_ms: i64,
-    key: WardenKey,
+    /// The Warden's key, the check address, the times, and `kh-receiver`'s
+    /// check loop that uses them.
+    checker: Checker,
     credential: String,
     plain: Option<String>,
-    check: CheckAddress,
-    times: Times,
     respond: Respond,
     input_required: bool,
     lines: PathBuf,
@@ -877,7 +889,7 @@ impl Shared {
             Some(Value::String(token)) => token,
             Some(_) => return Err(refused(403, id, "the call token is not a string")),
         };
-        let verified = wire::verify_call_token(token, &self.key)
+        let verified = wire::verify_call_token(token, &self.checker.key)
             .map_err(|e| refused(403, id, &format!("the call token does not verify: {e}")))?;
         let (emptied, value) =
             mcp::emptied_body(&request.body).map_err(|e| refused(400, id, &e))?;
@@ -1052,10 +1064,14 @@ impl Shared {
         }
         caller.open(call.progress_token.as_deref());
         let mut first_check = None;
+        let events = |name: &str, extra: Value| self.call_event(token, raw_id, name, extra);
         if token.class == Class::Pending {
             // Step 1: prepared. On go, accept and hold for the commit delay.
-            let cancelled = || caller.cancelled();
-            if let Err(finish) = self.obtain_go(token, raw_id, 1, &mut first_check, &cancelled) {
+            let cancelled = || caller.cancelled().then_some(Finish::Cancelled);
+            if let Err(finish) =
+                self.checker
+                    .obtain_go(token, 1, &mut first_check, &events, &cancelled)
+            {
                 return self.end(token, raw_id, finish, Some(caller));
             }
             if caller.cancelled() {
@@ -1063,7 +1079,7 @@ impl Shared {
             }
             self.call_event(token, raw_id, "prepared", json!({}));
             caller.answer(&accepted(&token.id));
-            thread::sleep(Duration::from_millis(self.times.commit_delay_ms));
+            thread::sleep(Duration::from_millis(self.checker.times.commit_delay_ms));
             // Answered: the caller's hang-up is no longer a cancellation.
             let finish = self.commit(token, raw_id, 2, &call.line, &mut first_check, &|| false);
             self.end(token, raw_id, finish, None);
@@ -1078,7 +1094,8 @@ impl Shared {
 
     /// Checks at `step`, the last before the effect, and appends the line
     /// within the go validity of a go; a go that ran out first is asked for
-    /// again at the same step (D-84).
+    /// again at the same step (D-84). `cancelled` is the caller's hang-up,
+    /// looked at before each try and just before the append.
     fn commit(
         &self,
         token: &CallToken,
@@ -1088,17 +1105,15 @@ impl Shared {
         first_check: &mut Option<Instant>,
         cancelled: &dyn Fn() -> bool,
     ) -> Finish {
-        loop {
-            match self.obtain_go(token, raw_id, step, first_check, cancelled) {
-                Err(finish) => return finish,
-                Ok(valid_until) => {
-                    if let Some(finish) = self.append_within(line, valid_until, cancelled) {
-                        return finish;
-                    }
-                    log(&format!("call {}: the go ran out; asking again", token.id));
-                }
-            }
-        }
+        let events = |name: &str, extra: Value| self.call_event(token, raw_id, name, extra);
+        self.checker.commit(
+            token,
+            step,
+            first_check,
+            &events,
+            &|| cancelled().then_some(Finish::Cancelled),
+            &|valid_until| self.append_within(line, valid_until, cancelled),
+        )
     }
 
     /// Records how a call ended, answers the caller unless it hung up, and
@@ -1127,105 +1142,7 @@ impl Shared {
             Finish::Aborted(_) | Finish::Cancelled | Finish::InputRequired(_) => outcome::ABORTED,
             Finish::Indeterminate => outcome::INDETERMINATE,
         };
-        self.send_outcome(token, code, &at);
-    }
-
-    /// Asks at `step` until a go, which it returns with the instant it stops
-    /// being valid, or how the call ends: an abort with the Warden's
-    /// reason, 21 at the wait limit, 24 when no try is answered, or a
-    /// cancellation by the caller.
-    fn obtain_go(
-        &self,
-        token: &CallToken,
-        raw_id: &str,
-        step: u64,
-        first_check: &mut Option<Instant>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Instant, Finish> {
-        let body = wire::check_body(&token.jws, step);
-        let limit = Duration::from_millis(self.times.wait_limit_ms);
-        loop {
-            let first = *first_check.get_or_insert_with(Instant::now);
-            let mut answered = None;
-            for attempt in 1..=self.times.tries {
-                if cancelled() {
-                    return Err(Finish::Cancelled);
-                }
-                self.call_event(
-                    token,
-                    raw_id,
-                    "check",
-                    json!({ "step": step, "try": attempt }),
-                );
-                match self.ask(&token.id, step, &body) {
-                    Ok(answer) => {
-                        let verdict = match answer.0 {
-                            Verdict::Go => json!({ "step": step, "verdict": "go" }),
-                            Verdict::Wait => json!({ "step": step, "verdict": "wait" }),
-                            Verdict::Abort(reason) => {
-                                json!({ "step": step, "verdict": "abort", "reason": reason })
-                            }
-                        };
-                        self.call_event(token, raw_id, "verdict", verdict);
-                        answered = Some(answer);
-                        break;
-                    }
-                    Err(e) => {
-                        log(&format!(
-                            "call {} step {step}: try {attempt} unanswered: {e}",
-                            token.id
-                        ));
-                        self.call_event(
-                            token,
-                            raw_id,
-                            "unanswered",
-                            json!({ "step": step, "try": attempt, "error": e }),
-                        );
-                    }
-                }
-            }
-            match answered {
-                None => return Err(Finish::Aborted(24)),
-                Some((Verdict::Go, valid_until)) => return Ok(valid_until),
-                Some((Verdict::Abort(reason), _)) => return Err(Finish::Aborted(reason)),
-                Some((Verdict::Wait, _)) => {
-                    let waited = first.elapsed();
-                    if waited >= limit {
-                        return Err(Finish::Aborted(21));
-                    }
-                    let recheck = Duration::from_millis(self.times.recheck_ms);
-                    thread::sleep(recheck.min(limit - waited));
-                    if first.elapsed() >= limit {
-                        return Err(Finish::Aborted(21));
-                    }
-                }
-            }
-        }
-    }
-
-    /// One try: sends the check and verifies the verdict (D-72, D-74). A
-    /// verdict that does not verify is no answer.
-    fn ask(&self, call_id: &str, step: u64, body: &str) -> Result<(Verdict, Instant), String> {
-        let timeout = Duration::from_millis(self.times.answer_timeout_ms);
-        let (status, answer) = http::post_json(self.check.addr, &self.check.path, body, timeout)?;
-        let arrived = Instant::now();
-        let arrived_ms = time::now_ms();
-        if status != 200 {
-            return Err(format!("status {status}"));
-        }
-        let jws = std::str::from_utf8(&answer).map_err(|_| "the answer is not text")?;
-        let validity = self.times.go_validity_ms;
-        let verified = wire::verify_verdict(
-            jws.trim(),
-            &self.key,
-            call_id,
-            step,
-            body,
-            arrived_ms,
-            validity,
-        )?;
-        let left = validity.saturating_sub(u64::try_from(verified.age_ms).unwrap_or(u64::MAX));
-        Ok((verified.verdict, arrived + Duration::from_millis(left)))
+        self.checker.send_outcome(token, code, &at);
     }
 
     /// Appends `line` if `valid_until` has not passed and the caller has not
@@ -1265,26 +1182,6 @@ impl Shared {
             .append(true)
             .open(&self.lines)
             .and_then(|mut file| file.write_all(&bytes))
-    }
-
-    /// Sends one outcome to the check address, trying as for a check.
-    fn send_outcome(&self, token: &CallToken, code: u8, at: &str) {
-        let body = wire::outcome_body(&token.jws, code, at);
-        let timeout = Duration::from_millis(self.times.answer_timeout_ms);
-        for attempt in 1..=self.times.tries {
-            match http::post_json(self.check.addr, &self.check.path, &body, timeout) {
-                Ok((204, _)) => return,
-                Ok((status, _)) => log(&format!(
-                    "call {}: outcome try {attempt}: status {status}",
-                    token.id
-                )),
-                Err(e) => log(&format!("call {}: outcome try {attempt}: {e}", token.id)),
-            }
-        }
-        log(&format!(
-            "call {}: the outcome was not acknowledged",
-            token.id
-        ));
     }
 
     // ------------------------------------------------------------ plain calls
@@ -1328,7 +1225,7 @@ impl Shared {
             if let Some(caller) = caller.take() {
                 caller.answer(&accepted(&id));
             }
-            thread::sleep(Duration::from_millis(self.times.commit_delay_ms));
+            thread::sleep(Duration::from_millis(self.checker.times.commit_delay_ms));
         }
         let written = {
             let _whole_lines = lock(&self.append);

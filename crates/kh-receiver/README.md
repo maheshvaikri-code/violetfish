@@ -2,6 +2,8 @@
 
 The reference receiving system for the KillHook commit check: draft Section 8, "Commit Check for Released Calls", as designed in `docs/COMMIT-CHECK.md`, part 5. It is a separate program that depends on no KillHook crate, not even `killhook-proto` (D-82). It reads call tokens and verdicts, and writes checks and outcomes, only as the draft and the [upstream schema](https://github.com/killhook/killhook/blob/main/schema/killhook.schema.json) describe them, with the provisional wire decisions D-72 to D-74, D-83 and D-84. It speaks plain HTTP/1.1, written by hand, on loopback and on any other address named with `--also-listen`.
 
+Its library is also used by `kh-mcp-receiver`, the reference receiving MCP server (D-198). Its check loop, `kh_receiver::check` (asking at a step until a go or an abort, one try, the wait limit and the tries, sending the outcome), is public for that server; `kh-receiver` itself uses it unchanged, and never lets a caller cancel a call.
+
 It acts only on a decoy directory: one holding `.killhook-decoy`. It refuses to start on any other.
 
 ## Usage

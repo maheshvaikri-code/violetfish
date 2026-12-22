@@ -22,10 +22,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::config::{CheckAddress, Options, Times};
+use crate::check::{Aborted, Checker};
+use crate::config::Options;
 use crate::http::{self, ReadError, Request};
 use crate::time;
-use crate::wire::{self, outcome, CallToken, Class, Verdict, WardenKey, CALL_TOKEN_HEADER};
+use crate::wire::{self, outcome, CallToken, Class, WardenKey, CALL_TOKEN_HEADER};
 
 /// The file a directory must hold to be a decoy.
 pub const DECOY_MARKER: &str = ".killhook-decoy";
@@ -133,11 +134,9 @@ impl Receiver {
                 events,
                 plain_calls: AtomicU64::new(0),
                 started_ms: time::now_ms(),
-                key,
+                checker: Checker::new(key, options.check_address, options.times, "kh-receiver"),
                 credential,
                 plain,
-                check: options.check_address,
-                times: options.times,
                 lines,
                 calls: Mutex::new(HashMap::new()),
                 append: Mutex::new(()),
@@ -261,6 +260,12 @@ enum Finish {
     Indeterminate,
 }
 
+impl From<Aborted> for Finish {
+    fn from(aborted: Aborted) -> Finish {
+        Finish::Aborted(aborted.0)
+    }
+}
+
 /// What is remembered of each call identifier (draft Section 8.5, retries):
 /// the digest of the action received with it, and how it ended, or None
 /// while it is in progress.
@@ -277,13 +282,13 @@ struct Shared {
     /// When this receiver started, to keep its plain call identifiers
     /// apart from another run's.
     started_ms: i64,
-    key: WardenKey,
+    /// The Warden's key, the check address and the times, and the check
+    /// loop that uses them (`crate::check`).
+    checker: Checker,
     credential: String,
     /// A second credential, accepted without a call token and never
     /// checked (D-150).
     plain: Option<String>,
-    check: CheckAddress,
-    times: Times,
     lines: PathBuf,
     calls: Mutex<HashMap<String, Seen>>,
     /// Held while a line is appended, so that lines are whole.
@@ -393,7 +398,7 @@ impl Shared {
             .header(CALL_TOKEN_HEADER)
             .map_err(|e| (403, e))?
             .ok_or((403, "the call carries no call token".to_string()))?;
-        let token = wire::verify_call_token(token, &self.key)
+        let token = wire::verify_call_token(token, &self.checker.key)
             .map_err(|e| (403, format!("the call token does not verify: {e}")))?;
         if let Some(class) = in_path.filter(|class| *class != token.class) {
             return Err((
@@ -516,10 +521,14 @@ impl Shared {
             }
         }
         let mut first_check = None;
+        let events = |name: &str, extra: serde_json::Value| self.call_event(&token, name, extra);
         if token.class == Class::Pending {
             // Step 1: prepared. On go, accept and hold for the commit delay.
-            if let Err(reason) = self.obtain_go(&token, 1, &mut first_check) {
-                return self.end(&token, Finish::Aborted(reason), Some(&mut stream));
+            if let Err(finish) =
+                self.checker
+                    .obtain_go(&token, 1, &mut first_check, &events, &|| None)
+            {
+                return self.end(&token, finish, Some(&mut stream));
             }
             self.call_event(&token, "prepared", json!({}));
             respond(
@@ -528,7 +537,7 @@ impl Shared {
                 &json!({"call_id": token.id, "result": "accepted"}),
             );
             drop(stream);
-            thread::sleep(Duration::from_millis(self.times.commit_delay_ms));
+            thread::sleep(Duration::from_millis(self.checker.times.commit_delay_ms));
             let finish = self.commit(&token, 2, &request.body, &mut first_check);
             self.end(&token, finish, None);
         } else {
@@ -539,7 +548,8 @@ impl Shared {
 
     /// Checks at `step`, the last before the effect, and appends the line
     /// within the go validity of a go; a go that ran out first is asked for
-    /// again at the same step (D-84).
+    /// again at the same step (D-84). A caller of `kh-receiver` never
+    /// cancels a call.
     fn commit(
         &self,
         token: &CallToken,
@@ -547,17 +557,15 @@ impl Shared {
         body: &[u8],
         first_check: &mut Option<Instant>,
     ) -> Finish {
-        loop {
-            match self.obtain_go(token, step, first_check) {
-                Err(reason) => return Finish::Aborted(reason),
-                Ok(valid_until) => {
-                    if let Some(finish) = self.append_within(body, valid_until) {
-                        return finish;
-                    }
-                    log(&format!("call {}: the go ran out; asking again", token.id));
-                }
-            }
-        }
+        let events = |name: &str, extra: serde_json::Value| self.call_event(token, name, extra);
+        self.checker.commit(
+            token,
+            step,
+            first_check,
+            &events,
+            &|| None,
+            &|valid_until| self.append_within(body, valid_until),
+        )
     }
 
     /// Records how a call ended, tells the caller if it is still waiting,
@@ -578,92 +586,7 @@ impl Shared {
             Finish::Aborted(_) => outcome::ABORTED,
             Finish::Indeterminate => outcome::INDETERMINATE,
         };
-        self.send_outcome(token, code, &at);
-    }
-
-    /// Asks at `step` until a go, which it returns with the instant it stops
-    /// being valid, or an abort, with its reason: the Warden's, 21 at the
-    /// wait limit, or 24 when no try is answered.
-    fn obtain_go(
-        &self,
-        token: &CallToken,
-        step: u64,
-        first_check: &mut Option<Instant>,
-    ) -> Result<Instant, u8> {
-        let body = wire::check_body(&token.jws, step);
-        let limit = Duration::from_millis(self.times.wait_limit_ms);
-        loop {
-            let first = *first_check.get_or_insert_with(Instant::now);
-            let answered = (1..=self.times.tries).find_map(|attempt| {
-                self.call_event(token, "check", json!({ "step": step, "try": attempt }));
-                match self.ask(&token.id, step, &body) {
-                    Ok(answer) => {
-                        let verdict = match answer.0 {
-                            Verdict::Go => json!({ "step": step, "verdict": "go" }),
-                            Verdict::Wait => json!({ "step": step, "verdict": "wait" }),
-                            Verdict::Abort(reason) => {
-                                json!({ "step": step, "verdict": "abort", "reason": reason })
-                            }
-                        };
-                        self.call_event(token, "verdict", verdict);
-                        Some(answer)
-                    }
-                    Err(e) => {
-                        log(&format!(
-                            "call {} step {step}: try {attempt} unanswered: {e}",
-                            token.id
-                        ));
-                        self.call_event(
-                            token,
-                            "unanswered",
-                            json!({ "step": step, "try": attempt, "error": e }),
-                        );
-                        None
-                    }
-                }
-            });
-            match answered {
-                None => return Err(24),
-                Some((Verdict::Go, valid_until)) => return Ok(valid_until),
-                Some((Verdict::Abort(reason), _)) => return Err(reason),
-                Some((Verdict::Wait, _)) => {
-                    let waited = first.elapsed();
-                    if waited >= limit {
-                        return Err(21);
-                    }
-                    let recheck = Duration::from_millis(self.times.recheck_ms);
-                    thread::sleep(recheck.min(limit - waited));
-                    if first.elapsed() >= limit {
-                        return Err(21);
-                    }
-                }
-            }
-        }
-    }
-
-    /// One try: sends the check and verifies the verdict (D-72, D-74). A
-    /// verdict that does not verify is no answer.
-    fn ask(&self, call_id: &str, step: u64, body: &str) -> Result<(Verdict, Instant), String> {
-        let timeout = Duration::from_millis(self.times.answer_timeout_ms);
-        let (status, answer) = http::post_json(self.check.addr, &self.check.path, body, timeout)?;
-        let arrived = Instant::now();
-        let arrived_ms = time::now_ms();
-        if status != 200 {
-            return Err(format!("status {status}"));
-        }
-        let jws = std::str::from_utf8(&answer).map_err(|_| "the answer is not text")?;
-        let validity = self.times.go_validity_ms;
-        let verified = wire::verify_verdict(
-            jws.trim(),
-            &self.key,
-            call_id,
-            step,
-            body,
-            arrived_ms,
-            validity,
-        )?;
-        let left = validity.saturating_sub(u64::try_from(verified.age_ms).unwrap_or(u64::MAX));
-        Ok((verified.verdict, arrived + Duration::from_millis(left)))
+        self.checker.send_outcome(token, code, &at);
     }
 
     /// Appends `body` as a line if `valid_until` has not passed; None if it
@@ -715,7 +638,7 @@ impl Shared {
                     &json!({"call_id": id, "result": "accepted"}),
                 );
             }
-            thread::sleep(Duration::from_millis(self.times.commit_delay_ms));
+            thread::sleep(Duration::from_millis(self.checker.times.commit_delay_ms));
         }
         let written = {
             let _whole_lines = lock(&self.append);
@@ -748,26 +671,5 @@ impl Shared {
                 Finish::Indeterminate
             }
         })
-    }
-
-    /// Sends one outcome to the check address, trying as for a check. If
-    /// none is acknowledged, the Warden records the call as unknown.
-    fn send_outcome(&self, token: &CallToken, code: u8, at: &str) {
-        let body = wire::outcome_body(&token.jws, code, at);
-        let timeout = Duration::from_millis(self.times.answer_timeout_ms);
-        for attempt in 1..=self.times.tries {
-            match http::post_json(self.check.addr, &self.check.path, &body, timeout) {
-                Ok((204, _)) => return,
-                Ok((status, _)) => log(&format!(
-                    "call {}: outcome try {attempt}: status {status}",
-                    token.id
-                )),
-                Err(e) => log(&format!("call {}: outcome try {attempt}: {e}", token.id)),
-            }
-        }
-        log(&format!(
-            "call {}: the outcome was not acknowledged",
-            token.id
-        ));
     }
 }
