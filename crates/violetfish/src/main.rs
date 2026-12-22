@@ -2361,6 +2361,43 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    /// D-191, D-196: `--mcp` needs `--check` on the same route, and goes to
+    /// the supervisor with `--mcp-drain`, which needs `--mcp`.
+    #[test]
+    fn mcp_needs_check_on_its_route_and_goes_to_the_supervisor() {
+        let with = |more: &[&str]| {
+            let mut list = vec![
+                "--upstream",
+                "tools=http://127.0.0.1:9999",
+                "--key-env",
+                "K@tools",
+            ];
+            list.extend_from_slice(more);
+            list.extend_from_slice(&["--", "sh"]);
+            parse_run(&args(&list))
+        };
+        let error = with(&["--mcp", "tools"]).unwrap_err();
+        assert!(error.contains("--mcp tools needs --check tools"), "{error}");
+        let error = with(&["--check", "tools=final", "--mcp-drain", "9"]).unwrap_err();
+        assert!(error.contains("--mcp-drain needs --mcp"), "{error}");
+        for bad in ["0", "-1", "soon"] {
+            let error = with(&["--mcp", "tools", "--mcp-drain", bad]).unwrap_err();
+            assert!(error.contains("--mcp-drain"), "{bad}: {error}");
+        }
+        let error = with(&["--mcp", "Tools"]).unwrap_err();
+        assert!(error.contains("--mcp Tools"), "{error}");
+        if cfg!(target_os = "linux") {
+            let parsed = with(&["--check", "tools=final", "--mcp", "tools", "--mcp-drain", "1000"])
+                .unwrap();
+            let proxy = parsed.proxy_args.join(" ");
+            assert!(proxy.contains("--mcp tools"), "{proxy}");
+            assert!(proxy.contains("--mcp-drain 1000"), "{proxy}");
+            let error = with(&["--check", "tools=final", "--mcp", "tools", "--mcp", "tools"])
+                .unwrap_err();
+            assert!(error.contains("--mcp tools: given twice"), "{error}");
+        }
+    }
+
     #[test]
     fn order_args_need_valid_target_and_reason() {
         assert!(parse_order_args(&args(&["anl://alex/coder", "--reason", "stuck"])).is_ok());

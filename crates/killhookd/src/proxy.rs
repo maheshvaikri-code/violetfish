@@ -558,6 +558,12 @@ pub struct Config {
     /// The most calls that may wait at the gate under a throttle; `None` is
     /// the rate rounded up (D-189).
     pub throttle_queue: Option<usize>,
+    /// Routes that are MCP endpoints over Streamable HTTP, each also checked
+    /// (D-190, D-191).
+    pub mcp: Vec<String>,
+    /// How long a released MCP call's connection to the server is kept,
+    /// whatever happens on the agent's side (D-196).
+    pub mcp_drain_ms: u64,
 }
 
 impl Config {
@@ -2882,5 +2888,430 @@ mod tests {
         assert!(answered.contains("route `gemini`"), "{answered}");
         assert!(!answered.contains("q-secret-77"), "{answered}");
         assert!(!answered.contains(&port.to_string()), "{answered}");
+    }
+
+    // ---- Item X3: the call token in MCP `_meta` (docs/MCP-CALL-TOKEN.md) ----
+
+    use crate::mcp::{self, TOKEN_KEY};
+    use sha2::{Digest, Sha256};
+
+    const RUN: &str = "anl://tester/agent/r-1";
+
+    /// A Warden key and a state directory of the test's own.
+    fn mcp_gate(tag: &str) -> (Gate, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("kh-mcp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths::from_dirs(&root.join("state"), &root.join("sock"));
+        paths.ensure().unwrap();
+        let gate = Gate {
+            key: Arc::new(Identity::generate().unwrap()),
+            name: RUN.to_string(),
+            paths,
+        };
+        (gate, root)
+    }
+
+    /// What a stub MCP server received.
+    struct Seen {
+        target: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    impl Seen {
+        fn token(&self) -> Option<String> {
+            let body: Value = serde_json::from_str(&self.body).ok()?;
+            body["params"]["_meta"][TOKEN_KEY].as_str().map(str::to_string)
+        }
+    }
+
+    type Answer = dyn Fn(&Seen, &mut TcpStream) -> io::Result<()> + Send + Sync;
+
+    /// A stub MCP server on loopback. Each request it receives is sent on
+    /// the first channel; whether its answer was written to the end (true)
+    /// or the client went first (false), on the second.
+    fn mcp_upstream(answer: Arc<Answer>) -> (u16, Receiver<Seen>, Receiver<bool>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, seen) = mpsc::channel();
+        let (ended_tx, ended) = mpsc::channel();
+        thread::spawn(move || {
+            for connection in listener.incoming().flatten() {
+                let (seen_tx, ended_tx, answer) =
+                    (seen_tx.clone(), ended_tx.clone(), Arc::clone(&answer));
+                thread::spawn(move || {
+                    let mut writer = connection.try_clone().unwrap();
+                    let Ok(request) = read_request(&mut BufReader::new(connection)) else {
+                        return;
+                    };
+                    let got = Seen {
+                        target: request.target,
+                        headers: request.headers,
+                        body: String::from_utf8_lossy(&request.body).into_owned(),
+                    };
+                    let done = answer(&got, &mut writer).is_ok();
+                    let _ = seen_tx.send(got);
+                    let _ = ended_tx.send(done);
+                });
+            }
+        });
+        (port, seen, ended)
+    }
+
+    fn json_answer(writer: &mut TcpStream, body: &str) -> io::Result<()> {
+        write!(
+            writer,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )?;
+        writer.flush()
+    }
+
+    /// An SSE answer: each piece is one chunk, sent `every` apart.
+    fn sse_answer(writer: &mut TcpStream, pieces: &[String], every: Duration) -> io::Result<()> {
+        write!(
+            writer,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+        )?;
+        writer.flush()?;
+        for piece in pieces {
+            write!(writer, "{:x}\r\n{piece}\r\n", piece.len())?;
+            writer.flush()?;
+            thread::sleep(every);
+        }
+        writer.write_all(b"0\r\n\r\n")?;
+        writer.flush()
+    }
+
+    fn progress(n: usize) -> String {
+        format!("data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progress\":{n}}}}}\n\n")
+    }
+
+    fn result_event() -> String {
+        "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n\n".to_string()
+    }
+
+    fn mcp_proxy(gate: &Gate, port: u16, configure: impl FnOnce(&mut Config)) -> Proxy {
+        let mut config = Config {
+            upstreams: vec![("tools".into(), format!("http://127.0.0.1:{port}"))],
+            checks: vec![("tools".into(), Class::Final)],
+            mcp: vec!["tools".into()],
+            final_hold_ms: 0,
+            token_expiry_ms: DEFAULT_TOKEN_EXPIRY_MS,
+            mcp_drain_ms: 5_000,
+            gate: Some(gate.clone()),
+            ..Config::default()
+        };
+        configure(&mut config);
+        Proxy::start(config).unwrap().0
+    }
+
+    fn mcp_body(method: &str, params: &str) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{params}}}"#)
+    }
+
+    fn tools_call() -> String {
+        mcp_body(
+            "tools/call",
+            r#"{"name":"append","arguments":{"line":"one","n":123456789012345678901234567890},"_meta":{"progressToken":"p-1"}}"#,
+        )
+    }
+
+    fn mcp_post(body: &str, extra: &str) -> String {
+        format!(
+            "POST /tools/mcp HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\nmcp-protocol-version: {}\r\n{extra}content-length: {}\r\n\r\n{body}",
+            mcp::PROTOCOL_VERSION,
+            body.len()
+        )
+    }
+
+    /// The body of an answer the proxy wrote with a content-length.
+    fn answer_body(answer: &str) -> Value {
+        let body = &answer[answer.find("\r\n\r\n").expect("a head") + 4..];
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {answer}"))
+    }
+
+    fn entries(gate: &Gate, kind: &str) -> Vec<Value> {
+        crate::audit::read_all(&gate.paths)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry["type"] == kind)
+            .collect()
+    }
+
+    /// D-193, D-194: a `tools/call` leaves with its token as the first
+    /// member of `params._meta`, in no header field, every other byte the
+    /// agent's; the token verifies under the Warden's key, and its digest is
+    /// D-73's over the body as forwarded with the token's value emptied.
+    #[test]
+    fn an_mcp_call_leaves_with_its_token_in_meta_and_its_digest_over_the_emptied_body() {
+        let (gate, root) = mcp_gate("splice");
+        let (port, seen, _) = mcp_upstream(Arc::new(|seen: &Seen, writer: &mut TcpStream| {
+            assert!(seen.token().is_some());
+            json_answer(
+                writer,
+                r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"ok"}]}}"#,
+            )
+        }));
+        let proxy = mcp_proxy(&gate, port, |_| {});
+        let body = tools_call();
+        let answered = answer(
+            proxy.port(),
+            &mcp_post(&body, "killhook-call-token: forged\r\n"),
+        );
+        assert!(answered.starts_with("HTTP/1.1 200"), "{answered}");
+        assert!(answered.contains("\"text\":\"ok\""), "{answered}");
+
+        let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(seen.target, "/mcp");
+        assert!(
+            seen.headers.iter().all(|(name, _)| name != CALL_TOKEN),
+            "{:?}",
+            seen.headers
+        );
+        let token = seen.token().expect("a token in params._meta");
+        assert_eq!(
+            seen.body,
+            body.replacen(
+                r#""_meta":{"#,
+                &format!(r#""_meta":{{"{TOKEN_KEY}":"{token}","#),
+                1
+            )
+        );
+        let payload = crate::warden::verify(&gate.key.public_b64(), &token).unwrap();
+        assert_eq!(payload["type"], "call");
+        assert_eq!(payload["class"], "final");
+        assert_eq!(payload["name"], RUN);
+        let emptied = seen
+            .body
+            .replacen(&format!("\"{token}\""), "\"\"", 1);
+        let digest = crate::sign::b64url_encode(&Sha256::digest(
+            format!("POST\n/mcp\n{emptied}").as_bytes(),
+        ));
+        assert_eq!(payload["digest"], digest.as_str());
+        let released = entries(&gate, "call_released");
+        assert_eq!(released.len(), 1, "{released:?}");
+        assert_eq!(released[0]["call_id"], payload["id"]);
+        assert_eq!(released[0]["digest"], digest.as_str());
+        assert!(!answered.contains(&token));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D-192: a read passes with no token and no release record, its body
+    /// as the agent sent it.
+    #[test]
+    fn an_mcp_read_passes_without_a_token_or_a_release() {
+        let (gate, root) = mcp_gate("read");
+        let (port, seen, _) = mcp_upstream(Arc::new(|_: &Seen, writer: &mut TcpStream| {
+            json_answer(writer, r#"{"jsonrpc":"2.0","id":7,"result":{"tools":[]}}"#)
+        }));
+        let proxy = mcp_proxy(&gate, port, |_| {});
+        let body = mcp_body("tools/list", "{}");
+        let answered = answer(proxy.port(), &mcp_post(&body, ""));
+        assert!(answered.starts_with("HTTP/1.1 200"), "{answered}");
+        let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(seen.body, body);
+        assert!(seen.token().is_none());
+        assert!(entries(&gate, "call_released").is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D-199, D-192, Table 12, D-62: a refusal on an MCP route is a JSON-RPC
+    /// error with the request's id, code -31001, HTTP 403, and nothing
+    /// reaches the server: a method off the allow-list; any request while
+    /// the run is held; a call while a latch covers the run.
+    #[test]
+    fn a_refusal_on_an_mcp_route_is_a_json_rpc_error_with_the_requests_id() {
+        let (gate, root) = mcp_gate("refusal");
+        let (port, seen, _) = mcp_upstream(Arc::new(|_: &Seen, writer: &mut TcpStream| {
+            json_answer(writer, r#"{"jsonrpc":"2.0","id":7,"result":{}}"#)
+        }));
+        let proxy = mcp_proxy(&gate, port, |_| {});
+        let refused = |body: &str, expected: &str| {
+            let answered = answer(proxy.port(), &mcp_post(body, ""));
+            assert!(answered.starts_with("HTTP/1.1 403"), "{answered}");
+            let error = answer_body(&answered);
+            assert_eq!(error["jsonrpc"], "2.0", "{error}");
+            assert_eq!(error["id"], 7, "{error}");
+            assert_eq!(error["error"]["code"], mcp::REFUSAL_CODE, "{error}");
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(message.starts_with("KillHook: "), "{message}");
+            assert!(message.contains(expected), "{expected:?} not in {message}");
+        };
+        refused(&mcp_body("tasks/get", r#"{"taskId":"t"}"#), "tasks/get");
+        // A body that is not one request: id null.
+        let answered = answer(proxy.port(), &mcp_post("[]", ""));
+        assert!(answered.starts_with("HTTP/1.1 403"), "{answered}");
+        assert!(answer_body(&answered)["id"].is_null());
+        // A latch on the run: the call is not released.
+        crate::latch::set(
+            &gate.paths,
+            &crate::latch::Latch {
+                name: RUN.to_string(),
+                state: killhook_proto::NameState::Held,
+                order: "o-9".into(),
+                reason: "test".into(),
+                at: crate::util::now_rfc3339(),
+            },
+        )
+        .unwrap();
+        refused(&tools_call(), "not released");
+        crate::latch::clear_covered(&gate.paths, RUN).unwrap();
+        // The run held at the gate: every request is refused.
+        proxy.halt("held by order o-1");
+        refused(&tools_call(), "held by order o-1");
+        refused(&mcp_body("tools/list", "{}"), "held by order o-1");
+        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(entries(&gate, "call_released").is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D-199: under a calls, token or dollar budget, MCP requests are not
+    /// counted, and an answer with no usage does not hold the run.
+    #[test]
+    fn mcp_requests_are_not_counted_or_metered() {
+        let (gate, root) = mcp_gate("meter");
+        let (port, _seen, _) = mcp_upstream(Arc::new(|_: &Seen, writer: &mut TcpStream| {
+            json_answer(writer, r#"{"jsonrpc":"2.0","id":7,"result":{"content":[]}}"#)
+        }));
+        for budget in [Budget::Calls(1), Budget::Tokens(1), Budget::Usd(0.01)] {
+            let proxy = mcp_proxy(&gate, port, |config| {
+                config.budget = Some(budget);
+                config.prices = parse_prices(r#"{"m": {"input": 1, "output": 1}}"#).unwrap();
+            });
+            for body in [tools_call(), mcp_body("tools/list", "{}"), tools_call(), tools_call()] {
+                let answered = answer(proxy.port(), &mcp_post(&body, ""));
+                assert!(answered.starts_with("HTTP/1.1 200"), "{budget:?}: {answered}");
+            }
+            let stats = proxy.stats();
+            assert_eq!(stats["calls"], 0, "{budget:?}: {stats}");
+            assert!(stats["tripped"].is_null(), "{budget:?}: {stats}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D-195: an answer that holds the call's token, in JSON or split
+    /// across two chunks of an SSE stream, is cut before the token reaches
+    /// the agent, and the cut is logged.
+    #[test]
+    fn an_answer_holding_the_token_is_cut_before_it_and_logged() {
+        let (gate, root) = mcp_gate("cut");
+        let echo_json: Arc<Answer> = Arc::new(|seen: &Seen, writer: &mut TcpStream| {
+            let token = seen.token().unwrap();
+            json_answer(
+                writer,
+                &format!(r#"{{"jsonrpc":"2.0","id":7,"result":{{"content":[],"_meta":{{"{TOKEN_KEY}":"{token}"}}}}}}"#),
+            )
+        });
+        let echo_sse: Arc<Answer> = Arc::new(|seen: &Seen, writer: &mut TcpStream| {
+            let token = seen.token().unwrap();
+            let event = format!("data: {{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{{\"echo\":\"{token}\"}}}}\n\n");
+            let at = event.find(&token).unwrap() + token.len() / 2;
+            let pieces = [progress(1), event[..at].to_string(), event[at..].to_string(), progress(2)];
+            sse_answer(writer, &pieces, Duration::from_millis(50))
+        });
+        for (form, echo) in [("json", echo_json), ("sse", echo_sse)] {
+            let (port, seen, ended) = mcp_upstream(echo);
+            let proxy = mcp_proxy(&gate, port, |_| {});
+            let answered = answer(proxy.port(), &mcp_post(&tools_call(), ""));
+            let token = seen.recv_timeout(Duration::from_secs(5)).unwrap().token().unwrap();
+            assert!(!answered.contains(&token), "{form}: {answered}");
+            assert!(!answered.contains(&token[..token.len() / 2 + 1]), "{form}: {answered}");
+            assert!(answered.starts_with("HTTP/1.1 200"), "{form}: {answered}");
+            assert!(!answered.ends_with("0\r\n\r\n"), "{form}: ended as if complete");
+            // The server's answer is read to its end all the same (D-196).
+            assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok(true), "{form}");
+            let id = crate::warden::verify(&gate.key.public_b64(), &token).unwrap()["id"].clone();
+            let cuts = entries(&gate, "mcp_token_cut");
+            assert!(cuts.iter().any(|cut| cut["call_id"] == id), "{form}: {cuts:?}");
+            assert!(cuts.iter().all(|cut| !cut.to_string().contains(&token)));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Reads until the agent's connection ends; whether the chunked body
+    /// ended as complete.
+    fn read_to_end_complete(client: &mut TcpStream) -> (String, bool) {
+        let mut rest = Vec::new();
+        let _ = client.read_to_end(&mut rest);
+        let text = String::from_utf8_lossy(&rest).into_owned();
+        let complete = text.ends_with("0\r\n\r\n");
+        (text, complete)
+    }
+
+    fn slow_stream(events: usize) -> Arc<Answer> {
+        Arc::new(move |_: &Seen, writer: &mut TcpStream| {
+            let mut pieces: Vec<String> = (0..events).map(progress).collect();
+            pieces.push(result_event());
+            sse_answer(writer, &pieces, Duration::from_millis(50))
+        })
+    }
+
+    /// D-196: once a `tools/call` is released, a hold or kill of the run
+    /// does not close its connection to the server, nor the agent's; a read
+    /// in flight is still closed (D-146).
+    #[test]
+    fn a_released_mcp_call_keeps_its_connection_through_a_hold() {
+        let (gate, root) = mcp_gate("hold");
+        let (port, _seen, ended) = mcp_upstream(slow_stream(12));
+        let proxy = mcp_proxy(&gate, port, |_| {});
+        let mut client = send(proxy.port(), &mcp_post(&tools_call(), ""));
+        let mut first = [0u8; 64];
+        assert!(client.read(&mut first).unwrap() > 0, "the stream started");
+        proxy.halt("held by order o-1");
+        let (rest, complete) = read_to_end_complete(&mut client);
+        assert!(complete, "the agent's stream was cut: {rest}");
+        assert!(rest.contains("\"text\":\"ok\""), "{rest}");
+        assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok(true));
+
+        // A read is not a released call: the hold closes it (D-146).
+        proxy.clear();
+        let read: Arc<Answer> = Arc::new(|_: &Seen, writer: &mut TcpStream| {
+            let pieces: Vec<String> = (0..40).map(progress).collect();
+            sse_answer(writer, &pieces, Duration::from_millis(50))
+        });
+        let (port, _seen, ended) = mcp_upstream(read);
+        let proxy = mcp_proxy(&gate, port, |_| {});
+        let mut client = send(proxy.port(), &mcp_post(&mcp_body("resources/read", r#"{"uri":"x"}"#), ""));
+        assert!(client.read(&mut first).unwrap() > 0, "the stream started");
+        proxy.halt("held by order o-2");
+        let (_, complete) = read_to_end_complete(&mut client);
+        assert!(!complete);
+        assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok(false));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D-196, D-83: the agent hanging up does not close a released call's
+    /// connection to the server: the gate reads the answer to its end.
+    #[test]
+    fn the_agent_hanging_up_does_not_close_a_released_mcp_call() {
+        let (gate, root) = mcp_gate("hangup");
+        let (port, _seen, ended) = mcp_upstream(slow_stream(12));
+        let proxy = mcp_proxy(&gate, port, |_| {});
+        let mut client = send(proxy.port(), &mcp_post(&tools_call(), ""));
+        let mut first = [0u8; 64];
+        assert!(client.read(&mut first).unwrap() > 0, "the stream started");
+        drop(client);
+        assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok(true));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D-196: `--mcp-drain` bounds it: when it runs out the gate closes the
+    /// connection, which the server sees, and logs that.
+    #[test]
+    fn the_drain_bound_closes_a_released_mcp_call_and_is_logged() {
+        let (gate, root) = mcp_gate("drain");
+        let (port, seen, ended) = mcp_upstream(slow_stream(400));
+        let proxy = mcp_proxy(&gate, port, |config| config.mcp_drain_ms = 400);
+        let began = Instant::now();
+        let mut client = send(proxy.port(), &mcp_post(&tools_call(), ""));
+        let _ = read_to_end_complete(&mut client);
+        assert_eq!(ended.recv_timeout(Duration::from_secs(10)), Ok(false));
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        let token = seen.recv_timeout(Duration::from_secs(1)).unwrap().token().unwrap();
+        let id = crate::warden::verify(&gate.key.public_b64(), &token).unwrap()["id"].clone();
+        let drained = entries(&gate, "mcp_drain_ended");
+        assert!(drained.iter().any(|entry| entry["call_id"] == id), "{drained:?}");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

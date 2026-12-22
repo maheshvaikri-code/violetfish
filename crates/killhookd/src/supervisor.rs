@@ -2473,6 +2473,62 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
 mod tests {
     use super::*;
 
+    /// D-191, D-196: `--mcp <route>` marks a checked route as an MCP
+    /// endpoint, `--mcp-drain` bounds a released call's drain, 5 minutes by
+    /// default; `--mcp` on a route that is not checked is refused.
+    #[test]
+    fn mcp_routes_and_their_drain_parse() {
+        let root = std::env::temp_dir().join(format!("kh-sup-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state").display().to_string();
+        let sock = root.join("sock").display().to_string();
+        let work = root.display().to_string();
+        let args = |extra: &[&str]| -> Vec<String> {
+            let mut list: Vec<String> = [
+                "--name",
+                "anl://tester/agent/r-1",
+                "--run-id",
+                "r-1",
+                "--workspace",
+                &work,
+                "--state-dir",
+                &state,
+                "--sock-dir",
+                &sock,
+                "--proxy",
+                "--upstream",
+                "tools=http://127.0.0.1:9",
+                "--check",
+                "tools=final",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            list.extend(extra.iter().map(|s| s.to_string()));
+            list.extend(["--".to_string(), "true".to_string()]);
+            list
+        };
+        let config = |extra: &[&str]| parse_args(&args(extra)).map(|(_, spec)| spec.proxy.unwrap());
+        let plain = config(&[]).unwrap();
+        assert!(plain.mcp.is_empty());
+        let marked = config(&["--mcp", "tools"]).unwrap();
+        assert_eq!(marked.mcp, ["tools"]);
+        assert_eq!(marked.mcp_drain_ms, crate::mcp::DEFAULT_DRAIN_MS);
+        assert_eq!(marked.mcp_drain_ms, 300_000);
+        let drained = config(&["--mcp", "tools", "--mcp-drain", "250"]).unwrap();
+        assert_eq!(drained.mcp_drain_ms, 250);
+        for bad in [
+            &["--mcp", "other"][..],
+            &["--mcp", "tools", "--mcp", "tools"],
+            &["--mcp-drain", "250"],
+            &["--mcp", "tools", "--mcp-drain", "0"],
+            &["--mcp", "tools", "--mcp-drain", "soon"],
+        ] {
+            assert!(config(bad).is_err(), "{bad:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn ext_names_follow_the_schema_pattern() {
         for good in ["dev.killhook.example", "org.example-2", "a.b", "0.9-x.y"] {
