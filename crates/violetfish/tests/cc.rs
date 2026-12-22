@@ -242,28 +242,40 @@ struct Service {
 }
 
 impl Env {
-    /// Starts `vf killhook check-service` on a port the system chooses, and
-    /// waits for the address it writes.
+    /// Starts `vf killhook check-service` on a free port below the
+    /// ephemeral range, which a checked run requires (D-222), and waits for
+    /// the address it writes. Tries another port if that one was taken.
     fn check_service(&self) -> Service {
         let file = self.state().join("warden/check-address");
         let _ = fs::remove_file(&file);
-        let child = self
-            .vf()
-            .args(["killhook", "check-service", "--listen", "127.0.0.1:0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        self.services.borrow_mut().push(child);
-        let address = wait_until("the check address", || {
-            fs::read_to_string(&file)
-                .ok()
-                .filter(|text| !text.is_empty())
-        });
-        Service {
-            address: address.trim().to_string(),
+        for _ in 0..5 {
+            let port = common::free_port_below_ephemeral_range();
+            let mut child = self
+                .vf()
+                .args(["killhook", "check-service", "--listen"])
+                .arg(format!("127.0.0.1:{port}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let address = wait_until("the check address", || {
+                if let Some(text) = fs::read_to_string(&file)
+                    .ok()
+                    .filter(|text| !text.is_empty())
+                {
+                    return Some(Some(text));
+                }
+                child.try_wait().ok().flatten().map(|_| None)
+            });
+            self.services.borrow_mut().push(child);
+            if let Some(address) = address {
+                return Service {
+                    address: address.trim().to_string(),
+                };
+            }
         }
+        panic!("the check service did not start");
     }
 
     /// Stops the check services only, leaving runs and receivers.
@@ -779,7 +791,6 @@ fn check_service_verdicts_have_the_vectors_members() {
 #[cfg(target_os = "linux")]
 mod gate_support {
     use super::*;
-    use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -795,8 +806,10 @@ mod gate_support {
     }
 
     impl Receiver {
+        /// On a free port below the ephemeral range, which a checked run
+        /// requires of a receiving system (D-222).
         pub fn start() -> Receiver {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let listener = common::listener_below_ephemeral_range();
             let port = listener.local_addr().unwrap().port();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let record = Arc::clone(&seen);
@@ -1598,32 +1611,49 @@ mod end_to_end {
             fs::write(&key, &shown.stdout).unwrap();
             let address_file = self.root.join("receiver-address");
             let _ = fs::remove_file(&address_file);
-            let child = Command::new(kh_receiver())
-                .env("KHR_CREDENTIAL", KEY)
-                .args(["--listen", "127.0.0.1:0", "--decoy-dir"])
-                .arg(&decoy)
-                .arg("--warden-key")
-                .arg(&key)
-                .args([
-                    "--check-address",
-                    &service.address,
-                    "--credential-env",
-                    "KHR_CREDENTIAL",
-                ])
-                .arg("--address-file")
-                .arg(&address_file)
-                .args(options)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            self.services.borrow_mut().push(child);
-            let address = wait_until("the receiver's address", || {
-                fs::read_to_string(&address_file)
-                    .ok()
-                    .filter(|t| !t.trim().is_empty())
-            });
+            // On a free port below the ephemeral range, which a checked
+            // run requires (D-222); another if that one was taken.
+            let mut started = None;
+            for _ in 0..5 {
+                let port = common::free_port_below_ephemeral_range();
+                let mut child = Command::new(kh_receiver())
+                    .env("KHR_CREDENTIAL", KEY)
+                    .arg("--listen")
+                    .arg(format!("127.0.0.1:{port}"))
+                    .arg("--decoy-dir")
+                    .arg(&decoy)
+                    .arg("--warden-key")
+                    .arg(&key)
+                    .args([
+                        "--check-address",
+                        &service.address,
+                        "--credential-env",
+                        "KHR_CREDENTIAL",
+                    ])
+                    .arg("--address-file")
+                    .arg(&address_file)
+                    .args(options)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let address = wait_until("the receiver's address", || {
+                    if let Some(text) = fs::read_to_string(&address_file)
+                        .ok()
+                        .filter(|t| !t.trim().is_empty())
+                    {
+                        return Some(Some(text));
+                    }
+                    child.try_wait().ok().flatten().map(|_| None)
+                });
+                self.services.borrow_mut().push(child);
+                if address.is_some() {
+                    started = address;
+                    break;
+                }
+            }
+            let address = started.expect("the receiver did not start");
             let address = address.trim().to_string();
             let address = if address.starts_with("http://") {
                 address

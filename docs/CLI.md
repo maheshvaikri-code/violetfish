@@ -23,7 +23,8 @@ Starts `<command>` under `killhookd` and prints the run's name.
 | `--observed` | Run without file scope or signal scope. Printed as a warning and recorded in reports | Off |
 | `--allow-unix-sockets` | Let the agent create and connect to UNIX sockets. By default a contained agent cannot (on macOS it may reach only the name resolver and its own supervisor), because any local service listening on one could act for it outside the sandbox. Use only for an agent that needs a specific local service, and know that it reopens that route | Off |
 | `--allow-port <n>` | Let the agent connect to TCP port `n` on any address. By default a contained agent on Linux can connect only to ports 53, 80 and 443, and to the model proxy when it is on, because a local service listening on another port could act for it outside the sandbox. Repeatable | None |
-| `--allow-all-ports` | Let the agent connect to any TCP port. Printed as a warning. Cannot be combined with `--allow-port` | Off |
+| `--allow-all-ports` | Let the agent connect to any TCP port. Printed as a warning. Cannot be combined with `--allow-port`. It does not lift the bind rule (D-226) | Off |
+| `--allow-bind <n>` | Let the agent bind TCP port `n`, on any address, and so serve on it. By default a contained agent on Linux may bind only port 0, which asks the system for a free port; any other port gets "Permission denied" (EACCES), so that the agent cannot take a stopped receiving system's or check service's port (D-220, D-221). Refused, with exit status 2, for the check service's port (the one in `warden/check-address`, whether or not the service runs) and for the port of a route of the run on a loopback address (D-223). `1` to `65535`; repeatable, one port each; no ranges yet (D-229, proposed). Has no effect with `--observed` | None |
 | `--key-env <NAME>[@<route>]...` | Let the proxy hold the provider key in variable `NAME`. The agent gets `NAME=killhook-held` (`killhook-held-NAME` when several are held) and the proxy puts the real key in on the way to the provider, only where the agent sent the placeholder, in one of the route's places: `x-api-key` on the `anthropic` route, `authorization: Bearer` on the `openai` route, those given with `--upstream-key` on a route you add. The key goes only to the routes named with `@<route>` (D-141, D-149). Only `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` may name none: they go to the `anthropic` and `openai` route. Any other key without a route is refused at start, with exit status 2. A placeholder sent on any other route goes as written, and the provider refuses it. Each route named must exist. Turns the proxy on. Repeatable. Linux only, and not with `--observed` | None |
 | `--decoys <file>` | Hold the run when a request through the proxy carries one of the decoy strings in `<file>`. See "Decoy strings" below. Needs `--key-env`. Turns the proxy on | None |
 | `--proxy` | Send the agent's model calls through the supervisor's proxy and count them | Off |
@@ -32,7 +33,7 @@ Starts `<command>` under `killhookd` and prints the run's name.
 | `--loop-limit <n>` | Hold the run at the nth identical model call in a row, or `off`. Turns the proxy on | 3 when the proxy is on |
 | `--upstream <name>=<url>` | Add a provider, or replace `anthropic` or `openai`. The agent gets `KILLHOOK_PROXY_<NAME>` for a new one. Repeatable | The two providers |
 | `--upstream-key <route>=<place>[,<place>]` | Where a held key travels on a route added with `--upstream` (D-140). A place is `bearer` (`authorization: Bearer <key>`), `header:<name>` (the lower-case header `<name>` carries the key as it is) or `query:<name>` (the query parameter `<name>` carries it). Without it, an added route gets no key, unless it is a checked route, which gets `bearer`. Refused for `anthropic` and `openai`, which keep their places; for a header the proxy sets itself or that belongs to one connection; for a route no `--upstream` adds; and with `query:` on a checked route, since the call token's digest covers the request target (D-149). One per route, repeatable. Examples: `gemini=header:x-goog-api-key,query:key`, `deepseek=bearer` | None |
-| `--check <route>=<class>` | Make a route added with `--upstream` a checked route of the commit check (`docs/COMMIT-CHECK.md`, part 1). Each call on it leaves with a call token signed by the Warden in `KillHook-Call-Token`, after its release is written to the audit log; the held key goes in `authorization: Bearer` where the agent sent its placeholder; a token the agent sent itself is dropped, and one in the response is taken out. `<class>` is `pending` or `final`; `leased` and `compensable` are refused as not implemented (D-79). Refused on `anthropic` and `openai` (D-76), off Linux, with `--observed`, without a held key named for the route with `--key-env NAME@<route>` (D-75, D-149), with `--allow-all-ports`, when the agent may connect to the route's port or the check service's port, and when no check service is running (D-85). Repeatable, one per route | None |
+| `--check <route>=<class>` | Make a route added with `--upstream` a checked route of the commit check (`docs/COMMIT-CHECK.md`, part 1). Each call on it leaves with a call token signed by the Warden in `KillHook-Call-Token`, after its release is written to the audit log; the held key goes in `authorization: Bearer` where the agent sent its placeholder; a token the agent sent itself is dropped, and one in the response is taken out. `<class>` is `pending` or `final`; `leased` and `compensable` are refused as not implemented (D-79). Refused on `anthropic` and `openai` (D-76), off Linux, with `--observed`, without a held key named for the route with `--key-env NAME@<route>` (D-75, D-149), with `--allow-all-ports`, when the agent may connect to the route's port or the check service's port, and when no check service is running (D-85). Also refused when the route's port (exit status 2) or the check service's port (exit status 1) is in this system's ephemeral port range, where a contained agent can take it with `listen()` alone (D-222): give the receiving system and the check service ports below the range, which is 32768 to 60999 by default. Every checked route is held to this, whatever its kind. Repeatable, one per route | None |
 | `--final-hold <ms>` | Hold each `final` call at the gate this long before release, and release it only if the run is not held or killed by then (D-80). `0` releases at once. Needs `--check` | 500 |
 | `--token-expiry <ms>` | How long after release a call token may first be presented (§8.4, D-112). At least 1. Needs `--check` | 30000 |
 | `--throttle-rate <n>` | The rate a `throttle` slows this run to, in calls a minute: a positive number, as the schema's `rate_per_minute` (D-180, `docs/THROTTLE.md`). Under a throttle the run's gate lets one request start each 60/`n` seconds, on every route and of every method, in the order they arrive. A run without it refuses a throttle, and cannot start beneath a throttled name. Turns the proxy on | None: no default rate |
@@ -46,6 +47,31 @@ By default a run is contained: the agent can write its workspace and a private h
 On Linux, containment needs Landlock ABI 6, which is in Linux 6.12 or later; Ubuntu 24.04's 6.8 kernel is too old. On an older kernel `run` refuses before the agent starts, with exit status 1, and prints `violetfish: this kernel cannot enforce file scope: ` followed by the reason Landlock gives, then `To run without file scope, pass --observed.` A run with `--observed` works on any kernel, without file scope or signal scope.
 
 `--backend`, `--on-daemon-loss` and `--detach` are not implemented yet.
+
+**Binding (Linux, contained runs; D-220 to D-228, `docs/BIND-PORTS.md`).** A contained agent may bind TCP port 0 and the ports given with `--allow-bind`, on any address, IPv4 or IPv6, and no other; this holds with `--allow-all-ports` too. An ordinary run prints nothing about it. The rule cannot see a `listen()` on a socket that was never bound, which the system answers with a free port from its ephemeral range (`/proc/sys/net/ipv4/ip_local_port_range`, read when the run starts); so a port is guarded only outside that range. `run` refuses, before the agent starts:
+
+```text
+violetfish: --check recv: the receiving system's port 41201 is in this system's ephemeral port range (32768-60999); while the receiving system is stopped a contained agent can take that port and receive the held key and the call token: give the receiving system a port below 32768 (D-222)
+violetfish: --check: the check service's port 41207 is in this system's ephemeral port range (32768-60999); while the check service is stopped a contained agent can take that port and read every call token checked there: start the check service on a port below 32768 (D-222)
+violetfish: --allow-bind 7070: that is the check service's port (D-223)
+violetfish: --allow-bind 7071: that is the port of route `recv` (D-223)
+```
+
+The first, third and fourth exit with status 2, the second with 1. `--check` is also refused, with status 2, if the range cannot be read. A run with a held key on a route to this machine (`127.0.0.0/8`, `::1` or `localhost`) that is not checked, whose port is in the range, starts, with a warning:
+
+```text
+violetfish: warning: route `local` sends a held key to port 41211 on this machine, in the ephemeral port range (32768-60999): if the service there stops, a contained agent can take the port and receive the key (D-224)
+```
+
+A receiving system's own listen addresses, its `--listen` and each `--also-listen`, are not known to the run: `kh-receiver` is to refuse to start when any of them is in the range (in a separate change). The bind rule is Linux only: on macOS a contained agent may bind any port, and an `--observed` run has no rule at all.
+
+`--observed` prints three warnings (D-228):
+
+```text
+violetfish: warning: --observed gives the agent no file scope and no protection for the supervisor
+violetfish: warning: the agent can read and change KillHook's state on this machine: the Warden key, with which it can sign call tokens and verdicts that every receiving system registered with this Warden accepts, and the operator keys, with which it can reset its own latch or another run's. This weakens the commit check of every run on this machine, contained runs included, until the Warden key is replaced
+violetfish: warning: the agent can also listen on any free port, so it can take a stopped receiving system's or check service's port and receive the calls and checks sent there
+```
 
 With the proxy on, the agent's environment has `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` pointing at it. The agent still needs its own key, named with `--env`. When the budget is reached or the agent repeats itself, the call is answered with status 403 and a message starting `KillHook:`, and the run is held; `status` shows why, and `reset` lets it continue. A run held for its budget is held again at its next model call.
 
@@ -250,6 +276,15 @@ The commit check's check address (`docs/COMMIT-CHECK.md`, part 3): one per machi
 
 It keeps an index of the audit log in memory, built when it starts and brought up to date before each request from what was appended since (D-110). On start it says how many bytes of the log it read and how long that took.
 
+A port in this system's ephemeral range, port 0 included, is not refused, but `run --check` will refuse the service there (D-222), so it warns:
+
+```text
+violetfish: warning: the check service's port 41207 is in this system's ephemeral port range (32768-60999): a contained agent can take it while the check service is stopped, so `run --check` will refuse it (D-222)
+violetfish: warning: the check service's port will be chosen by the system from its ephemeral port range (32768-60999); run --check will refuse it: give --listen a port below 32768 (D-222)
+```
+
+The second is for port 0. Start it on a port below the range, such as `127.0.0.1:7070`.
+
 ## The build identifier
 
 `violetfish --version` ends with the build identifier, which `violetfish` and `killhookd` compare before one starts the other (D-55). It is:
@@ -263,6 +298,10 @@ It keeps an index of the audit log in memory, built when it starts and brought u
 | Command | Purpose | Milestone |
 | --- | --- | --- |
 | `vf bench` | Run the incident-replay suite | M3 |
+
+## Troubleshooting
+
+**"Permission denied" when the agent starts a server** (`EACCES` from `bind`; in Python `PermissionError: [Errno 13] Permission denied`; in Node `EACCES`). A contained agent on Linux may bind only port 0, the system's choice, and the ports you name (D-220, D-221). Name the port it serves on: `vf killhook run --allow-bind 8000 -- <agent>`, once per port. `--allow-all-ports` does not help: it is for connecting, not binding. If `run` refuses the port as the check service's or a route's (D-223), the agent would be standing in for that service: give the server another port. A server the agent asks to listen on any free port (port 0) needs nothing.
 
 ## Output
 
