@@ -2206,7 +2206,7 @@ fn check_service(args: &[String]) -> Result<u8, Failure> {
     if let Ok((low, high)) = killhookd::scope::ephemeral_range() {
         if listen.port() == 0 {
             eprintln!(
-                "violetfish: warning: the check service's port is chosen by the system from its ephemeral port range ({low}-{high}): a contained agent can take it while the check service is stopped, so `run --check` will refuse it (D-222)"
+                "violetfish: warning: the check service's port will be chosen by the system from its ephemeral port range ({low}-{high}); run --check will refuse it: give --listen a port below {low} (D-222)"
             );
         } else if in_range(listen.port(), (low, high)) {
             eprintln!(

@@ -226,7 +226,7 @@ Not changed: `proxy.rs`, `calls.rs`, `check.rs`, `kh-receiver`, the macOS sandbo
 
 **Details the build settled within the decisions:**
 
-- *Port 0 counts as in the range* for D-222: it asks the system for a port from it. So `check-service --listen 127.0.0.1:0` warns. Part 8 has no text for that case, since the port is not known until the service has bound it; the build prints `violetfish: warning: the check service's port is chosen by the system from its ephemeral port range (32768-60999): a contained agent can take it while the check service is stopped, so `run --check` will refuse it (D-222)`. For the owner to confirm.
+- *Port 0 counts as in the range* for D-222: it asks the system for a port from it. So `check-service --listen 127.0.0.1:0` warns. Part 8 has no text for that case, since the port is not known until the service has bound it; the owner gave its text on 21 December 2026: `violetfish: warning: the check service's port will be chosen by the system from its ephemeral port range (32768-60999); run --check will refuse it: give --listen a port below 32768 (D-222)`, tested by `check_service_on_port_0_warns_with_the_owners_wording`.
 - *D-222 on a checked route ignores the route's host.* Part 3 names the port only; a non-loopback address can still be this machine's.
 - *Loopback*, for D-223 and D-224: `127.0.0.0/8`, `::1`, `localhost` in any case, and an IPv4 loopback address written as IPv6 (`[::ffff:127.0.0.1]`).
 - *D-223 for the check service* reads `warden/check-address` whether or not the service answers there, since the stopped service is the case that matters; with no file, nothing is refused. It exits with status 2, as part 8 says, although it is checked in `run` rather than while the options are read.
