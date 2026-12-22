@@ -626,6 +626,34 @@ fn check_service_warns_when_its_port_is_in_the_ephemeral_range() {
     }
 }
 
+/// D-222, the owner's wording of 21 December 2026: on port 0 the system
+/// chooses the check service's port from its ephemeral range, so
+/// `check-service` says so and says what to give `--listen` instead.
+#[test]
+fn check_service_on_port_0_warns_with_the_owners_wording() {
+    let (low, high) = ephemeral_range();
+    let env = Env::new("service-port-0");
+    let stderr = env.root.join("service.stderr");
+    let file = env.root.join("state/warden/check-address");
+    env.spawn(
+        env.vf()
+            .args(["killhook", "check-service", "--listen", "127.0.0.1:0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&stderr).unwrap()),
+    );
+    wait_until("the check service's address", || {
+        fs::read_to_string(&file)
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+    });
+    let warning = format!(
+        "violetfish: warning: the check service's port will be chosen by the system from its ephemeral port range ({low}-{high}); run --check will refuse it: give --listen a port below {low} (D-222)"
+    );
+    let said = fs::read_to_string(&stderr).unwrap();
+    assert!(said.contains(&warning), "{said}");
+}
+
 /// D-223: `--allow-bind` is refused for the check service's port, while it
 /// runs and after it has stopped, and for the port of a loopback route.
 #[test]
