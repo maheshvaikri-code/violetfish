@@ -4,6 +4,10 @@
 //! credential. Whenever a call is refused or aborted, the test checks that
 //! nothing was appended.
 
+// Linux only: the tests read /proc for the ephemeral range, and the server
+// refuses to start where it cannot read it (D-222).
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::time::{Duration, Instant};

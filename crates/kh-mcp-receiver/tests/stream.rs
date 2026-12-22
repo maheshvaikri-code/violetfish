@@ -2,6 +2,10 @@
 //! and multi round-trip requests (`docs/MCP-CALL-TOKEN.md`, D-196's
 //! server side, D-197, D-198).
 
+// Linux only: the tests read /proc for the ephemeral range, and the server
+// refuses to start where it cannot read it (D-222).
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::path::PathBuf;

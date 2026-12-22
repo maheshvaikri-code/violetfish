@@ -4,6 +4,10 @@
 //! `monotonic_ns` on every event. Also the owner's rule of 21 December
 //! 2026 for D-222: no listening port in the system's ephemeral range.
 
+// Linux only: the tests read /proc for the ephemeral range, and the server
+// refuses to start where it cannot read it (D-222).
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::net::{IpAddr, UdpSocket};
