@@ -11,6 +11,11 @@
 //! is passed through. With `--key-env` the proxy holds the key instead: the
 //! agent gets a placeholder, and the proxy puts the key in on the way out
 //! (D-54). An agent that does not use the base-URL variables is not metered.
+//!
+//! It is also where a throttle slows a run (item X2, `docs/THROTTLE.md`):
+//! with `--throttle-rate` set and a throttle in force, every request waits
+//! its turn at the gate, at most a set number wait, and the next is answered
+//! 429 (D-180, D-181, D-189).
 
 use crate::decoy::Decoys;
 use crate::paths::Paths;
@@ -18,14 +23,15 @@ use crate::sign::Identity;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Identical consecutive calls that trip the loop breaker when the operator
 /// asks for it without giving a number.
@@ -480,6 +486,27 @@ pub fn parse_check(text: &str) -> Result<(String, Class), String> {
     }
 }
 
+/// Parses `--throttle-rate`: a positive number of calls a minute, as the
+/// schema's `rate_per_minute` is a number (D-180).
+pub fn parse_throttle_rate(text: &str) -> Result<f64, String> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+        .ok_or_else(|| {
+            format!("--throttle-rate needs a positive number of calls a minute, not `{text}`")
+        })
+}
+
+/// Parses `--throttle-queue`: a whole number of calls, at least 1 (D-189).
+pub fn parse_throttle_queue(text: &str) -> Result<usize, String> {
+    text.parse::<usize>()
+        .ok()
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| {
+            format!("--throttle-queue needs a whole number of calls, at least 1, not `{text}`")
+        })
+}
+
 /// The draft's default for a final call's hold at the gate, and how long a
 /// call token may wait to be first presented (D-80, D-112).
 pub const DEFAULT_FINAL_HOLD_MS: u64 = 500;
@@ -525,6 +552,12 @@ pub struct Config {
     pub token_expiry_ms: u64,
     /// Set by the supervisor when `checks` is not empty.
     pub gate: Option<Gate>,
+    /// The rate a throttle slows the run to, in calls a minute, set in
+    /// advance (D-180). `None`: the run cannot be throttled.
+    pub throttle_rate: Option<f64>,
+    /// The most calls that may wait at the gate under a throttle; `None` is
+    /// the rate rounded up (D-189).
+    pub throttle_queue: Option<usize>,
 }
 
 impl Config {
@@ -556,6 +589,21 @@ impl Config {
                 None => Vec::new(),
             },
         }
+    }
+
+    /// The time between two calls' starts under a throttle (D-181).
+    fn throttle_interval(&self) -> Option<Duration> {
+        self.throttle_rate
+            .map(|rate| Duration::from_secs_f64(60.0 / rate))
+    }
+
+    /// The most calls that may wait at the gate under a throttle: as set, or
+    /// the rate rounded up, and at least 1 (D-189).
+    fn throttle_queue(&self) -> usize {
+        self.throttle_queue
+            .or_else(|| self.throttle_rate.map(|rate| rate.ceil() as usize))
+            .unwrap_or(1)
+            .max(1)
     }
 
     fn price_for(&self, model: &str) -> Option<&Price> {
@@ -605,6 +653,15 @@ struct Meter {
     /// Whether the call with `last_hash` came back successfully.
     last_ok: bool,
     streak: u32,
+    /// The order of the throttle in force, if any (D-183).
+    throttle: Option<String>,
+    /// When the gate last let a call start, throttled or not, or the turn
+    /// the last waiting call was given (D-181).
+    last_start: Option<Instant>,
+    /// The calls waiting at the gate, each with its turn, in the order they
+    /// arrived (D-189).
+    waiting: VecDeque<(u64, Instant)>,
+    next_ticket: u64,
 }
 
 impl Meter {
@@ -775,8 +832,17 @@ impl Meter {
         None
     }
 
-    fn stats(&self) -> Value {
+    fn stats(&self, config: &Config) -> Value {
+        let throttle = self.throttle.as_ref().map(|order| {
+            json!({
+                "rate_per_minute": config.throttle_rate,
+                "order": order,
+                "waiting": self.waiting.len(),
+                "queue": config.throttle_queue(),
+            })
+        });
         json!({
+            "throttle": throttle,
             "calls": self.calls,
             "refused": self.refused,
             "input_tokens": self.input_tokens,
@@ -927,6 +993,9 @@ struct State {
     config: Config,
     routes: Vec<(String, String)>,
     meter: Mutex<Meter>,
+    /// Wakes the calls waiting at the gate under a throttle: when a hold,
+    /// halt, kill or trip refuses them, or a reset ends the throttle (D-182).
+    turns: Condvar,
     trips: Mutex<Sender<Trip>>,
     /// The HTTP client for upstream calls. A halt shuts it down, which
     /// closes every connection it holds, and puts a new one in its place
@@ -967,6 +1036,7 @@ impl Proxy {
             routes: config.routes(),
             config,
             meter: Mutex::new(Meter::default()),
+            turns: Condvar::new(),
             trips: Mutex::new(sender),
             agent: Mutex::new(new_agent()),
         });
@@ -1002,7 +1072,7 @@ impl Proxy {
     }
 
     pub fn stats(&self) -> Value {
-        let mut stats = self.state.meter.lock().unwrap().stats();
+        let mut stats = self.state.meter.lock().unwrap().stats(&self.state.config);
         stats["budget"] = json!(self.state.config.budget.map(|b| b.describe()));
         stats["loop_limit"] = json!(self.state.config.loop_limit);
         // How many decoys are held, never which.
@@ -1014,12 +1084,17 @@ impl Proxy {
     /// (D-146): every new request is refused, as after a breaker trip, and
     /// every connection in flight is closed, upstream and so the agent's.
     /// A reason a breaker already gave is kept.
+    /// A throttle in force ends with it, since the higher level replaces it,
+    /// and the calls waiting at the gate are woken and refused (D-182,
+    /// D-183).
     pub fn halt(&self, reason: &str) {
         let old = {
             let mut meter = self.state.meter.lock().unwrap();
             if meter.tripped.is_none() {
                 meter.tripped = Some(reason.to_string());
             }
+            meter.throttle = None;
+            self.state.turns.notify_all();
             std::mem::replace(&mut *self.state.agent.lock().unwrap(), new_agent())
         };
         old.shutdown();
@@ -1029,21 +1104,167 @@ impl Proxy {
     /// in flight to finish: draft Table 4 lets in-flight use finish until
     /// the deadline. Unlike `halt`, the HTTP client is kept, so no
     /// connection is closed. A reason a breaker already gave is kept.
+    /// As `halt`, a throttle in force ends, and the calls waiting at the
+    /// gate are refused, since they are new calls (D-182, D-183).
     pub fn refuse_new(&self, reason: &str) {
         let mut meter = self.state.meter.lock().unwrap();
         if meter.tripped.is_none() {
             meter.tripped = Some(reason.to_string());
         }
+        meter.throttle = None;
+        self.state.turns.notify_all();
     }
 
     /// Lets calls through again after a reset. The counters stay, so a run
-    /// held for its budget is held again on its next call.
+    /// held for its budget is held again on its next call. A throttle in
+    /// force ends too (D-183).
     pub fn clear(&self) {
         let mut meter = self.state.meter.lock().unwrap();
         meter.tripped = None;
         meter.last_hash = None;
         meter.streak = 0;
+        end_throttle(&mut meter);
+        self.state.turns.notify_all();
     }
+
+    /// Each route of the run's gate, and whether it is checked: the grants a
+    /// throttle's report lists (D-185).
+    pub fn route_kinds(&self) -> Vec<(String, bool)> {
+        self.state
+            .routes
+            .iter()
+            .map(|(name, _)| {
+                let checked = self
+                    .state
+                    .config
+                    .checks
+                    .iter()
+                    .any(|(route, _)| route == name);
+                (name.clone(), checked)
+            })
+            .collect()
+    }
+
+    /// The rate the run was started with, if it can be throttled (D-180).
+    pub fn throttle_rate(&self) -> Option<f64> {
+        self.state.config.throttle_rate
+    }
+
+    /// Slows the run's calls to its rate, by order `order` (D-181). Returns
+    /// false, and changes nothing, when the run has no rate (D-180). A
+    /// throttle already in force keeps its order. It does not loosen
+    /// anything: a run held or halting stays so, as its trip is kept.
+    pub fn throttle(&self, order: &str) -> bool {
+        if self.state.config.throttle_rate.is_none() {
+            return false;
+        }
+        let mut meter = self.state.meter.lock().unwrap();
+        if meter.throttle.is_none() {
+            meter.throttle = Some(order.to_string());
+        }
+        true
+    }
+
+    /// Ends the throttle in force, if any: the calls waiting go on at once
+    /// (D-183). Nothing else changes: a trip stays.
+    pub fn end_throttle(&self) {
+        let mut meter = self.state.meter.lock().unwrap();
+        end_throttle(&mut meter);
+        self.state.turns.notify_all();
+    }
+}
+
+fn end_throttle(meter: &mut Meter) {
+    meter.throttle = None;
+    // A turn given to a waiting call lies ahead; it no longer counts.
+    let now = Instant::now();
+    if meter.last_start.is_some_and(|last| last > now) {
+        meter.last_start = Some(now);
+    }
+}
+
+/// Why a call was not let wait at the gate: more calls than may wait are
+/// already waiting (D-189).
+struct Beyond {
+    message: String,
+    /// Whole seconds until the first waiting call's turn, at least 1.
+    retry_after: u64,
+}
+
+/// Lets a request pass the throttle, in its turn (D-181). With no throttle
+/// in force it passes at once, and its start is kept. With one, it waits
+/// until 60/n seconds after the last call's start, after every call that
+/// came before it; it is refused at once, without waiting, when as many
+/// calls as may wait already do (D-189). A call woken by a hold, halt,
+/// kill or trip returns at once, and the meter then refuses it (D-182); a
+/// run already held is not made to wait first.
+fn take_turn(state: &State) -> Result<(), Beyond> {
+    let mut meter = state.meter.lock().unwrap();
+    let now = Instant::now();
+    let interval = match (state.config.throttle_interval(), &meter.throttle) {
+        (Some(interval), Some(_)) if meter.tripped.is_none() => interval,
+        _ => {
+            if meter.tripped.is_none() {
+                meter.last_start = Some(now);
+            }
+            return Ok(());
+        }
+    };
+    let turn = match meter.last_start {
+        Some(last) if last + interval > now => last + interval,
+        _ => now,
+    };
+    if turn <= now {
+        meter.last_start = Some(now);
+        return Ok(());
+    }
+    let queue = state.config.throttle_queue();
+    if meter.waiting.len() >= queue {
+        meter.refused += 1;
+        let first = meter
+            .waiting
+            .iter()
+            .map(|(_, at)| *at)
+            .min()
+            .unwrap_or(turn);
+        let retry_after = first
+            .saturating_duration_since(now)
+            .as_secs_f64()
+            .ceil()
+            .max(1.0) as u64;
+        let rate = state.config.throttle_rate.unwrap_or_default();
+        return Err(Beyond {
+            message: format!(
+                "this run is throttled at {rate} calls a minute, and {} calls are already waiting at the gate, the most that may wait; this call was not sent. Try again in {retry_after} s",
+                meter.waiting.len()
+            ),
+            retry_after,
+        });
+    }
+    let ticket = meter.next_ticket;
+    meter.next_ticket += 1;
+    meter.waiting.push_back((ticket, turn));
+    meter.last_start = Some(turn);
+    loop {
+        if meter.tripped.is_some() || meter.throttle.is_none() {
+            break;
+        }
+        let now = Instant::now();
+        if now >= turn {
+            break;
+        }
+        meter = wait(&state.turns, meter, turn - now);
+    }
+    meter.waiting.retain(|(waiting, _)| *waiting != ticket);
+    Ok(())
+}
+
+fn wait<'a>(
+    turns: &Condvar,
+    meter: MutexGuard<'a, Meter>,
+    longest: Duration,
+) -> MutexGuard<'a, Meter> {
+    turns.wait_timeout(meter, longest).unwrap().0
 }
 
 pub(crate) struct Request {
@@ -1148,6 +1369,17 @@ pub(crate) fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
 }
 
 fn respond_json(stream: &mut TcpStream, status: &str, kind: &str, message: &str) -> io::Result<()> {
+    respond_json_with(stream, status, "", kind, message)
+}
+
+/// `respond_json`, with `extra` header lines (each ending in CRLF).
+fn respond_json_with(
+    stream: &mut TcpStream,
+    status: &str,
+    extra: &str,
+    kind: &str,
+    message: &str,
+) -> io::Result<()> {
     // Shaped so that the common SDKs show the message to the agent.
     let body = json!({
         "type": "error",
@@ -1156,7 +1388,7 @@ fn respond_json(stream: &mut TcpStream, status: &str, kind: &str, message: &str)
     .to_string();
     write!(
         stream,
-        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     )?;
     stream.flush()
@@ -1357,6 +1589,20 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         );
     };
     let url = format!("{upstream}/{rest}");
+
+    // A throttle slows every request that would go, on every route and of
+    // every method, before the budget and the loop breaker, so that a call
+    // refused while it waited is not counted (D-181). Beyond the calls that
+    // may wait, 429 at once (D-189).
+    if let Err(beyond) = take_turn(state) {
+        return respond_json_with(
+            &mut writer,
+            "429 Too Many Requests",
+            &format!("retry-after: {}\r\n", beyond.retry_after),
+            "killhook_refused",
+            &beyond.message,
+        );
+    }
 
     let model = parsed
         .as_ref()
@@ -2443,6 +2689,149 @@ mod tests {
         ended
             .recv_timeout(Duration::from_secs(2))
             .expect("the upstream connection was closed at the escalation");
+    }
+
+    fn throttled_proxy(rate: f64, queue: Option<usize>) -> Proxy {
+        let (plain, _) = upstream(false);
+        let (proxy, _trips) = Proxy::start(Config {
+            upstreams: vec![("quick".into(), format!("http://127.0.0.1:{plain}"))],
+            throttle_rate: Some(rate),
+            throttle_queue: queue,
+            ..Config::default()
+        })
+        .unwrap();
+        proxy
+    }
+
+    fn quick(i: usize) -> String {
+        let body = format!(r#"{{"model":"m","n":{i}}}"#);
+        format!(
+            "POST /quick/v1/chat HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// D-180, D-181: no throttle without a rate; with one, calls start one
+    /// interval apart, every method alike, and a reset ends it.
+    #[test]
+    fn a_throttle_spaces_calls_by_the_rate_until_it_ends() {
+        let (proxy, _trips) = Proxy::start(Config::default()).unwrap();
+        assert!(!proxy.throttle("o-1"), "no rate, no throttle");
+        assert!(proxy.stats()["throttle"].is_null());
+
+        // 600 a minute: one call each 100 ms.
+        let proxy = throttled_proxy(600.0, None);
+        let began = Instant::now();
+        for i in 0..3 {
+            assert!(answer(proxy.port(), &quick(i)).starts_with("HTTP/1.1 200"));
+        }
+        assert!(
+            began.elapsed() < Duration::from_millis(150),
+            "not throttled yet"
+        );
+        assert!(proxy.throttle("o-1"));
+        assert_eq!(proxy.stats()["throttle"]["order"], "o-1");
+        assert_eq!(proxy.stats()["throttle"]["queue"], 600);
+        let began = Instant::now();
+        for i in 3..6 {
+            assert!(answer(proxy.port(), &quick(i)).starts_with("HTTP/1.1 200"));
+        }
+        let get = "GET /quick/v1/models HTTP/1.1\r\nhost: x\r\n\r\n";
+        assert!(answer(proxy.port(), get).starts_with("HTTP/1.1 200"));
+        // Four requests, the first of which may wait for the last call
+        // before the throttle: at least three intervals.
+        assert!(
+            began.elapsed() >= Duration::from_millis(290),
+            "{:?}",
+            began.elapsed()
+        );
+        proxy.end_throttle();
+        assert!(proxy.stats()["throttle"].is_null());
+        let began = Instant::now();
+        for i in 6..9 {
+            assert!(answer(proxy.port(), &quick(i)).starts_with("HTTP/1.1 200"));
+        }
+        assert!(began.elapsed() < Duration::from_millis(150));
+    }
+
+    /// D-189, D-182: beyond the calls that may wait, 429 at once with a
+    /// retry-after and the run not held; a hold refuses those waiting.
+    #[test]
+    fn calls_beyond_the_queue_get_429_and_a_hold_refuses_those_waiting() {
+        // 6 a minute, one may wait.
+        let proxy = Arc::new(throttled_proxy(6.0, Some(1)));
+        assert!(proxy.throttle("o-2"));
+        assert!(answer(proxy.port(), &quick(0)).starts_with("HTTP/1.1 200"));
+        let port = proxy.port();
+        let waiting = thread::spawn(move || answer(port, &quick(1)));
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(proxy.stats()["throttle"]["waiting"], 1);
+        let began = Instant::now();
+        let refused = answer(proxy.port(), &quick(2));
+        assert!(began.elapsed() < Duration::from_secs(1));
+        assert!(refused.starts_with("HTTP/1.1 429"), "{refused}");
+        let retry: u64 = refused
+            .lines()
+            .find_map(|line| line.strip_prefix("retry-after: "))
+            .and_then(|value| value.trim().parse().ok())
+            .expect("a retry-after");
+        assert!((1..=10).contains(&retry), "{retry}");
+        assert!(
+            refused.contains("KillHook: this run is throttled"),
+            "{refused}"
+        );
+        assert!(proxy.stats()["tripped"].is_null(), "the run is not held");
+        assert_eq!(proxy.stats()["refused"], 1);
+
+        let held = Instant::now();
+        proxy.halt("held by order o-3");
+        let answered = waiting.join().unwrap();
+        assert!(held.elapsed() < Duration::from_secs(1));
+        assert!(answered.starts_with("HTTP/1.1 403"), "{answered}");
+        assert!(answered.contains("held by order o-3"), "{answered}");
+        // The hold replaced the throttle (D-183).
+        assert!(proxy.stats()["throttle"].is_null());
+        assert_eq!(proxy.stats()["calls"], 1);
+    }
+
+    /// D-183: a waiting call goes on at once when the throttle ends.
+    #[test]
+    fn a_waiting_call_goes_at_once_when_the_throttle_ends() {
+        let proxy = Arc::new(throttled_proxy(6.0, None));
+        assert!(proxy.throttle("o-4"));
+        assert!(answer(proxy.port(), &quick(0)).starts_with("HTTP/1.1 200"));
+        let port = proxy.port();
+        let waiting = thread::spawn(move || answer(port, &quick(1)));
+        thread::sleep(Duration::from_millis(200));
+        let ended = Instant::now();
+        proxy.clear();
+        assert!(waiting.join().unwrap().starts_with("HTTP/1.1 200"));
+        assert!(ended.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn throttle_options_parse() {
+        assert_eq!(parse_throttle_rate("120"), Ok(120.0));
+        assert_eq!(parse_throttle_rate("0.5"), Ok(0.5));
+        for bad in ["0", "-1", "nan", "inf", "", "fast"] {
+            assert!(parse_throttle_rate(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_throttle_queue("1"), Ok(1));
+        for bad in ["0", "-1", "1.5", ""] {
+            assert!(parse_throttle_queue(bad).is_err(), "{bad}");
+        }
+        let queue = |rate: f64, set: Option<usize>| {
+            Config {
+                throttle_rate: Some(rate),
+                throttle_queue: set,
+                ..Config::default()
+            }
+            .throttle_queue()
+        };
+        assert_eq!(queue(2.0, None), 2);
+        assert_eq!(queue(0.5, None), 1);
+        assert_eq!(queue(6.5, None), 7);
+        assert_eq!(queue(6.0, Some(1)), 1);
     }
 
     /// A halt does not replace the reason a breaker gave.

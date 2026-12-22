@@ -269,7 +269,10 @@ impl Service {
                 }
         });
         // The order the owner set (D-86): killed, then a first check after
-        // expiry, then held, then go.
+        // expiry, then held, then go. A throttle has no rule of its own:
+        // Table 12 gives go. It writes no latch, and its order in the log is
+        // not read as a kill, so a throttled name gets go, wait if it is
+        // also held, abort if killed (D-184).
         let (verdict, reason) = if killed
             || index.killed_after(&release.name, release.position)
             || index.halted_after(&release.name, release.position, now)
