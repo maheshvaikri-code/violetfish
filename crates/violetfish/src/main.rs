@@ -2707,7 +2707,6 @@ fn killhook(args: &[String]) -> Result<u8, Failure> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    killhookd::pause::read_at_start("violetfish");
     let outcome = match args.first().map(String::as_str) {
         Some("--version") | Some("-V") => {
             println!(
@@ -2722,7 +2721,13 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             Ok(0)
         }
-        Some("killhook") => killhook(&args[1..]),
+        Some("killhook") => {
+            // For tests only (D-257). Not read before `__supervise`: there
+            // the run's environment may come from the anchor (D-60), and the
+            // supervisor reads the switch once it has it.
+            killhookd::pause::read_at_start("violetfish");
+            killhook(&args[1..])
+        }
         Some("keys") => keys(&args[1..]),
         // Internal: run as the supervisor when no separate killhookd is installed.
         Some("__supervise") => {
