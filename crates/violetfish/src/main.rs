@@ -1234,6 +1234,26 @@ fn identity(paths: &Paths) -> Result<Identity, Failure> {
 }
 
 /// Signs a record and writes it to the audit log with its signature.
+/// A switch for tests only (D-257): an order or a reset stops between its
+/// two writes, the order or reset record in the audit log and the latch, so
+/// that a test can ask the check service what it answers in between.
+const PAUSE_SWITCH: &str = "KILLHOOK_TEST_PAUSE_BETWEEN_WRITES";
+
+/// With `PAUSE_SWITCH` set to a file name: creates the file, then waits
+/// until it is removed, for at most a minute. Without it, returns at once.
+fn pause_between_writes() {
+    let Some(file) = std::env::var_os(PAUSE_SWITCH).map(PathBuf::from) else {
+        return;
+    };
+    if std::fs::write(&file, b"paused between the two writes\n").is_err() {
+        return;
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while file.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn sign_and_log(paths: &Paths, identity: &Identity, record: &Value) -> Result<String, Failure> {
     let jws = identity.sign(record);
     audit::append(paths, record)?;
@@ -1318,6 +1338,7 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
         epoch,
     );
     let jws = sign_and_log(&paths, &identity, &record)?;
+    pause_between_writes();
 
     let mut latched = if level == "kill" {
         NameState::Killed
@@ -1925,6 +1946,7 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
         now,
     )
     .map_err(|message| failed(format!("reset refused: {message}")))?;
+    pause_between_writes();
 
     // Each supervisor is asked first, and resumes what the reset covers
     // unless a latch above the target still covers it. The latches the
@@ -2512,6 +2534,11 @@ fn killhook(args: &[String]) -> Result<u8, Failure> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if std::env::var_os(PAUSE_SWITCH).is_some() {
+        eprintln!(
+            "violetfish: warning: {PAUSE_SWITCH} is set, which is for tests only: an order or a reset stops between its two writes until the file it names is removed (D-257)"
+        );
+    }
     let outcome = match args.first().map(String::as_str) {
         Some("--version") | Some("-V") => {
             println!(

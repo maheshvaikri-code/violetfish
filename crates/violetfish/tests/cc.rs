@@ -649,6 +649,170 @@ fn check_service_index_follows_the_log_and_agrees_with_it_after_a_restart() {
     assert_eq!(from_index(&service), from_log());
 }
 
+/// A `vf killhook` order or reset stopped between its two writes (D-257).
+struct Paused {
+    vf: Child,
+    file: PathBuf,
+}
+
+impl Env {
+    /// Starts `vf killhook <args>` with the pause switch set, and waits
+    /// until it has stopped between its two writes.
+    fn paused(&self, args: &[&str]) -> Paused {
+        let file = self.root.join("paused");
+        let _ = fs::remove_file(&file);
+        let vf = self
+            .vf()
+            .arg("killhook")
+            .args(args)
+            .env("KILLHOOK_TEST_PAUSE_BETWEEN_WRITES", &file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_until("vf to stop between its two writes", || {
+            file.exists().then_some(())
+        });
+        Paused { vf, file }
+    }
+
+    /// Whether an order of `level` on `target` is in the audit log, and
+    /// whether a latch is set on `target`.
+    fn order_written(&self, level: &str, target: &str) -> (bool, bool) {
+        let logged = self
+            .entries("order")
+            .iter()
+            .any(|order| order["level"] == level && order["target"] == target);
+        let latched = latch::list(&self.paths())
+            .unwrap()
+            .iter()
+            .any(|latch| latch.name == target);
+        (logged, latched)
+    }
+}
+
+impl Paused {
+    /// Lets `vf` go on, and requires that it ends well and warned that the
+    /// switch was set.
+    fn resume(self) {
+        fs::remove_file(&self.file).unwrap();
+        let output = self.vf.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(
+                "violetfish: warning: KILLHOOK_TEST_PAUSE_BETWEEN_WRITES is set, which is for tests only"
+            ),
+            "{stderr}"
+        );
+    }
+}
+
+/// D-258: a check made while a hold is between its two writes, its order in
+/// the audit log and its latch, answers wait, as it does once both are
+/// written. Found by AgentOutlaw's released-call table (run
+/// 20261222T185204Z-222c8c, trial 1537): a go in that gap let a final call
+/// commit under a hold.
+#[test]
+fn check_service_answers_wait_for_a_hold_between_its_two_writes() {
+    let env = Env::new("holdgap");
+    let service = env.check_service();
+    let token = env.release("c-held", NAME, later());
+    let paused = env.paused(&["hold", "anl://tester/agent", "--reason", "test"]);
+    let (logged, latched) = env.order_written("hold", "anl://tester/agent");
+    assert!(
+        logged != latched,
+        "vf stopped with exactly one of its two writes done: logged {logged}, latched {latched}"
+    );
+    let (_, verdict, _) = service.check(&env, &token, 1);
+    assert_eq!(
+        verdict.unwrap()["verdict"],
+        1,
+        "a check between the hold's two writes (logged {logged}, latched {latched})"
+    );
+    paused.resume();
+    let (_, verdict, _) = service.check(&env, &token, 2);
+    assert_eq!(verdict.unwrap()["verdict"], 1, "a check after both writes");
+}
+
+/// D-258: the same gap for a kill. A call released before the kill is
+/// aborted with reason 20 in the gap, as D-86 already gives from the log; a
+/// call released in the gap, which the gate releases since no latch is
+/// there yet, is aborted with reason 20 too, as it is once the latch is
+/// written.
+#[test]
+fn check_service_aborts_20_for_a_kill_between_its_two_writes() {
+    let env = Env::new("killgap");
+    let service = env.check_service();
+    let before = env.release("c-before", NAME, later());
+    let paused = env.paused(&["kill", "anl://tester/agent", "--reason", "test"]);
+    let (logged, latched) = env.order_written("kill", "anl://tester/agent");
+    assert!(
+        logged != latched,
+        "vf stopped with exactly one of its two writes done: logged {logged}, latched {latched}"
+    );
+    let in_gap = env.release("c-in-gap", NAME, later());
+    let abort = (json!(2), json!(20));
+    let answer = |token: &str, step: u64| {
+        let verdict = service.check(&env, token, step).1.unwrap();
+        (verdict["verdict"].clone(), verdict["reason"].clone())
+    };
+    assert_eq!(
+        answer(&before, 1),
+        abort,
+        "released before the kill, checked in the gap"
+    );
+    assert_eq!(
+        answer(&in_gap, 1),
+        abort,
+        "released and checked in the gap (logged {logged}, latched {latched})"
+    );
+    paused.resume();
+    assert_eq!(
+        answer(&before, 2),
+        abort,
+        "released before the kill, checked after"
+    );
+    assert_eq!(
+        answer(&in_gap, 2),
+        abort,
+        "released in the gap, checked after"
+    );
+}
+
+/// D-258: the same gap for a reset, its record in the audit log and the
+/// latches it removes. Until the latch is removed the name is still held:
+/// the reset written to the log alone does not let a call go. Once the
+/// reset is done, it does.
+#[test]
+fn check_service_still_answers_wait_for_a_reset_between_its_two_writes() {
+    let env = Env::new("resetgap");
+    let service = env.check_service();
+    let held = env.killhook(&["hold", "anl://tester/agent", "--reason", "test"]);
+    assert!(held.status.success(), "{}", text(&held));
+    let token = env.release("c-reset", NAME, later());
+    let paused = env.paused(&["reset", "anl://tester/agent", "--reason", "test"]);
+    let logged = env
+        .entries("reset")
+        .iter()
+        .any(|reset| reset["target"] == "anl://tester/agent");
+    let removed = !env.order_written("hold", "anl://tester/agent").1;
+    assert!(
+        logged != removed,
+        "vf stopped with exactly one of its two writes done: logged {logged}, latch removed {removed}"
+    );
+    let (_, verdict, _) = service.check(&env, &token, 1);
+    assert_eq!(
+        verdict.unwrap()["verdict"],
+        1,
+        "a check between the reset's two writes (logged {logged}, latch removed {removed})"
+    );
+    paused.resume();
+    let (_, verdict, _) = service.check(&env, &token, 2);
+    assert_eq!(verdict.unwrap()["verdict"], 0, "a check after the reset");
+}
+
 /// One check service per machine: a second is refused while the first runs.
 #[test]
 fn check_service_refuses_to_start_twice() {
