@@ -1,22 +1,117 @@
 //! Append-only audit log: one JSON object per line.
+//!
+//! An entry's sequence number is the byte position at which its line
+//! starts (D-261): each is written with one append, so the positions give
+//! the one order every reader sees. Nothing is written for it.
 
+use crate::clock;
 use crate::paths::Paths;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 use std::fs::OpenOptions;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 
-/// Appends one record. The whole line is written with a single call so that
-/// concurrent writers do not interleave.
+/// The record types the draft defines: the `type` constants of the
+/// schema's records. They are logged with only the members the draft
+/// defines, an order or a reset as it was signed (D-90), so nothing is
+/// added to them. VioletFish logs orders, resets and reports; the others
+/// are here so that none is ever changed if it is logged.
+pub const DRAFT_RECORDS: [&str; 10] = [
+    "call",
+    "check",
+    "grant",
+    "grant_request",
+    "name",
+    "order",
+    "outcome",
+    "report",
+    "reset",
+    "verdict",
+];
+
+/// Appends one record. The whole of what is written goes in a single call
+/// so that concurrent writers do not interleave.
+///
+/// An entry of VioletFish's own gains `mono_ns`, the machine's monotonic
+/// clock, and `boot`, unless it has them (D-261). A record of the draft is
+/// written as given, and right after it, in the same write, a `logged`
+/// entry that names it and carries its time.
 pub fn append(paths: &Paths, record: &Value) -> io::Result<()> {
-    let mut line = serde_json::to_string(record)?;
-    line.push('\n');
+    let mut text = match record {
+        Value::Object(members) => {
+            let kind = members.get("type").and_then(Value::as_str);
+            match kind.filter(|kind| DRAFT_RECORDS.contains(kind)) {
+                Some(kind) => {
+                    let mut logged = json!({
+                        "type": "logged",
+                        "record": members.get("id").cloned().unwrap_or(Value::Null),
+                        "record_type": kind,
+                    });
+                    if let Value::Object(logged) = &mut logged {
+                        stamp(logged);
+                    }
+                    format!(
+                        "{}\n{}",
+                        serde_json::to_string(record)?,
+                        serde_json::to_string(&logged)?
+                    )
+                }
+                None => {
+                    let mut own = members.clone();
+                    stamp(&mut own);
+                    serde_json::to_string(&own)?
+                }
+            }
+        }
+        _ => serde_json::to_string(record)?,
+    };
+    text.push('\n');
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .open(paths.audit())?;
-    file.write_all(line.as_bytes())
+    file.write_all(text.as_bytes())
+}
+
+/// Adds the time and the boot to an entry, where the caller did not set
+/// them. Without a clock reading, no `mono_ns`; without a boot, no `boot`.
+fn stamp(entry: &mut Map<String, Value>) {
+    if !entry.contains_key("mono_ns") {
+        if let Some(ns) = clock::monotonic_ns() {
+            entry.insert("mono_ns".to_string(), json!(ns));
+        }
+    }
+    if !entry.contains_key("boot") {
+        if let Some(boot) = clock::boot() {
+            entry.insert("boot".to_string(), json!(boot));
+        }
+    }
+}
+
+/// Every entry with the position at which its line starts (D-261), up to
+/// the last complete line. A line that is not JSON is left out; its bytes
+/// still count.
+pub fn read_positioned(paths: &Paths) -> io::Result<Vec<(u64, Value)>> {
+    let mut bytes = Vec::new();
+    match std::fs::File::open(paths.audit()) {
+        Ok(mut file) => file.read_to_end(&mut bytes)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let complete = bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |at| at + 1);
+    let mut entries = Vec::new();
+    let mut start = 0u64;
+    for line in bytes[..complete].split_inclusive(|b| *b == b'\n') {
+        if let Ok(entry) = serde_json::from_slice::<Value>(line) {
+            entries.push((start, entry));
+        }
+        start += line.len() as u64;
+    }
+    Ok(entries)
 }
 
 /// Reads every record. Lines that are not valid JSON are skipped.

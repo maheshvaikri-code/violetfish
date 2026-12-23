@@ -260,9 +260,23 @@ vf killhook calls <name or prefix> [--json]
 
 Lists every call released at or beneath the target through a checked route of the commit check (`docs/COMMIT-CHECK.md`), oldest first: call id, name, class, the time it was released, its last verdict (go, wait, or abort with its reason, and the step; "none" if it was never checked), and its outcome (committed, aborted, partial, undone, undo failed, indeterminate, or "unknown" when none was received). It reads the audit log, so it works whether or not the check service is running (D-111).
 
-With `--json` it prints `{"calls": [...]}`. Each entry has the schema's `releasedCall` members, `call_id`, `class` and `outcome` (a number, or "unknown"), and VioletFish's `name`, `released_at` and `last_verdict` (`null`, or `{"verdict", "step", "reason", "at"}` with `reason` only on abort). Entries are not records of the draft: no `type`, not signed.
+With `--json` it prints `{"calls": [...]}`. Each entry has the schema's `releasedCall` members, `call_id`, `class` and `outcome` (a number, or "unknown"), and VioletFish's `name`, `released_at`, `last_verdict` (`null`, or `{"verdict", "step", "reason", "at"}` with `reason` only on abort) and `position`, the byte position at which the call's `call_released` entry starts in the audit log, its sequence number, as `log` gives it (D-261). Entries are not records of the draft: no `type`, not signed.
 
 Exits 0, also when nothing was released, which it says; 1 if the log cannot be read; 2 for a usage error.
+
+## log
+
+```
+vf killhook log [--json]
+```
+
+Prints every entry of the audit log, oldest first, each with its position: the byte position at which its line starts in `audit.jsonl`. The position is the entry's sequence number (D-261): each entry is written with one append, so the positions give the one order in which every reader sees them, and nothing is written for it. A line that is not JSON is not printed, but its bytes count; a last line not yet complete is not printed.
+
+Without `--json`, one line an entry: the position, the type, and the first the entry has of its `id`, `call_id`, `record` or `order`, of its `name` or `target`, and of its `at`, `reported_at` or `issued_at`. With `--json`, one JSON object a line, `{"position": <n>, "entry": <the entry>}`.
+
+Every entry that is VioletFish's own (`call_released`, `call_checked`, `call_outcome`, `run_started`, `jws` and the others) carries `mono_ns`, the machine's `CLOCK_MONOTONIC` in nanoseconds when it was written, the clock `kh-receiver`'s events carry (D-159), and `boot`, which start of the machine that clock counts from: Linux's boot id, or macOS's `kern.bootsessionuuid`; `boot` is left out if it cannot be read. Readings compare only within one `boot`. A record of the draft (an order, a reset, a report) carries only the members the draft defines (D-90), so the line after it, written in the same append, is a `logged` entry that gives its time: `{"type": "logged", "record": <its id>, "record_type": <its type>, "mono_ns", "boot"}`.
+
+Exits 0, also when the log is empty or missing; 1 if the log cannot be read; 2 for a usage error.
 
 ## check-service
 
@@ -272,10 +286,10 @@ vf killhook check-service --listen 127.0.0.1:<port>
 
 The commit check's check address (`docs/COMMIT-CHECK.md`, part 3): one per machine, started by the operator before any checked run, running until stopped. It listens on a loopback address only (port 0 lets the system choose) and writes its address, `http://127.0.0.1:<port>/`, to `warden/check-address` under the state directory. It refuses to start while another check service answers at the address in that file.
 
-- `POST /` with a check (draft §8.5) answers with a verdict signed by the Warden's key, a compact JWS, status 200. The verdict's `ext` member `dev.violetfish.check-binding` holds the SHA-256 of the check's body and the time it was issued (D-74). Verdicts follow the order in part 3: a killed or severed latch over the name, or a kill order of the name logged after the call was released: abort, reason 20; a first check after the token's `expires_at`: abort, reason 21; a held latch: wait; otherwise go. Each verdict is written to the audit log as a `call_checked` entry.
+- `POST /` with a check (draft §8.5) answers with a verdict signed by the Warden's key, a compact JWS, status 200. The verdict's `ext` member `dev.violetfish.check-binding` holds the SHA-256 of the check's body and the time it was issued (D-74). Verdicts follow the order in part 3: a killed or severed latch over the name, or a kill order of the name logged after the call was released: abort, reason 20; a first check after the token's `expires_at`: abort, reason 21; a held latch: wait; otherwise go. Each verdict is written to the audit log as a `call_checked` entry, which also says what decided it (D-261): `applied`, the ids of the orders that did, each once (for reason 20, those of the latches and of the kills and halts logged after the release; for wait, those of the held latches); `decided_by`, `"orders"`, `"expiry"` for reason 21, or `"no order"` for go, with `applied` empty for these two; and `read_to`, the position up to which its index had read the log. The signed verdict has none of these.
 - `POST /` with an outcome (§8.6) writes a `call_outcome` entry and answers 204.
 - A token that does not verify under the Warden's key, or a body that is not a check or an outcome with only the members the draft defines, gets 400 and no verdict. A verified token with no release record in the log gets 500, and a `check_failed` entry is written.
-- `GET /calls?target=<name or prefix>` answers with the released calls in its index, in the form `vf killhook calls --json` prints.
+- `GET /calls?target=<name or prefix>` answers with the released calls in its index, in the form `vf killhook calls --json` prints, `position` included.
 
 It keeps an index of the audit log in memory, built when it starts and brought up to date before each request from what was appended since (D-110). On start it says how many bytes of the log it read and how long that took.
 

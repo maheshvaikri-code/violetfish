@@ -200,6 +200,13 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | LA2 | The same for a check (`cc.rs`) | The check is answered at once: wait |
 | LA3 | Two latches above a name, then the one nearest the root damaged (`latch.rs`) | The one nearest the root blocks; damaged, it still latches; a name that is not one finds none |
 | LA4 | By hand, ignored in the suite: `blocking` and a check, one at a time and 20 at once, with 0, 1,000 and 10,000 latch files of other names (`latch.rs`, `cc.rs`) | Prints the times; see `docs/STATUS.md` |
+| AS1 | Entries of VioletFish's own appended one by one, one with `mono_ns` and `boot` already set; the test reads `CLOCK_MONOTONIC` between them (`audit.rs`, D-261) | Each gains `mono_ns`, between the test's readings, and `boot`, Linux's boot id; nothing else changes; members the caller set are kept |
+| AS2 | An order, a reset and a report appended, then 8 threads appending 50 orders and 50 other entries each (`audit.rs`) | Each record is its line byte for byte as given; the next line is its `logged` entry, with only `type`, `record`, `record_type`, `mono_ns` and `boot`, also with writers at once. An entry that is not an object is written as given, alone |
+| AS3 | `vf killhook log` over an empty log, then over entries with a line that is not JSON and a last line not yet complete (`cc.rs`) | Nothing for the empty log; each entry with the byte offset its line starts at, the line that is not JSON and the partial one left out but counted; text lines start with the position; an option or a name: exit 2 |
+| AS4 | `calls --json` over two releases (`cc.rs`) | Each call's `position` is where `log --json` places its `call_released` entry |
+| AS5 | A check and an outcome sent to the check service, `CLOCK_MONOTONIC` read by the test before and after (`cc.rs`) | Both entries, written by the service's process, carry a `mono_ns` between the test's readings and the test's boot id |
+| AS6 | `vf killhook hold` then `reset` with no run (`cc.rs`) | Each record is followed by its `logged` entry, its time between the test's readings, then by its `jws` entry, whose payload is the record member for member |
+| AS7 | Checks of calls under: no order; two held latches; a killed latch over a held one; severed and halting latches; kills logged before and after the release; an escalation and a halt past its deadline logged after it; one kill both latched and logged; an expired token on a held name (`cc.rs`) | `call_checked` says `decided_by` `no order`, `orders` or `expiry`; `applied` holds exactly the deciding orders' ids, each once, and is empty for go and expiry; go's `read_to` is where its own entry starts; the signed verdict has none of the three |
 
 ## Incident-replay suite (T1)
 
