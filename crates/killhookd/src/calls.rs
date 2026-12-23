@@ -6,7 +6,9 @@
 //! VioletFish's, not records of the draft): `call_released`, written by the
 //! gate; `call_checked`, one for each verdict; `call_outcome`, one for each
 //! outcome received. Kill orders are read from the `order` records every
-//! issuer writes.
+//! issuer writes. A `call_refused` entry that names a released call takes it
+//! out: the gate logged its release, then found a latch and refused it
+//! (D-265), so it never left.
 
 use crate::paths::Paths;
 use killhook_proto::covers;
@@ -171,6 +173,13 @@ impl Index {
                     reason: number("reason").and_then(|r| u8::try_from(r).ok()),
                     at: text("at").unwrap_or_default().to_string(),
                 });
+            }
+            // A call refused after its release was logged is not a released
+            // call (D-265).
+            Some("call_refused") => {
+                if self.calls.remove(call_id).is_some() {
+                    self.order.retain(|id| id != call_id);
+                }
             }
             Some("call_outcome") => {
                 let outcome = record

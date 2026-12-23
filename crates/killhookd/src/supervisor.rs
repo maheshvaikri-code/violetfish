@@ -759,6 +759,23 @@ fn addressed(children: &[Child], target: &str) -> Vec<String> {
 }
 
 /// Checks an order and applies it. Returns the reply for the operator.
+/// On record when this supervisor applies an order to `name` (D-264): from
+/// here the gate refuses the run's calls, or slows them, and its processes
+/// are being stopped. VioletFish's own entry, which `audit::append` gives
+/// D-261's time; the report follows once the order's effect is known.
+fn log_applied(shared: &Shared, order: &str, name: &str, level: Level) {
+    let _ = audit::append(
+        &shared.paths,
+        &json!({
+            "type": "order_applied",
+            "order": order,
+            "name": name,
+            "level": level.as_str(),
+            "at": now_rfc3339(),
+        }),
+    );
+}
+
 fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
     let order = match accept(shared, request, "order", Role::Stop, late) {
         Ok(order) => order,
@@ -809,8 +826,9 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
             } else {
                 "held"
             };
-            proxy.halt(&format!("{verb} by order {}", order.id));
+            proxy.halt_for(Some(&order.id), &format!("{verb} by order {}", order.id));
         }
+        log_applied(shared, &order.id, run_name, level);
         let outcome = enforce(level, &|| shared.tracker.live_swept());
         outcomes.push((run_name.to_string(), shared.primary, outcome));
     } else if covers(run_name, &order.target) {
@@ -823,6 +841,7 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
             addressed(&children, &order.target)
         };
         for name in names {
+            log_applied(shared, &order.id, &name, level);
             let outcome = enforce(level, &|| child_procs(shared, &name));
             let root = shared
                 .children
@@ -913,6 +932,7 @@ fn apply_throttle(shared: &Shared, order: &Accepted) -> Value {
             if let Some(proxy) = &shared.proxy {
                 proxy.throttle(&order.id);
             }
+            log_applied(shared, &order.id, &shared.spec.name, Level::Throttle);
             NameState::Throttled
         }
         higher => higher,
@@ -1104,16 +1124,21 @@ fn apply_halt(shared: &Shared, order: &Accepted) -> Value {
         }),
     );
     if now_ms() >= deadline_ms {
+        log_applied(shared, &halt.id, run_name, Level::Halt);
         return json!({ "ok": true, "reports": [escalate_halt(shared, halt)] });
     }
     // The gate refuses new calls; those in flight finish (Table 4). This is
     // not the hold and kill path, which closes them (D-146, D-153).
     if let Some(proxy) = &shared.proxy {
-        proxy.refuse_new(&format!(
-            "halting by order {}: no new call is released until the halt ends",
-            halt.id
-        ));
+        proxy.refuse_new_for(
+            Some(&halt.id),
+            &format!(
+                "halting by order {}: no new call is released until the halt ends",
+                halt.id
+            ),
+        );
     }
+    log_applied(shared, &halt.id, run_name, Level::Halt);
     let mut report = json!({
         "type": "report",
         "v": PROTOCOL_VERSION,
@@ -1158,10 +1183,10 @@ fn escalate_halt(shared: &Shared, halt: Halt) -> Value {
         }),
     );
     if let Some(proxy) = &shared.proxy {
-        proxy.halt(&format!(
-            "killed by order {}: its halt reached its deadline",
-            halt.id
-        ));
+        proxy.halt_for(
+            Some(&halt.id),
+            &format!("killed by order {}: its halt reached its deadline", halt.id),
+        );
     }
     let outcome = enforce(Level::Kill, &|| shared.tracker.live_swept());
     halt_report(shared, &halt, outcome, true)
@@ -1301,8 +1326,9 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
     // The proxy already refuses new calls; this closes those in flight
     // (D-146).
     if let Some(proxy) = &shared.proxy {
-        proxy.halt(&trip.reason);
+        proxy.halt_for(Some(&id), &trip.reason);
     }
+    log_applied(shared, &id, run_name, Level::Hold);
     let (result, stage, residual) = enforce(Level::Hold, &|| shared.tracker.live_swept());
     let mut report = json!({
         "type": "report",
@@ -2492,6 +2518,10 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
         config.token_expiry_ms = token_expiry_ms.unwrap_or(proxy::DEFAULT_TOKEN_EXPIRY_MS);
         config.throttle_queue = throttle_queue;
         config.mcp_drain_ms = mcp_drain_ms.unwrap_or(crate::mcp::DEFAULT_DRAIN_MS);
+        config.log = Some(proxy::RunLog {
+            paths: paths.clone(),
+            name: name.clone(),
+        });
         if !config.checks.is_empty() {
             // The Warden's key signs the call tokens (D-77).
             let key = crate::warden::load_or_create(&paths)
