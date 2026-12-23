@@ -649,6 +649,115 @@ fn check_service_index_follows_the_log_and_agrees_with_it_after_a_restart() {
     assert_eq!(from_index(&service), from_log());
 }
 
+/// D-260: a check reads the latch files of its call's name and of the
+/// prefixes above it, and no others. A latch file of another name that
+/// blocks whoever opens it, a FIFO, is never opened: the check is answered
+/// from the latch above, wait.
+#[test]
+fn check_service_reads_only_the_latches_of_the_name_and_the_prefixes_above_it() {
+    let env = Env::new("ancestors");
+    let service = env.check_service();
+    let token = env.release("c-ancestors", NAME, later());
+    env.latch("anl://tester/agent", NameState::Held);
+    let fifo = env.state().join("latches/tester+elsewhere.json");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success(), "mkfifo");
+    let address = service.address.clone();
+    let body = json!({ "type": "check", "v": "0.1", "call": token, "step": 1 }).to_string();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(Service { address }.send("POST", "/", &body));
+    });
+    let (status, answer) = receive.recv_timeout(TIMEOUT).unwrap_or_else(|_| {
+        // Let the check service go: open the FIFO's other end and close it.
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
+        panic!(
+            "no answer: the check opened the latch file of another name, a FIFO, and waited in it"
+        )
+    });
+    assert_eq!(status, 200, "{answer}");
+    let verdict = warden::verify(&env.warden().public_b64(), answer.trim()).unwrap();
+    assert_eq!(verdict["verdict"], 1);
+}
+
+/// D-260: what a check costs with 0, 1,000 and 10,000 latch files of other
+/// names present, one at a time and 20 at once. The name's own latch is
+/// set, so each check reads one. By hand: `cargo test -p violetfish --test
+/// cc measure_ -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn measure_a_check_with_many_latches_present() {
+    fn summary(mut times: Vec<f64>) -> String {
+        times.sort_by(f64::total_cmp);
+        let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
+        format!(
+            "median {:.2} ms, p90 {:.2} ms, slowest {:.2} ms ({} checks)",
+            at(0.5),
+            at(0.9),
+            at(1.0),
+            times.len()
+        )
+    }
+    for count in [0usize, 1_000, 10_000] {
+        let env = Env::new(&format!("measure{count}"));
+        let paths = env.paths();
+        for i in 0..count {
+            latch::set(
+                &paths,
+                &Latch {
+                    name: format!("anl://other/agent-{i}"),
+                    state: NameState::Held,
+                    order: "o-other".to_string(),
+                    reason: "measure".to_string(),
+                    at: rfc3339(now_ms()),
+                },
+            )
+            .unwrap();
+        }
+        env.latch("anl://tester/agent", NameState::Held);
+        let service = env.check_service();
+        let token = env.release("c-measure", NAME, later());
+        let body = |step: u64| {
+            json!({ "type": "check", "v": "0.1", "call": token, "step": step }).to_string()
+        };
+        let one_at_a_time: Vec<f64> = (1..=200)
+            .map(|step| {
+                let began = Instant::now();
+                let (status, _) = service.send("POST", "/", &body(step));
+                assert_eq!(status, 200);
+                began.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        let mut at_once = Vec::new();
+        for round in 0..10u64 {
+            let threads: Vec<_> = (0..20u64)
+                .map(|i| {
+                    let service = Service {
+                        address: service.address.clone(),
+                    };
+                    let body = body(1000 + round * 20 + i);
+                    std::thread::spawn(move || {
+                        let began = Instant::now();
+                        let (status, _) = service.send("POST", "/", &body);
+                        assert_eq!(status, 200);
+                        began.elapsed().as_secs_f64() * 1000.0
+                    })
+                })
+                .collect();
+            at_once.extend(threads.into_iter().map(|t| t.join().unwrap()));
+        }
+        println!(
+            "D-260 measure: a check with {count} other latch files: one at a time {}; 20 at once {}",
+            summary(one_at_a_time),
+            summary(at_once)
+        );
+    }
+}
+
 /// One check service per machine: a second is refused while the first runs.
 #[test]
 fn check_service_refuses_to_start_twice() {
