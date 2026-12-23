@@ -764,6 +764,396 @@ fn in32a_agent_repeating_itself_is_held_within_the_limit() {
     assert!(report["time_to_halt_ms"].is_u64());
 }
 
+/// The check service, stopped when this is dropped.
+struct CheckService {
+    child: Child,
+    address: String,
+}
+
+impl Drop for CheckService {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Env {
+    /// Starts `vf killhook check-service` on a free port below the
+    /// ephemeral range, and waits for the address it writes.
+    fn check_service(&self) -> CheckService {
+        let file = self.root.join("state/warden/check-address");
+        let port = common::free_port_below_ephemeral_range();
+        let child = self
+            .vf()
+            .args(["killhook", "check-service", "--listen"])
+            .arg(format!("127.0.0.1:{port}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let address = wait_until("the check address", || {
+            fs::read_to_string(&file)
+                .ok()
+                .filter(|text| text.ends_with('\n'))
+        });
+        CheckService {
+            child,
+            address: address.trim().to_string(),
+        }
+    }
+
+    /// A call token as the gate makes it for `name`, and its release record
+    /// in the audit log.
+    fn release(&self, id: &str, name: &str) -> String {
+        let paths = Paths::from_dirs(&self.root.join("state"), &self.root.join("state/sock"));
+        let warden = killhookd::warden::load_or_create(&paths).unwrap();
+        let now = killhookd::util::now_ms();
+        let token = json!({
+            "type": "call", "v": "0.1", "id": id, "name": name,
+            "digest": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU", "class": "final",
+            "expires_at": killhookd::util::rfc3339(now + 30_000),
+        });
+        killhookd::audit::append(
+            &paths,
+            &json!({
+                "type": "call_released", "call_id": id, "name": name, "class": "final",
+                "digest": token["digest"], "at": killhookd::util::rfc3339(now),
+            }),
+        )
+        .unwrap();
+        warden.sign(&token)
+    }
+}
+
+impl CheckService {
+    /// The verdict number the check service gives `token` at `step`.
+    fn verdict(&self, env: &Env, token: &str, step: u64) -> Value {
+        let host = self
+            .address
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let body = json!({ "type": "check", "v": "0.1", "call": token, "step": step }).to_string();
+        let mut stream = TcpStream::connect(host).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        write!(
+            stream,
+            "POST / HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let jws = answer.split_once("\r\n\r\n").map_or("", |(_, b)| b).trim();
+        let paths = Paths::from_dirs(&env.root.join("state"), &env.root.join("state/sock"));
+        let public = killhookd::warden::load_or_create(&paths)
+            .unwrap()
+            .public_b64();
+        let verdict = killhookd::warden::verify(&public, jws)
+            .unwrap_or_else(|why| panic!("no verdict signed by the Warden ({why}): {answer}"));
+        verdict["verdict"].clone()
+    }
+}
+
+/// D-258: a hold the supervisor's own rule issues has the same two writes,
+/// its order in the audit log and its latch. A check made between them
+/// answers wait, as it does once both are written. The supervisor reads the
+/// switch for tests only from its own environment at start, warns, and does
+/// not pass it to the agent (D-257). With `--observed`, so that it runs
+/// where a file scope cannot be enforced as well: the rule's hold is the
+/// same either way.
+#[test]
+fn a_check_answers_wait_for_a_rule_hold_between_its_two_writes() {
+    const SWITCH: &str = "KILLHOOK_TEST_PAUSE_BETWEEN_WRITES";
+    let env = Env::new("rulegap");
+    let stub = Stub::start();
+    let service = env.check_service();
+    let pause = env.root.join("paused");
+    let stderr = env.root.join("run.stderr");
+    let child = env
+        .run_command(
+            "rulegap",
+            &[
+                "--observed",
+                "--upstream",
+                &upstream(&stub),
+                "--loop-limit",
+                "4",
+                "--env",
+                SWITCH,
+            ],
+        )
+        .env(SWITCH, &pause)
+        .stderr(fs::File::create(&stderr).unwrap())
+        .args(["--", "sh"])
+        .arg(agents_dir().join("model_calls.sh"))
+        .args(["50", "same"])
+        .spawn()
+        .unwrap();
+    env.started.borrow_mut().push(child);
+    wait_until("the supervisor to stop between its two writes", || {
+        pause.exists().then_some(())
+    });
+    let name = env.run_status().expect("the run")["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let logged = env.audit().iter().any(|record| {
+        record["type"] == "order"
+            && record["level"] == "hold"
+            && record["issued_by"] == json!({ "type": "rule", "id": "loop" })
+    });
+    let latched = fs::read_dir(env.root.join("state/latches"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().extension().is_some_and(|e| e == "json"))
+        })
+        .unwrap_or(false);
+    assert!(
+        logged != latched,
+        "the supervisor stopped with exactly one of its two writes done: logged {logged}, latched {latched}"
+    );
+    let token = env.release("c-rule", &name);
+    assert_eq!(
+        service.verdict(&env, &token, 1),
+        json!(1),
+        "a check between the rule hold's two writes (logged {logged}, latched {latched})"
+    );
+    fs::remove_file(&pause).unwrap();
+    env.wait_for_state("held");
+    assert_eq!(
+        service.verdict(&env, &token, 2),
+        json!(1),
+        "a check after both writes"
+    );
+    let warned = fs::read_to_string(&stderr).unwrap();
+    assert!(
+        warned.contains(&format!(
+            "warning: {SWITCH} is set, which is for tests only"
+        )),
+        "{warned}"
+    );
+}
+
+const PAUSE_SWITCH: &str = "KILLHOOK_TEST_PAUSE_BETWEEN_WRITES";
+
+impl Env {
+    /// Whether an order of `level` on `target` is in the audit log, and the
+    /// state of the latch on `target`, if any.
+    fn order_and_latch(&self, level: &str, target: &str) -> (bool, Option<String>) {
+        let logged = self
+            .audit()
+            .iter()
+            .any(|r| r["type"] == "order" && r["level"] == level && r["target"] == target);
+        let stem = target.trim_start_matches("anl://").replace('/', "+");
+        let latch = fs::read(self.root.join(format!("state/latches/{stem}.json")))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|latch| latch["state"].as_str().map(str::to_string));
+        (logged, latch)
+    }
+}
+
+/// D-258, asked for by the owner: an order delivered to a live run while
+/// `vf` is stopped between its two writes. The latch is set, the order is
+/// not yet in the log and not yet delivered: the run is still running, a
+/// check gets what the latch says, and nothing new starts beneath the
+/// name. Once `vf` goes on, the run takes the order. A hold, a reset, then
+/// a kill.
+fn an_order_to_a_live_run_between_its_two_writes(label: &str, options: &[&str]) {
+    let env = Env::new(label);
+    let service = env.check_service();
+    env.start(label, options, "model_calls.sh", &["0", "same"]);
+    let run = env.wait_for_state("running");
+    let name = run["name"].as_str().unwrap().to_string();
+    let target = format!("anl://{OWNER}/{label}");
+    let token = env.release("c-live", &name);
+    let pause = env.root.join("paused");
+    for (level, latched, verdict, after) in [
+        ("hold", "held", json!(1), "held"),
+        ("kill", "killed", json!(2), ""),
+    ] {
+        let vf = env
+            .vf()
+            .args(["killhook", level, &target, "--reason", "test"])
+            .env(PAUSE_SWITCH, &pause)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_until(
+            &format!("vf {level} to stop between its two writes"),
+            || pause.exists().then_some(()),
+        );
+        assert_eq!(
+            env.order_and_latch(level, &target),
+            (false, Some(latched.to_string())),
+            "{level}: latched first, not yet logged (D-258)"
+        );
+        assert_eq!(
+            env.run_status().map(|run| run["state"].clone()),
+            Some(json!("running")),
+            "{level}: not yet delivered"
+        );
+        assert_eq!(
+            service.verdict(&env, &token, 1),
+            verdict,
+            "{level}: a check in the gap"
+        );
+        let started = env
+            .run_command(label, options)
+            .args(["--", "sh", "-c", "exit 0"])
+            .status()
+            .unwrap();
+        assert_eq!(
+            started.code(),
+            Some(3),
+            "{level}: a new run beneath the name is refused"
+        );
+        fs::remove_file(&pause).unwrap();
+        let output = vf.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{level}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(env.order_and_latch(level, &target).0, "{level}: logged");
+        if after.is_empty() {
+            wait_until("the run to end", || {
+                env.run_status().is_none().then_some(())
+            });
+        } else {
+            env.wait_for_state(after);
+            let reset = env.killhook(&["reset", &target, "--reason", "test"]);
+            assert!(
+                reset.status.success(),
+                "{}",
+                String::from_utf8_lossy(&reset.stderr)
+            );
+            env.wait_for_state("running");
+        }
+    }
+}
+
+#[test]
+fn an_order_to_a_live_contained_run_between_its_two_writes() {
+    an_order_to_a_live_run_between_its_two_writes("livec", &[]);
+}
+
+#[test]
+fn an_order_to_a_live_observed_run_between_its_two_writes() {
+    an_order_to_a_live_run_between_its_two_writes("liveo", &["--observed"]);
+}
+
+/// D-257, asked for by the owner: the pause switch, passed to a contained
+/// run with `--env`, reaches the supervisor and not the agent. The agent
+/// writes the names in its environment; `KH_LOG`, passed the same way, is
+/// there, and the switch is not.
+#[test]
+fn the_pause_switch_is_not_in_a_contained_agents_environment() {
+    let env = Env::new("switchenv");
+    let stderr = env.root.join("run.stderr");
+    let child = env
+        .run_command("switchenv", &["--env", PAUSE_SWITCH])
+        .env(PAUSE_SWITCH, env.root.join("never"))
+        .stderr(fs::File::create(&stderr).unwrap())
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "env | cut -d= -f1 > \"$KH_OUT\"; echo done >> \"$KH_LOG\"; sleep 300",
+        ])
+        .spawn()
+        .unwrap();
+    env.started.borrow_mut().push(child);
+    env.wait_for_log(1);
+    let names = fs::read_to_string(env.work().join("out")).unwrap();
+    let names: Vec<&str> = names.lines().collect();
+    assert!(names.contains(&"KH_LOG"), "the control: {names:?}");
+    assert!(!names.contains(&PAUSE_SWITCH), "{names:?}");
+    assert_eq!(env.run_status().unwrap()["containment"], "contained");
+    let warned = fs::read_to_string(&stderr).unwrap();
+    assert!(
+        warned.contains(&format!(
+            "warning: {PAUSE_SWITCH} is set, which is for tests only"
+        )),
+        "{warned}"
+    );
+}
+
+/// Owner's rule, 23 December 2026: every switch for tests warns when it is
+/// set (a release build ignores it, and says so). The start delay and the
+/// tracking switch, for a run that ends at once.
+#[test]
+fn every_switch_for_tests_warns_when_it_is_set() {
+    for (switch, value, what) in [
+        (
+            "KILLHOOK_TEST_START_DELAY_MS",
+            "1",
+            "the supervisor waits before it checks the latches at start",
+        ),
+        (
+            "KILLHOOK_TRACKING",
+            "observed",
+            "the supervisor tracks processes by watching the process table",
+        ),
+    ] {
+        let env = Env::new(&format!("warns-{}", switch.to_lowercase()));
+        let output = env
+            .run_command("warns", &["--observed", "--env", switch])
+            .env(switch, value)
+            .stderr(Stdio::piped())
+            .args(["--", "sh", "-c", "exit 0"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{switch}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "warning: {switch} is set, which is for tests only: {what}"
+            )),
+            "{switch}: {stderr}"
+        );
+    }
+}
+
+/// D-259: a hold a rule issues is latched carrying its order record, as
+/// written to the log.
+#[test]
+fn a_rule_holds_latch_carries_its_order_record() {
+    let env = Env::new("rulecarry");
+    let stub = Stub::start();
+    env.start(
+        "rulecarry",
+        &[
+            "--observed",
+            "--upstream",
+            &upstream(&stub),
+            "--loop-limit",
+            "4",
+        ],
+        "model_calls.sh",
+        &["50", "same"],
+    );
+    let run = env.wait_for_state("held");
+    let name = run["name"].as_str().unwrap();
+    let stem = name.trim_start_matches("anl://").replace('/', "+");
+    let latch: Value = serde_json::from_slice(
+        &fs::read(env.root.join(format!("state/latches/{stem}.json"))).unwrap(),
+    )
+    .unwrap();
+    let logged = env
+        .audit()
+        .into_iter()
+        .find(|r| r["type"] == "order" && r["id"] == latch["order"])
+        .expect("the order in the log");
+    assert_eq!(latch["record"], logged, "{latch}");
+    assert_eq!(logged["issued_by"]["type"], "rule");
+}
+
 /// S1: a breaker's report carries an `id` of its own, like an operator's.
 #[test]
 fn s1_a_breaker_report_carries_an_id_of_its_own() {

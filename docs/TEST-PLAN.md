@@ -207,6 +207,17 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | AS5 | A check and an outcome sent to the check service, `CLOCK_MONOTONIC` read by the test before and after (`cc.rs`) | Both entries, written by the service's process, carry a `mono_ns` between the test's readings and the test's boot id |
 | AS6 | `vf killhook hold` then `reset` with no run (`cc.rs`) | Each record is followed by its `logged` entry, its time between the test's readings, then by its `jws` entry, whose payload is the record member for member |
 | AS7 | Checks of calls under: no order; two held latches; a killed latch over a held one; severed and halting latches; kills logged before and after the release; an escalation and a halt past its deadline logged after it; one kill both latched and logged; an expired token on a held name (`cc.rs`) | `call_checked` says `decided_by` `no order`, `orders` or `expiry`; `applied` holds exactly the deciding orders' ids, each once, and is empty for go and expiry; go's `read_to` is where its own entry starts; the signed verdict has none of the three |
+| LG1 | A check while `vf killhook hold` is stopped between its two writes (`cc.rs`, D-257, D-258) | Exactly one of the two writes is done; the check answers wait; after both, wait |
+| LG2 | The same for `vf killhook kill`, with one call released before the kill and one released while it is stopped (`cc.rs`) | Both are aborted with reason 20, in the gap and after |
+| LG3 | The same for `vf killhook reset` of a held name (`cc.rs`) | In the gap, still wait; after the reset, go |
+| LG4 | A loop-breaker hold, the supervisor stopped between its two writes, in an `--observed` run (`m3.rs`) | Exactly one of the two writes is done; the check answers wait; after both, wait; the switch's warning is printed |
+| LG5 | A hold, a reset, then a kill sent to a live run while `vf` is stopped between its two writes, contained and with `--observed` (`m3.rs`) | Latched, not yet logged; the run still `running`; a check in the gap gets wait, then abort 20; a new run beneath the name exits 3; once `vf` goes on, the run is held, then resumed by the reset, then killed |
+| LG6 | The pause switch passed to a contained run with `--env` (`m3.rs`) | Not in the agent's environment, while `KH_LOG`, passed the same way, is; the warning is printed |
+| LG7 | The start delay and the tracking switch set for a run (`m3.rs`, D-262) | Each warns, saying what it does |
+| LG8 | A loop-breaker hold (`m3.rs`, D-259) | The latch carries the order record, equal to the one in the log |
+| LG9 | The audit log made unwritable, a hold issued, the log made writable, then `repair` (`cc.rs`, D-259) | The hold exits 1 and says the order was not logged; the latch carries the signed order; `status` names the latch and the repair, `--json` gives `order_logged: false`; `repair` writes the order as signed, its `jws` entry and one `order_repaired` with the latch's name, state and time; `status` is then clear, and a second `repair` has nothing to do |
+| LG10 | `repair` of a latch carrying a changed payload, then another order's signature (`cc.rs`) | Refused, exit 1, naming the reason; nothing written |
+| LG11 | `repair` of a rule's record whose level, issuer or id does not match its latch, then of one that does (`cc.rs`) | The three are refused, nothing written; the good one is written, marked `signed: false` |
 
 ## Incident-replay suite (T1)
 
