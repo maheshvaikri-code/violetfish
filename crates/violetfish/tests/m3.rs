@@ -2234,7 +2234,11 @@ fn each_order_a_run_applies_is_logged_as_applied() {
         &["--upstream", &upstream(&stub), "--throttle-rate", "600"],
     );
     let order = |level: &str| {
-        let output = env.killhook(&[level, &name, "--reason", "applied"]);
+        let mut args = vec![level, name.as_str(), "--reason", "applied"];
+        if level == "halt" {
+            args.extend(["--deadline", "30s"]);
+        }
+        let output = env.killhook(&args);
         assert!(
             output.status.success(),
             "{level}: {}",
