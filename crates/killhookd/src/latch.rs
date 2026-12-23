@@ -94,19 +94,12 @@ pub fn list(paths: &Paths) -> io::Result<Vec<Latch>> {
             .and_then(|value| from_json(&value));
         match read {
             Some(latch) => latches.push(latch),
-            // A latch that cannot be read is still a latch. The name is in
-            // the file name, so the name stays blocked until it is reset.
+            // A latch that cannot be read is still a latch.
             None => {
                 let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
                     continue;
                 };
-                latches.push(Latch {
-                    name: format!("anl://{}", stem.replace('+', "/")),
-                    state: NameState::Killed,
-                    order: "unknown".to_string(),
-                    reason: "the latch file is unreadable; treated as latched".to_string(),
-                    at: String::new(),
-                });
+                latches.push(unreadable(&format!("anl://{}", stem.replace('+', "/"))));
             }
         }
     }
@@ -114,12 +107,56 @@ pub fn list(paths: &Paths) -> io::Result<Vec<Latch>> {
     Ok(latches)
 }
 
+/// The latches set on `name` itself or on a prefix above it, the one
+/// nearest the root first. Only their files are read: the name and each
+/// prefix above it map to one file each, so the directory is not listed and
+/// no other name's latch is opened (D-260). A file that is there but cannot
+/// be read is a latch, as in `list`.
+pub fn covering(paths: &Paths, name: &str) -> io::Result<Vec<Latch>> {
+    let mut found = Vec::new();
+    let Some(rest) = name.strip_prefix("anl://") else {
+        return Ok(found);
+    };
+    if !killhook_proto::is_anl_prefix(name) {
+        return Ok(found);
+    }
+    let mut above = String::from("anl://");
+    for (i, segment) in rest.split('/').enumerate() {
+        if i > 0 {
+            above.push('/');
+        }
+        above.push_str(segment);
+        let latch = match fs::read(file_for(paths, &above)) {
+            Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|value| from_json(&value))
+                .unwrap_or_else(|| unreadable(&above)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => unreadable(&above),
+        };
+        if covers(&latch.name, name) {
+            found.push(latch);
+        }
+    }
+    Ok(found)
+}
+
+/// A latch whose file is there but cannot be read: still a latch. The name
+/// is in the file name, so the name stays blocked until it is reset.
+fn unreadable(name: &str) -> Latch {
+    Latch {
+        name: name.to_string(),
+        state: NameState::Killed,
+        order: "unknown".to_string(),
+        reason: "the latch file is unreadable; treated as latched".to_string(),
+        at: String::new(),
+    }
+}
+
 /// The latch that blocks `name`, if any: one set on the name itself or on a
-/// prefix above it.
+/// prefix above it, the one nearest the root.
 pub fn blocking(paths: &Paths, name: &str) -> io::Result<Option<Latch>> {
-    Ok(list(paths)?
-        .into_iter()
-        .find(|latch| covers(&latch.name, name)))
+    Ok(covering(paths, name)?.into_iter().next())
 }
 
 /// Removes every latch that `target` covers. Returns the names unlatched.

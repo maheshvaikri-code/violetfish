@@ -312,6 +312,25 @@ Draft 00's `throttle` level, as designed in `docs/THROTTLE.md` and merged in #93
 - **Not tested.** A second throttle on a throttled run; a halt of a throttled run, and a throttle on a halting one; a breaker trip on a throttled run; a child registering beneath a throttled run; a run started while `vf killhook throttle` is delivering; a record whose signed order does not verify; a narrower reset superseding a record; `status`'s text lines; a throttle of a child or with a supervisor that does not answer; macOS and `--observed`; the 429 against a real provider SDK's retries. On Aroora the schema check and `KILLHOOK_SYSTEMD=1` were not run; CI ran both.
 - **Open.** A held run without `--throttle-rate` refuses a throttle, where D-186 would accept it and change nothing; the run stays held either way. For the owner to confirm. The draft questions are listed in `docs/THROTTLE.md`.
 
+## A check reads only the latches above its name, 23 December 2026 (D-260, D-261)
+
+- **Found by.** AgentOutlaw's run 20261222T185204Z-222c8c: with `--check`, send to receipt was 11.4 ms median for one call and about 94 ms for 20 at once, against 1.5 ms without, with 2,346 latch files on the VM. Every check, and every call the gate released, opened and parsed every latch file; the check did so holding the index's lock, so checks at once waited on each other.
+- **Change.** `latch::covering` and `latch::blocking` read only the files of the name and of each prefix above it (D-260). The check service, the gate, a run's start, a child's registration and `vf`'s orders use them. `status` and a reset still read every latch.
+- **Tested.** LA1 to LA4 in `docs/TEST-PLAN.md`, written first. On WSL (Ubuntu 24.04, kernel 6.6) before the change, LA1 and LA2 failed: both opened the FIFO and waited in it. After it, both passed, with the other `latch.rs` unit tests and the check-service tests in `cc.rs`; fmt and clippy clean.
+- **Measured** on WSL, release builds, by LA4, 200 samples each, median / 90th percentile / slowest in ms:
+
+| Latch files of other names | 0 | 1,000 | 10,000 |
+| --- | --- | --- | --- |
+| `blocking`, before | 0.005 / 0.005 / 0.087 | 2.94 / 3.42 / 6.83 | 38.4 / 41.3 / 55.2 |
+| `blocking`, after | 0.004 / 0.005 / 0.023 | 0.004 / 0.005 / 0.048 | 0.004 / 0.005 / 0.021 |
+| A check, one at a time, before | 0.28 / 0.38 / 3.96 | 3.99 / 4.74 / 11.0 | 44.5 / 51.8 / 71.4 |
+| A check, one at a time, after | 0.28 / 0.39 / 4.22 | 0.27 / 0.38 / 3.05 | 0.26 / 0.33 / 0.69 |
+| A check, 20 at once, before | 1.24 / 2.04 / 3.63 | 38.4 / 67.2 / 86.1 | 459 / 801 / 937 |
+| A check, 20 at once, after | 1.30 / 3.30 / 5.62 | 1.25 / 2.09 / 8.14 | 1.14 / 1.88 / 2.25 |
+
+- **Not tested.** Send to receipt through the gate to `kh-receiver`, as AgentOutlaw measured it, which needs a contained run: on Aroora. The check service still answers one check at a time under the index's lock; 20 at once cost about 1.2 ms median here. macOS.
+- **Open.** D-261, a sequence number and a monotonic time for the audit log, is proposed for the owner.
+
 ## Model providers through the proxy, 19 December 2026 (item V part 2, D-140 to D-153)
 
 Design: `docs/PROVIDERS.md`, accepted by the owner with additions (D-151). Before this, the proxy held a key only on the `anthropic` and `openai` routes, so an agent on any other provider held the real key.

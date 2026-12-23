@@ -243,7 +243,9 @@ impl Service {
         let Some(expires) = token["expires_at"].as_str().and_then(parse_rfc3339) else {
             return error("400 Bad Request", "the token's `expires_at` is not a time");
         };
-        let latches = match latch::list(&self.paths) {
+        // Only the latches of the call's name and the prefixes above it
+        // (D-260).
+        let latches = match latch::covering(&self.paths, &release.name) {
             Ok(latches) => latches,
             Err(e) => return error("500 Internal Server Error", format!("the latches: {e}")),
         };

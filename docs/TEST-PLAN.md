@@ -196,6 +196,10 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | H8 | A halt of a child name beneath a running run | Exit 7, saying a child alone cannot be halted; no order issued, no latch; the supervisor refuses it too |
 | H9 | `halt` without `--deadline`, with `soon`, with `-5s`, without `--reason` | Exit 2; nothing latched |
 | Halt units | `calls.rs`, `latch.rs`, `proxy.rs` | The index keeps halts from order records and `halt_accepted`, first position kept, and reads `halt_escalated` as a kill; a latch file of state `halting` blocks names beneath; `refuse_new` refuses new calls and keeps streams in flight |
+| LA1 | A latch file of another name made a FIFO, which blocks whoever opens it; `latch::blocking` for a name with a latch above it (`latch.rs`, D-260) | The answer comes at once: the latch above. The FIFO is not opened |
+| LA2 | The same for a check (`cc.rs`) | The check is answered at once: wait |
+| LA3 | Two latches above a name, then the one nearest the root damaged (`latch.rs`) | The one nearest the root blocks; damaged, it still latches; a name that is not one finds none |
+| LA4 | By hand, ignored in the suite: `blocking` and a check, one at a time and 20 at once, with 0, 1,000 and 10,000 latch files of other names (`latch.rs`, `cc.rs`) | Prints the times; see `docs/STATUS.md` |
 
 ## Incident-replay suite (T1)
 
