@@ -84,15 +84,22 @@ The agent is assumed able to run arbitrary code as the sandboxed user.
 
 ## Switches for tests only
 
-Every setting that exists for tests, and what it can weaken when set. Each is read from the environment of the program that acts on it. A run's agent receives none of them unless the operator passes one with `--env`, and then only `KILLHOOK_TEST_START_DELAY_MS` and `KILLHOOK_TRACKING` reach it: the supervisor removes `KILLHOOK_TEST_PAUSE_BETWEEN_WRITES` from the agent's environment.
+Every setting that exists for tests, and what it can weaken when set. Each works in a debug build only, and warns whenever it is set; a release build ignores it and says so (D-262). Each is read from the environment of the program that acts on it. A run's agent receives none of them unless the operator passes one with `--env`, and then only `KILLHOOK_TEST_START_DELAY_MS` and `KILLHOOK_TRACKING` reach it: the supervisor removes `KILLHOOK_TEST_PAUSE_BETWEEN_WRITES` from the agent's environment.
 
-| Switch | Read by | Builds | Warns when set | What it can weaken |
-| --- | --- | --- | --- | --- |
-| `KILLHOOK_TEST_PAUSE_BETWEEN_WRITES=<file>` (D-257) | `vf` for `hold`, `kill` and `reset`; a run's supervisor for a hold its own rule issues | Debug only; a release build ignores it | Yes, in every build | It delays an order by up to 60 seconds after its first write. For a hold or kill the latch is set, so nothing new starts and the gate and check service treat the name as held or killed, but the order is not yet in the audit log or delivered, so the run's processes go on running until it is. For a reset, the reset is in the log, the supervisors have not been asked, and the latches stay. For a rule hold, the supervisor holds its operation lock, so an order sent to it waits too. It writes a short fixed text to the file it names, with the rights of the program that read it |
-| `KILLHOOK_TEST_START_DELAY_MS=<ms>` (D-56) | A run's supervisor, at start | Debug only | No | It holds the start-up window open for up to 10 seconds, before the supervisor checks the latches: a run latched in that time is refused only when the wait ends |
-| `KILLHOOK_TRACKING=observed` (D-40) | `vf run`, which passes `--observe-processes` to the supervisor | All | No | The supervisor tracks the run's processes by watching the process table, as on macOS, instead of the Linux default. That tracking is what the macOS notes in `docs/STATUS.md` describe, and what it can miss there it can miss here. The run is still contained |
+| Switch | Read by | What it can weaken, in a debug build |
+| --- | --- | --- |
+| `KILLHOOK_TEST_PAUSE_BETWEEN_WRITES=<file>` (D-257) | `vf` for `hold`, `kill` and `reset`; a run's supervisor for a hold its own rule issues | It delays an order by up to 60 seconds after its first write. For a hold or kill the latch is set, so nothing new starts and the gate and check service treat the name as held or killed, but the order is not yet in the audit log or delivered, so the run's processes go on running until it is. For a reset, the reset is in the log, the supervisors have not been asked, and the latches stay. For a rule hold, the supervisor holds its operation lock, so an order sent to it waits too. It writes a short fixed text to the file it names, with the rights of the program that read it |
+| `KILLHOOK_TEST_START_DELAY_MS=<ms>` (D-56) | A run's supervisor, at start | It holds the start-up window open for up to 10 seconds, before the supervisor checks the latches: a run latched in that time is refused only when the wait ends |
+| `KILLHOOK_TRACKING=observed` (D-40) | `vf run`, which passes `--observe-processes` to the supervisor | The supervisor tracks the run's processes by watching the process table, as on macOS, instead of the Linux default. That tracking is what the macOS notes in `docs/STATUS.md` describe, and what it can miss there it can miss here. The run is still contained |
 
-Not on `main`: `KILLHOOK_TEST_ENV_UNREADABLE` (D-245), on the branch `macos-incomplete-kill`, which makes the supervisor treat every process's environment as unreadable. It gets its row when that branch lands.
+Not on `main`: `KILLHOOK_TEST_ENV_UNREADABLE` (D-245), on the branch `macos-incomplete-kill`, which makes the supervisor treat every process's environment as unreadable. It follows the same rule, and gets its row, when that branch is built again.
+
+## What vouches for an order repaired from its latch
+
+`vf killhook repair` (D-259) writes to the audit log an order that a latch carries and the log never took.
+
+- **A signed order** is vouched for by its signature: it must verify under a key enrolled on this machine for the `stop` role, as a supervisor requires before it acts on an order. A changed payload or an unenrolled key is refused.
+- **A rule's record** (a breaker's hold, the anchor's kill) has no signature. Nothing vouches for it but where it is: the latch file in the state directory, which only the operator's account can write, and which an `--observed` run's agent can also write (see "Not defended"). `repair` checks only that it is the latch's order, names the latch's name exactly, was issued by a rule, and has a level that fits the latch's state. So a forged one can put into the log a hold or kill issued by rule on a name that is already latched. A kill put there that way aborts, with reason 20, calls released before it, even after a reset (D-86). The latch it comes with already stops anything new under the name. `order_repaired` marks it in the log, with `signed: false`.
 
 ## Assumptions
 

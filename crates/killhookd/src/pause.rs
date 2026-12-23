@@ -4,9 +4,9 @@
 //! check service what it answers in between. `vf` reads it for its orders
 //! and resets, and a run's supervisor for the holds its own rules issue.
 //!
-//! Debug builds only, as `KILLHOOK_TEST_START_DELAY_MS` is: a release build
-//! ignores it, and says so. Either way a warning is printed whenever it is
-//! set.
+//! Debug builds only, as every switch for tests is: a release build ignores
+//! it, and says so. Either way a warning is printed whenever it is set
+//! (`test_switch`).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -20,22 +20,33 @@ const LONGEST: Duration = Duration::from_secs(60);
 
 static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
+/// The owner's rule for every switch for tests (23 December 2026): when
+/// `name` is set, `who` warns that it is, saying what it does here, or, in a
+/// release build, that it is ignored. Returns its value where it takes
+/// effect, in a debug build; `None` where it is not set or is ignored.
+pub fn test_switch(who: &str, name: &str, what: &str) -> Option<std::ffi::OsString> {
+    let value = std::env::var_os(name)?;
+    if cfg!(debug_assertions) {
+        eprintln!("{who}: warning: {name} is set, which is for tests only: {what}");
+        Some(value)
+    } else {
+        eprintln!(
+            "{who}: warning: {name} is set, which is for tests only, and a release build ignores it"
+        );
+        None
+    }
+}
+
 /// Reads the switch from this process's environment, once: `who` names the
 /// program in its warning. Later calls change nothing.
 pub fn read_at_start(who: &str) {
     FILE.get_or_init(|| {
-        let file = std::env::var_os(SWITCH).map(PathBuf::from)?;
-        if cfg!(debug_assertions) {
-            eprintln!(
-                "{who}: warning: {SWITCH} is set, which is for tests only: an order or a reset stops between its two writes until the file it names is removed (D-257)"
-            );
-            Some(file)
-        } else {
-            eprintln!(
-                "{who}: warning: {SWITCH} is set, which is for tests only, and a release build ignores it (D-257)"
-            );
-            None
-        }
+        test_switch(
+            who,
+            SWITCH,
+            "an order or a reset stops between its two writes until the file it names is removed (D-257)",
+        )
+        .map(PathBuf::from)
     });
 }
 

@@ -90,6 +90,7 @@ Usage:
                              --deadline <RFC 3339 time>|<n>ms|<n>s|<n>m
   violetfish killhook kill   <name or prefix> --reason <text>
   violetfish killhook reset  <name or prefix> --reason <text>
+  violetfish killhook repair <name or prefix>
   violetfish killhook report [--json]
   violetfish killhook calls  <name or prefix> [--json]
   violetfish killhook check-service --listen 127.0.0.1:<port>
@@ -1132,8 +1133,13 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         .args(&parsed.proxy_args)
         // For exercising the tracking used on macOS on any system.
         .args(
-            (std::env::var("KILLHOOK_TRACKING").as_deref() == Ok("observed"))
-                .then_some("--observe-processes"),
+            killhookd::pause::test_switch(
+                "violetfish",
+                "KILLHOOK_TRACKING",
+                "the supervisor tracks processes by watching the process table, as on macOS, when it is `observed` (D-40)",
+            )
+            .is_some_and(|value| value == "observed")
+            .then_some("--observe-processes"),
         )
         .arg("--")
         .args(&parsed.command)
@@ -1333,6 +1339,9 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
     // and the check service, which read the latch, never act as if it had
     // not been issued. A halt stays the other way round (D-177).
     let jws = identity.sign(&record);
+    // The latch carries the order, so that it can be repaired if the log
+    // does not take it (D-259).
+    let carried = latch::Carried::Signed(jws.clone());
 
     let mut latched = if level == "kill" {
         NameState::Killed
@@ -1346,7 +1355,7 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
         reason: reason.clone(),
         at: rfc3339(issued_ms),
     };
-    latch::set(&paths, &latch_record(latched))?;
+    latch::set_carrying(&paths, &latch_record(latched), &carried)?;
     killhookd::pause::between_writes();
     log_signed(&paths, &identity, &record, &jws).map_err(|e| {
         failed(format!(
@@ -1430,7 +1439,7 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
         // other route acted on the whole run: its name is latched too, and
         // only a reset of the run lets it continue.
         if !covers(&target, &run.name) {
-            latch::set(
+            latch::set_carrying(
                 &paths,
                 &Latch {
                     name: run.name.clone(),
@@ -1439,6 +1448,7 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
                     reason: reason.clone(),
                     at: rfc3339(issued_ms),
                 },
+                &carried,
             )?;
             eprintln!(
                 "{}: {target} is a child of this run, and only its supervisor knows which processes are the child's: the whole run was {}, and is latched as severed",
@@ -1463,7 +1473,7 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
     }
     if other_route || (residual && level == "kill") {
         latched = NameState::Severed;
-        latch::set(&paths, &latch_record(latched))?;
+        latch::set_carrying(&paths, &latch_record(latched), &carried)?;
     }
     println!("{target} is latched as {} (order {id})", latched.as_str());
     if not_applied > 0 {
@@ -1655,7 +1665,7 @@ fn halt(args: &[String]) -> Result<u8, Failure> {
     // open (D-172).
     record["expires_at"] = json!(rfc3339(deadline_ms.max(issued_ms + ORDER_LIFETIME_MS)));
     let jws = sign_and_log(&paths, &identity, &record)?;
-    latch::set(
+    latch::set_carrying(
         &paths,
         &Latch {
             name: target.clone(),
@@ -1664,6 +1674,7 @@ fn halt(args: &[String]) -> Result<u8, Failure> {
             reason: reason.clone(),
             at: rfc3339(issued_ms),
         },
+        &latch::Carried::Signed(jws.clone()),
     )?;
 
     let request = json!({ "op": "order", "jws": jws });
@@ -2103,6 +2114,13 @@ fn status(args: &[String]) -> Result<u8, Failure> {
             .then(|| index.halt_deadline(&l.order).map(rfc3339))
             .flatten()
     };
+    // A latch whose order never reached the audit log (D-258, D-259).
+    let logged = if latches.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        logged_orders(&paths)?
+    };
+    let unlogged = |l: &Latch| l.order != "unknown" && !logged.contains(&l.order);
 
     if as_json {
         let latches: Vec<Value> = latches
@@ -2112,6 +2130,9 @@ fn status(args: &[String]) -> Result<u8, Failure> {
                                         "order": l.order, "reason": l.reason, "at": l.at });
                 if let Some(deadline) = deadline(l) {
                     entry["deadline"] = json!(deadline);
+                }
+                if unlogged(l) {
+                    entry["order_logged"] = json!(false);
                 }
                 entry
             })
@@ -2191,6 +2212,23 @@ fn status(args: &[String]) -> Result<u8, Failure> {
             "latched: {}  {state}  order {}  reason: {}",
             latch.name, latch.order, latch.reason
         );
+        if unlogged(latch) {
+            let missing = format!(
+                "{} is latched as {} by order {}, which is not in the audit log",
+                latch.name,
+                latch.state.as_str(),
+                latch.order
+            );
+            match latch::carried(&paths, &latch.name) {
+                Some(_) => println!(
+                    "  {missing}: vf killhook repair {} writes it there from the latch",
+                    latch.name
+                ),
+                None => println!(
+                    "  {missing}, and the latch does not carry it, so it cannot be repaired. A reset removes the latch"
+                ),
+            }
+        }
     }
     for throttle in &throttles {
         println!(
@@ -2199,6 +2237,138 @@ fn status(args: &[String]) -> Result<u8, Failure> {
         );
     }
     Ok(0)
+}
+
+/// The ids of the orders in the audit log.
+fn logged_orders(paths: &Paths) -> Result<std::collections::HashSet<String>, Failure> {
+    Ok(audit::read_all(paths)?
+        .into_iter()
+        .filter(|record| record["type"] == "order")
+        .filter_map(|record| record["id"].as_str().map(str::to_string))
+        .collect())
+}
+
+/// The levels of order that can have left a latch in each state (D-259):
+/// a hold `held`; a kill `killed`; a halt `halting`, then `killed` or
+/// `severed` when it ends; the other route, or the anchor's kill,
+/// `severed`.
+fn levels_for(state: NameState) -> &'static [&'static str] {
+    match state {
+        NameState::Held => &["hold"],
+        NameState::Killed => &["kill", "halt"],
+        NameState::Severed => &["kill", "hold", "halt"],
+        NameState::Halting => &["halt"],
+        _ => &[],
+    }
+}
+
+/// `repair <name or prefix>` (D-259): writes to the audit log the order of
+/// each latch at or beneath the target whose order is not there, from the
+/// order the latch carries, and marks it as repaired. A signed order must
+/// verify under a key enrolled for `stop`; a record without a signature
+/// must have been issued by a rule. Either must be the latch's order, fit
+/// its name and its state. Writes nothing for a latch it refuses.
+fn repair(args: &[String]) -> Result<u8, Failure> {
+    let [target] = args else {
+        return Err(usage("repair takes one name or prefix"));
+    };
+    if !is_anl_prefix(target) {
+        return Err(usage(format!("`{target}` is not a valid name or prefix")));
+    }
+    let paths = Paths::resolve()?;
+    let logged = logged_orders(&paths)?;
+    let mut status = 0;
+    let mut repaired = 0;
+    for latch in latch::list(&paths)?
+        .into_iter()
+        .filter(|latch| covers(target, &latch.name))
+    {
+        if latch.order == "unknown" || logged.contains(&latch.order) {
+            continue;
+        }
+        match repair_one(&paths, &latch) {
+            Ok(()) => {
+                repaired += 1;
+                println!(
+                    "{}: order {} written to the audit log from its latch, marked as repaired",
+                    latch.name, latch.order
+                );
+            }
+            Err(why) => {
+                status = 1;
+                eprintln!("violetfish: {}: repair refused: {why}", latch.name);
+            }
+        }
+    }
+    if repaired == 0 && status == 0 {
+        println!("nothing to repair at or beneath {target}");
+    }
+    Ok(status)
+}
+
+fn repair_one(paths: &Paths, latch: &Latch) -> Result<(), String> {
+    let carried = latch::carried(paths, &latch.name).ok_or(
+        "the latch does not carry its order, so it cannot be repaired; a reset removes the latch",
+    )?;
+    let (record, signed) = match &carried {
+        latch::Carried::Signed(jws) => {
+            let verified = sign::verify(paths, jws, Role::Stop)?;
+            (verified.payload, Some((verified.kid, jws.as_str())))
+        }
+        latch::Carried::Record(record) => {
+            if record["issued_by"]["type"] != "rule" {
+                return Err(
+                    "the carried record has no signature and was not issued by a rule".to_string(),
+                );
+            }
+            (record.clone(), None)
+        }
+    };
+    let text = |key: &str| record[key].as_str().unwrap_or("?");
+    if record["type"] != "order" {
+        return Err("the carried record is not an order".to_string());
+    }
+    if record["id"].as_str() != Some(latch.order.as_str()) {
+        return Err(format!(
+            "the carried order {} is not the latch's order {}",
+            text("id"),
+            latch.order
+        ));
+    }
+    let target = text("target");
+    let fits = match signed {
+        // The other route latches a run whose child was the target.
+        Some(_) => covers(target, &latch.name) || covers(&latch.name, target),
+        None => target == latch.name,
+    };
+    if !fits {
+        return Err(format!(
+            "the order's target {target} does not fit the latch on {}",
+            latch.name
+        ));
+    }
+    if !levels_for(latch.state).contains(&text("level")) {
+        return Err(format!(
+            "the order's level {} does not fit a latch {}",
+            text("level"),
+            latch.state.as_str()
+        ));
+    }
+    let write =
+        |entry: &Value| audit::append(paths, entry).map_err(|e| format!("the audit log: {e}"));
+    write(&record)?;
+    if let Some((kid, jws)) = &signed {
+        write(&json!({ "type": "jws", "record": latch.order, "kid": kid, "jws": jws }))?;
+    }
+    write(&json!({
+        "type": "order_repaired",
+        "order": latch.order,
+        "latch": latch.name,
+        "latch_state": latch.state.as_str(),
+        "latch_at": latch.at,
+        "signed": signed.is_some(),
+        "at": rfc3339(now_ms()),
+    }))
 }
 
 /// Prints every report of one order: the order named, or else the order of
@@ -2527,6 +2697,7 @@ fn killhook(args: &[String]) -> Result<u8, Failure> {
         "hold" | "kill" => order(operation, rest),
         "halt" => halt(rest),
         "reset" => reset(rest),
+        "repair" => repair(rest),
         "report" => report(rest),
         "calls" => calls(rest),
         "check-service" => check_service(rest),

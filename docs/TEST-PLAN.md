@@ -200,6 +200,13 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | LG2 | The same for `vf killhook kill`, with one call released before the kill and one released while it is stopped (`cc.rs`) | Both are aborted with reason 20, in the gap and after |
 | LG3 | The same for `vf killhook reset` of a held name (`cc.rs`) | In the gap, still wait; after the reset, go |
 | LG4 | A loop-breaker hold, the supervisor stopped between its two writes, in an `--observed` run (`m3.rs`) | Exactly one of the two writes is done; the check answers wait; after both, wait; the switch's warning is printed |
+| LG5 | A hold, a reset, then a kill sent to a live run while `vf` is stopped between its two writes, contained and with `--observed` (`m3.rs`) | Latched, not yet logged; the run still `running`; a check in the gap gets wait, then abort 20; a new run beneath the name exits 3; once `vf` goes on, the run is held, then resumed by the reset, then killed |
+| LG6 | The pause switch passed to a contained run with `--env` (`m3.rs`) | Not in the agent's environment, while `KH_LOG`, passed the same way, is; the warning is printed |
+| LG7 | The start delay and the tracking switch set for a run (`m3.rs`, D-262) | Each warns, saying what it does |
+| LG8 | A loop-breaker hold (`m3.rs`, D-259) | The latch carries the order record, equal to the one in the log |
+| LG9 | The audit log made unwritable, a hold issued, the log made writable, then `repair` (`cc.rs`, D-259) | The hold exits 1 and says the order was not logged; the latch carries the signed order; `status` names the latch and the repair, `--json` gives `order_logged: false`; `repair` writes the order as signed, its `jws` entry and one `order_repaired` with the latch's name, state and time; `status` is then clear, and a second `repair` has nothing to do |
+| LG10 | `repair` of a latch carrying a changed payload, then another order's signature (`cc.rs`) | Refused, exit 1, naming the reason; nothing written |
+| LG11 | `repair` of a rule's record whose level, issuer or id does not match its latch, then of one that does (`cc.rs`) | The three are refused, nothing written; the good one is written, marked `signed: false` |
 
 ## Incident-replay suite (T1)
 

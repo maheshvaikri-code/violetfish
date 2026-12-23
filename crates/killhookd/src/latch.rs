@@ -50,9 +50,40 @@ fn from_json(value: &Value) -> Option<Latch> {
     })
 }
 
+/// The order a latch carries (D-259), so that a latch whose order never
+/// reached the audit log can be repaired from it: the compact JWS of an
+/// order `vf` signed, or the record of one a rule issued, which has no
+/// signature.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Carried {
+    Signed(String),
+    Record(Value),
+}
+
 /// Writes or replaces the latch for its name. Written to a temporary file and
 /// renamed, so a reader never sees a partial record.
 pub fn set(paths: &Paths, latch: &Latch) -> io::Result<()> {
+    write(paths, latch, None)
+}
+
+/// Writes or replaces the latch for its name, carrying its order (D-259).
+pub fn set_carrying(paths: &Paths, latch: &Latch, carried: &Carried) -> io::Result<()> {
+    write(paths, latch, Some(carried))
+}
+
+/// The order the latch on exactly `name` carries, if it carries one.
+pub fn carried(paths: &Paths, name: &str) -> Option<Carried> {
+    let value: Value = serde_json::from_slice(&fs::read(file_for(paths, name)).ok()?).ok()?;
+    if let Some(jws) = value.get("jws").and_then(Value::as_str) {
+        return Some(Carried::Signed(jws.to_string()));
+    }
+    value
+        .get("record")
+        .filter(|record| record.is_object())
+        .map(|record| Carried::Record(record.clone()))
+}
+
+fn write(paths: &Paths, latch: &Latch, carried: Option<&Carried>) -> io::Result<()> {
     // `halting` is not latched in the draft (Section 4.1), but a halt is
     // kept here so that nothing new begins under it (D-176).
     debug_assert!(latch.state.is_latched() || latch.state == NameState::Halting);
@@ -66,7 +97,13 @@ pub fn set(paths: &Paths, latch: &Latch) -> io::Result<()> {
         std::process::id(),
         WRITES.fetch_add(1, Ordering::Relaxed)
     ));
-    if let Err(e) = fs::write(&tmp, serde_json::to_vec(&to_json(latch))?) {
+    let mut value = to_json(latch);
+    match carried {
+        Some(Carried::Signed(jws)) => value["jws"] = json!(jws),
+        Some(Carried::Record(record)) => value["record"] = record.clone(),
+        None => {}
+    }
+    if let Err(e) = fs::write(&tmp, serde_json::to_vec(&value)?) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
