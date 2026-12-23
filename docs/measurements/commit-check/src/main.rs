@@ -122,9 +122,12 @@ impl Env {
         let log = self
             .root
             .join(format!("check-service-{}.stderr", self.children.len()));
+        // Below the ephemeral range: `run --check` refuses a check service
+        // on a port in it (D-222).
+        let listen = format!("127.0.0.1:{}", port_below_ephemeral_range());
         let child = self
             .vf()
-            .args(["killhook", "check-service", "--listen", "127.0.0.1:0"])
+            .args(["killhook", "check-service", "--listen", &listen])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap())
