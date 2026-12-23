@@ -128,7 +128,7 @@ Expect the same pattern for anything installed under your home directory, and fo
 | Gap | Consequence | Backlog |
 | --- | --- | --- |
 | One real coding agent tested, narrowly | One agent (Claude Code), one model, one task family, one machine. A real agent's process tree was stopped only once; outside timing is three trials per order; a reset name was never started again. Codex and Cursor are untested. See item M below | IN-23, IN-24 |
-| macOS | Written, never compiled or run on a Mac. See "macOS" below | Owner: run CI or `cargo test` on a Mac |
+| macOS | CI's macOS job passes on GitHub's runners, which have SIP off. On a Mac mini with macOS 27.3.1 and SIP on, on 22 December 2026, `cargo test --workspace` passed 391 and failed 21: 19 that rely on reading the run marker, and 2 (launchd, LaunchServices) that need a GUI login and cannot run over SSH. See "macOS" below | Fix for the marker proposed, not built |
 | Windows | Nothing | Not planned for 0.1 |
 | Network is open | A contained agent can call any API it has a credential for | Parked |
 | Name lookups are a way out | A contained agent can still resolve names: on Linux through port 53, on macOS through the resolver socket (`/private/var/run/mDNSResponder`), which the profile allows because every lookup needs it. A lookup can carry data out in the name it asks for, to any name server that the queried domain points at | Not planned for 0.1; would need a resolver the supervisor controls |

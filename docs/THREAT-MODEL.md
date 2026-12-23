@@ -27,7 +27,7 @@ The agent is assumed able to run arbitrary code as the sandboxed user.
 | Deleting or changing files outside the project | Workspace scope | Sandbox backend |
 | Using credentials not meant for the task | Environment built from empty | Sandbox backend |
 | Ignoring a stop | Kill and freeze applied from outside the process tree | Supervisor |
-| Detached children surviving | Location-wide kill and enumeration | Supervisor and backend |
+| Detached children surviving | Location-wide kill and enumeration. **Not on a Mac with SIP on:** a process that leaves the run's tree between two readings and runs one of Apple's own programs is not found, since its run marker cannot be read (D-38, D-71, corrected 22 December 2026) | Supervisor and backend |
 | Restarting after a kill | Latched name, persisted outside the sandbox | State store |
 | Forged, altered or replayed orders | Ed25519 signature by an enrolled key, expiry, epoch. Only the members the draft defines are accepted, checked after the signature, so an unsigned record cannot learn which are allowed; `ext` is never read. Refusals of signed records are written to the audit log (D-90) | Supervisor |
 | A responder letting an agent continue without authority | `stop` and `reset` are separate roles, enrolled per key | Supervisor |

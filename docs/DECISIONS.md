@@ -220,7 +220,7 @@ Newest entries go at the end. "Proposed" entries need the maintainer's confirmat
 | # | Question | Decided by |
 | --- | --- | --- |
 | O-01 | Linux is settled by D-25. macOS has a proposal (D-39) that no Mac has run | Owner runs it |
-| O-02 | Kill and freeze are settled for Linux without a sandbox (D-24). Still open: the lease when the supervisor dies. macOS has a proposal (D-38) that no Mac has run | Spike S2 |
+| O-02 | Kill and freeze are settled for Linux without a sandbox (D-24). Still open: the lease when the supervisor dies. macOS has a proposal (D-38), run on GitHub's macOS runners (SIP off) and, on 22 December 2026, on a Mac with SIP on, where it does not find a process that left the tree unseen (D-38, corrected) | Spike S2 |
 | O-03 | Trademark and domain for VioletFish and KillHook | IN-03 |
 | O-04 | Settled by D-29: `Ed25519` | Done |
 | O-05 | Settled by D-21: one supervisor per run | Done |
