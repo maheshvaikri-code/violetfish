@@ -1236,12 +1236,22 @@ fn identity(paths: &Paths) -> Result<Identity, Failure> {
 /// Signs a record and writes it to the audit log with its signature.
 fn sign_and_log(paths: &Paths, identity: &Identity, record: &Value) -> Result<String, Failure> {
     let jws = identity.sign(record);
+    log_signed(paths, identity, record, &jws)?;
+    Ok(jws)
+}
+
+/// Writes a signed record to the audit log, then its signature.
+fn log_signed(
+    paths: &Paths,
+    identity: &Identity,
+    record: &Value,
+    jws: &str,
+) -> std::io::Result<()> {
     audit::append(paths, record)?;
     audit::append(
         paths,
         &json!({ "type": "jws", "record": record["id"], "kid": identity.kid, "jws": jws }),
-    )?;
-    Ok(jws)
+    )
 }
 
 /// Runs an order or reset on `target` must reach: those the target covers,
@@ -1271,7 +1281,8 @@ fn print_report(report: &Value) {
 }
 
 /// Issues a hold or kill: latches the target first so nothing new can start
-/// beneath it, then applies the order to every run beneath it.
+/// beneath it, then logs the order (D-258), then applies it to every run
+/// beneath it.
 fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
     let (target, reason) = parse_order_args(args).map_err(usage)?;
     let paths = Paths::resolve()?;
@@ -1317,8 +1328,11 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
         &identity.kid,
         epoch,
     );
-    let jws = sign_and_log(&paths, &identity, &record)?;
-    killhookd::pause::between_writes();
+    // Signed, latched, then logged (D-258): from the moment the order is
+    // in the audit log, the latch already says what it does, so the gate
+    // and the check service, which read the latch, never act as if it had
+    // not been issued. A halt stays the other way round (D-177).
+    let jws = identity.sign(&record);
 
     let mut latched = if level == "kill" {
         NameState::Killed
@@ -1333,6 +1347,14 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
         at: rfc3339(issued_ms),
     };
     latch::set(&paths, &latch_record(latched))?;
+    killhookd::pause::between_writes();
+    log_signed(&paths, &identity, &record, &jws).map_err(|e| {
+        failed(format!(
+            "{target} is latched as {}, but the order {id} could not be written to the audit log ({e}), so it was not sent to any run. The latch stays: nothing new starts beneath {target}, and the gate and the check service treat it as {}. A reset removes it",
+            latched.as_str(),
+            latched.as_str()
+        ))
+    })?;
 
     let request = json!({ "op": "order", "jws": jws });
     let runs = runs_for(&paths, &target)?;

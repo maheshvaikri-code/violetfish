@@ -1266,6 +1266,22 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
     let issued_ms = now_ms();
     let id = names::new_record_id("o");
     let run_name = shared.spec.name.as_str();
+    shared.last_stop.fetch_max(issued_ms, Ordering::SeqCst);
+    // Latched first, so the name stays held even if this process is lost,
+    // and so that the gate and the check service, which read the latch,
+    // already treat the name as held once the order is in the audit log
+    // (D-258).
+    let _ = latch::set(
+        &shared.paths,
+        &Latch {
+            name: run_name.to_string(),
+            state: NameState::Held,
+            order: id.clone(),
+            reason: trip.reason.clone(),
+            at: rfc3339(issued_ms),
+        },
+    );
+    crate::pause::between_writes();
     let _ = audit::append(
         &shared.paths,
         &json!({
@@ -1281,19 +1297,6 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
             "epoch": issued_ms,
             "require": "confirmed",
         }),
-    );
-    shared.last_stop.fetch_max(issued_ms, Ordering::SeqCst);
-    crate::pause::between_writes();
-    // Latched first, so the name stays held even if this process is lost.
-    let _ = latch::set(
-        &shared.paths,
-        &Latch {
-            name: run_name.to_string(),
-            state: NameState::Held,
-            order: id.clone(),
-            reason: trip.reason.clone(),
-            at: rfc3339(issued_ms),
-        },
     );
     // The proxy already refuses new calls; this closes those in flight
     // (D-146).

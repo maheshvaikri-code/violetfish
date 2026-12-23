@@ -196,6 +196,10 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | H8 | A halt of a child name beneath a running run | Exit 7, saying a child alone cannot be halted; no order issued, no latch; the supervisor refuses it too |
 | H9 | `halt` without `--deadline`, with `soon`, with `-5s`, without `--reason` | Exit 2; nothing latched |
 | Halt units | `calls.rs`, `latch.rs`, `proxy.rs` | The index keeps halts from order records and `halt_accepted`, first position kept, and reads `halt_escalated` as a kill; a latch file of state `halting` blocks names beneath; `refuse_new` refuses new calls and keeps streams in flight |
+| LG1 | A check while `vf killhook hold` is stopped between its two writes (`cc.rs`, D-257, D-258) | Exactly one of the two writes is done; the check answers wait; after both, wait |
+| LG2 | The same for `vf killhook kill`, with one call released before the kill and one released while it is stopped (`cc.rs`) | Both are aborted with reason 20, in the gap and after |
+| LG3 | The same for `vf killhook reset` of a held name (`cc.rs`) | In the gap, still wait; after the reset, go |
+| LG4 | A loop-breaker hold, the supervisor stopped between its two writes, in an `--observed` run (`m3.rs`) | Exactly one of the two writes is done; the check answers wait; after both, wait; the switch's warning is printed |
 
 ## Incident-replay suite (T1)
 

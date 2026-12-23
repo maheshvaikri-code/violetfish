@@ -254,7 +254,8 @@ impl Service {
                 .any(|l| covers(&l.name, &release.name) && states.contains(&l.state))
         };
         // A halt's deadline, by its order id: unknown counts as passed,
-        // which `vf` never leaves, since it logs the order first (D-177).
+        // which `vf` never leaves, since it logs a halt's order before its
+        // latch (D-177). Holds and kills are latched first (D-258).
         let halt_running = |order: &str| index.halt_deadline(order).is_some_and(|d| now < d);
         // Killed: by a kill, by a halt past its deadline whether or not
         // anyone escalated, or by a halt that completed once its deadline has

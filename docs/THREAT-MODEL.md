@@ -82,6 +82,18 @@ The agent is assumed able to run arbitrary code as the sandboxed user.
 - Any third-party receiving system that listens in the ephemeral range: the run does not know its addresses. `kh-receiver` refuses every listen address in the range or on port 0 (D-222); off Linux it assumes 49152 to 65535 and does not follow a range the operator changed.
 - A contained agent on macOS taking a free port: the sandbox profile allows binding any port (X5's design).
 
+## Switches for tests only
+
+Every setting that exists for tests, and what it can weaken when set. Each is read from the environment of the program that acts on it. A run's agent receives none of them unless the operator passes one with `--env`, and then only `KILLHOOK_TEST_START_DELAY_MS` and `KILLHOOK_TRACKING` reach it: the supervisor removes `KILLHOOK_TEST_PAUSE_BETWEEN_WRITES` from the agent's environment.
+
+| Switch | Read by | Builds | Warns when set | What it can weaken |
+| --- | --- | --- | --- | --- |
+| `KILLHOOK_TEST_PAUSE_BETWEEN_WRITES=<file>` (D-257) | `vf` for `hold`, `kill` and `reset`; a run's supervisor for a hold its own rule issues | Debug only; a release build ignores it | Yes, in every build | It delays an order by up to 60 seconds after its first write. For a hold or kill the latch is set, so nothing new starts and the gate and check service treat the name as held or killed, but the order is not yet in the audit log or delivered, so the run's processes go on running until it is. For a reset, the reset is in the log, the supervisors have not been asked, and the latches stay. For a rule hold, the supervisor holds its operation lock, so an order sent to it waits too. It writes a short fixed text to the file it names, with the rights of the program that read it |
+| `KILLHOOK_TEST_START_DELAY_MS=<ms>` (D-56) | A run's supervisor, at start | Debug only | No | It holds the start-up window open for up to 10 seconds, before the supervisor checks the latches: a run latched in that time is refused only when the wait ends |
+| `KILLHOOK_TRACKING=observed` (D-40) | `vf run`, which passes `--observe-processes` to the supervisor | All | No | The supervisor tracks the run's processes by watching the process table, as on macOS, instead of the Linux default. That tracking is what the macOS notes in `docs/STATUS.md` describe, and what it can miss there it can miss here. The run is still contained |
+
+Not on `main`: `KILLHOOK_TEST_ENV_UNREADABLE` (D-245), on the branch `macos-incomplete-kill`, which makes the supervisor treat every process's environment as unreadable. It gets its row when that branch lands.
+
 ## Assumptions
 
 - The backend's isolation holds.
