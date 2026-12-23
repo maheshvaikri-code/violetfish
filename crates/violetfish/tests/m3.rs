@@ -2234,11 +2234,7 @@ fn each_order_a_run_applies_is_logged_as_applied() {
         &["--upstream", &upstream(&stub), "--throttle-rate", "600"],
     );
     let order = |level: &str| {
-        let mut args = vec![level, name.as_str(), "--reason", "applied"];
-        if level == "halt" {
-            args.extend(["--deadline", "30s"]);
-        }
-        let output = env.killhook(&args);
+        let output = env.killhook(&[level, &name, "--reason", "applied"]);
         assert!(
             output.status.success(),
             "{level}: {}",
@@ -2254,7 +2250,24 @@ fn each_order_a_run_applies_is_logged_as_applied() {
     env.wait_for_state("running");
     order("throttle");
     assert_applied(&env, &name, "throttle");
-    order("halt");
+    // `halt` waits for the halt to end, so it is left to run.
+    let halt = env
+        .vf()
+        .args([
+            "killhook",
+            "halt",
+            &name,
+            "--reason",
+            "applied",
+            "--deadline",
+            "30s",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    env.started.borrow_mut().push(halt);
     assert_applied(&env, &name, "halt");
     order("kill");
     assert_applied(&env, &name, "kill");
