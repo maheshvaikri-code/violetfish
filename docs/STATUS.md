@@ -336,7 +336,19 @@ Draft 00's `throttle` level, as designed in `docs/THROTTLE.md` and merged in #93
 | A check, 20 at once, before | 1.24 / 2.04 / 3.63 | 38.4 / 67.2 / 86.1 | 459 / 801 / 937 |
 | A check, 20 at once, after | 1.30 / 3.30 / 5.62 | 1.25 / 2.09 / 8.14 | 1.14 / 1.88 / 2.25 |
 
-- **Not tested.** Send to receipt through the gate to `kh-receiver`, as AgentOutlaw measured it, which needs a contained run: on Aroora. The check service still answers one check at a time under the index's lock; 20 at once cost about 1.2 ms median here. macOS.
+- **Send to receipt, on Aroora.** As AgentOutlaw measured it: from `CLOCK_MONOTONIC` just before a contained agent writes its call to the gate, to `kh-receiver`'s `received` event on the same clock, with `cc-measure`'s new `receipt` part (`docs/measurements/commit-check/results/receipt/`). Release builds, three runs per tree, 200 calls each; the median, as the range over the three runs, in ms:
+
+| Latch files of other names | 0 | 1,000 | 10,000 |
+| --- | --- | --- | --- |
+| Route not checked, one at a time, before / after | 0.08 / 0.08 | 0.08 / 0.08–0.11 | 0.08 / 0.08–0.09 |
+| Checked `final`, one at a time, before | 0.18 | 3.39–3.44 | 36.6–37.0 |
+| Checked `final`, one at a time, after | 0.18–0.19 | 0.18–0.19 | 0.18–0.21 |
+| Checked `final`, 20 at once, before | 0.50–0.56 | 8.70–9.16 | 101–103 |
+| Checked `final`, 20 at once, after | 0.44–0.52 | 0.49–0.54 | 0.59–0.71 |
+| Checked `final`, 20 at once, send to answer, before / after | 1.97–2.00 / 1.99–2.17 | 44.5–45.8 / 2.02–2.08 | 490–500 / 2.27–2.40 |
+
+Before, send to receipt grew with the latch files, from the gate's release reading every one; send to answer grew more, since the receiver's check then read them all again under the index's lock. After, neither depends on them. Two other virtual machines were running on the host. The full check on Aroora on `d77cfc6`, without the schema: fmt and clippy clean, 564 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, probes with `--with-sudo` 66 passed and 0 failed. `cc-measure` itself had stopped working with `--check` since D-222 (its check service listened on port 0); fixed in `e8911a3`, which changes nothing in the workspace.
+- **Not tested.** The check service still answers one check at a time under the index's lock. macOS; `KILLHOOK_SYSTEMD=1` and the schema check on Aroora, which CI runs.
 - **Open.** D-261, a sequence number and a monotonic time for the audit log, was proposed for the owner; accepted and built, in the entry above.
 
 ## Model providers through the proxy, 19 December 2026 (item V part 2, D-140 to D-153)
