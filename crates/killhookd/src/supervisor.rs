@@ -1283,6 +1283,7 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
         }),
     );
     shared.last_stop.fetch_max(issued_ms, Ordering::SeqCst);
+    crate::pause::between_writes();
     // Latched first, so the name stays held even if this process is lost.
     let _ = latch::set(
         &shared.paths,
@@ -1916,6 +1917,8 @@ fn reap_children(window: Duration) {
 /// service's stop command tells a lost supervisor from a finished run.
 pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     crate::anchor::attach();
+    // For tests only, and read before anything else (D-257).
+    crate::pause::read_at_start("killhookd");
     let live = crate::anchor::live_marker(&paths, &spec.run_id);
     let marked = !crate::anchor::in_service()
         || paths
@@ -2073,6 +2076,8 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
     // Held keys and decoys stay with the proxy: the agent has only the
     // keys' placeholders, and nothing of the decoys.
     command.env_remove(crate::decoy::VARIABLE);
+    // The supervisor's own switch, not the agent's (D-257).
+    command.env_remove(crate::pause::SWITCH);
     for (name, _) in std::env::vars_os() {
         if name
             .to_str()
