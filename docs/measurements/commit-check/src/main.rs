@@ -887,6 +887,10 @@ fn part_receipt(args: &Args) {
                 let mut options = vec!["--key-env", "RECEIVER_KEY@recv", "--upstream", &upstream];
                 if checked {
                     options.extend(["--check", "recv=final", "--final-hold", "0"]);
+                } else {
+                    // A route not checked gets the held key only where it
+                    // is told to put it (D-140).
+                    options.extend(["--upstream-key", "recv=bearer"]);
                 }
                 let key = if checked {
                     credential()
