@@ -813,6 +813,261 @@ fn check_service_still_answers_wait_for_a_reset_between_its_two_writes() {
     assert_eq!(verdict.unwrap()["verdict"], 0, "a check after the reset");
 }
 
+/// The latch file of `name`, as written on disk.
+fn latch_file(env: &Env, name: &str) -> PathBuf {
+    let stem = name.trim_start_matches("anl://").replace('/', "+");
+    env.state().join(format!("latches/{stem}.json"))
+}
+
+/// The payload of a compact JWS, unchecked.
+fn jws_payload(jws: &str) -> Value {
+    let payload = jws.split('.').nth(1).expect("a compact JWS");
+    serde_json::from_slice(&killhookd::sign::b64url_decode(payload).unwrap()).unwrap()
+}
+
+/// Sets the audit log's mode: 0o400 makes it unwritable to its owner.
+fn log_mode(env: &Env, mode: u32) {
+    fs::set_permissions(
+        env.state().join("audit.jsonl"),
+        fs::Permissions::from_mode(mode),
+    )
+    .unwrap();
+}
+
+/// D-259: when the order cannot be written to the audit log after its
+/// latch, `vf` says so and exits 1, the latch carries the signed order,
+/// `status` says the order is not in the log and how to repair it, and
+/// `repair` writes it there, marked as repaired with the time and the latch
+/// it came from.
+#[test]
+fn a_hold_the_log_could_not_take_is_repaired_from_its_latch() {
+    let env = Env::new("repair");
+    // The operator key and the log exist before the log is made unwritable.
+    let warm = env.killhook(&["hold", "anl://tester/warm", "--reason", "warm up"]);
+    assert!(warm.status.success(), "{}", text(&warm));
+    log_mode(&env, 0o400);
+    let held = env.killhook(&["hold", "anl://tester/agent", "--reason", "test"]);
+    log_mode(&env, 0o600);
+    assert_eq!(held.status.code(), Some(1), "{}", text(&held));
+    assert!(
+        text(&held).contains("anl://tester/agent is latched as held, but the order")
+            && text(&held).contains("could not be written to the audit log"),
+        "{}",
+        text(&held)
+    );
+    let file: Value =
+        serde_json::from_slice(&fs::read(latch_file(&env, "anl://tester/agent")).unwrap()).unwrap();
+    let id = file["order"].as_str().unwrap().to_string();
+    let jws = file["jws"]
+        .as_str()
+        .expect("the latch carries the signed order");
+    let order = jws_payload(jws);
+    assert_eq!(
+        (
+            order["id"].as_str(),
+            order["level"].as_str(),
+            order["target"].as_str()
+        ),
+        (Some(id.as_str()), Some("hold"), Some("anl://tester/agent"))
+    );
+    assert!(
+        !env.entries("order").iter().any(|o| o["id"] == id.as_str()),
+        "the order is not in the log"
+    );
+
+    let status = text(&env.killhook(&["status"]));
+    let missing = format!(
+        "anl://tester/agent is latched as held by order {id}, which is not in the audit log: vf killhook repair anl://tester/agent writes it there from the latch"
+    );
+    assert!(status.contains(&missing), "{status}");
+    let listed: Value =
+        serde_json::from_slice(&env.killhook(&["status", "--json"]).stdout).unwrap();
+    let entry = listed["latches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["name"] == "anl://tester/agent")
+        .unwrap()
+        .clone();
+    assert_eq!(entry["order_logged"], false, "{entry}");
+
+    let repaired = env.killhook(&["repair", "anl://tester/agent"]);
+    assert!(repaired.status.success(), "{}", text(&repaired));
+    let orders: Vec<Value> = env
+        .entries("order")
+        .into_iter()
+        .filter(|o| o["id"] == id.as_str())
+        .collect();
+    assert_eq!(
+        orders,
+        std::slice::from_ref(&order),
+        "the order, as signed, once"
+    );
+    assert!(
+        env.entries("jws")
+            .iter()
+            .any(|j| j["record"] == id.as_str() && j["jws"] == jws),
+        "its signature"
+    );
+    let marks = env.entries("order_repaired");
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    let mark = &marks[0];
+    assert_eq!(mark["order"], id.as_str());
+    assert_eq!(mark["latch"], "anl://tester/agent");
+    assert_eq!(mark["latch_state"], "held");
+    assert_eq!(mark["latch_at"], file["at"]);
+    assert_eq!(mark["signed"], true);
+    assert!(
+        mark["at"]
+            .as_str()
+            .and_then(killhookd::util::parse_rfc3339)
+            .is_some(),
+        "{mark}"
+    );
+
+    let status = text(&env.killhook(&["status"]));
+    assert!(!status.contains("not in the audit log"), "{status}");
+    let again = env.killhook(&["repair", "anl://tester/agent"]);
+    assert!(again.status.success(), "{}", text(&again));
+    assert!(
+        text(&again).contains("nothing to repair"),
+        "{}",
+        text(&again)
+    );
+    assert_eq!(env.entries("order_repaired").len(), 1);
+}
+
+/// D-259: `repair` refuses a signed order that fails its check, a changed
+/// payload or another order's signature, and writes nothing.
+#[test]
+fn repair_refuses_a_signed_order_that_fails_its_check() {
+    let env = Env::new("repairbad");
+    let warm = env.killhook(&["hold", "anl://tester/warm", "--reason", "warm up"]);
+    assert!(warm.status.success(), "{}", text(&warm));
+    log_mode(&env, 0o400);
+    let held = env.killhook(&["hold", "anl://tester/agent", "--reason", "test"]);
+    log_mode(&env, 0o600);
+    assert_eq!(held.status.code(), Some(1), "{}", text(&held));
+    let path = latch_file(&env, "anl://tester/agent");
+    let file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let jws = file["jws"].as_str().unwrap().to_string();
+    let parts: Vec<&str> = jws.split('.').collect();
+    let mut changed = jws_payload(&jws);
+    changed["reason"] = json!("changed");
+    let forged = format!(
+        "{}.{}.{}",
+        parts[0],
+        killhookd::sign::b64url_encode(changed.to_string().as_bytes()),
+        parts[2]
+    );
+    let other = env
+        .entries("jws")
+        .first()
+        .and_then(|j| j["jws"].as_str().map(str::to_string))
+        .expect("the warm-up order's signature");
+    let before = fs::read_to_string(env.state().join("audit.jsonl")).unwrap();
+    for (bad, why) in [
+        (forged, "signature does not verify"),
+        (other, "is not the latch's order"),
+    ] {
+        let mut file = file.clone();
+        file["jws"] = json!(bad);
+        fs::write(&path, file.to_string()).unwrap();
+        let refused = env.killhook(&["repair", "anl://tester/agent"]);
+        assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+        assert!(
+            text(&refused).contains("repair refused") && text(&refused).contains(why),
+            "{why}: {}",
+            text(&refused)
+        );
+        assert_eq!(
+            fs::read_to_string(env.state().join("audit.jsonl")).unwrap(),
+            before,
+            "nothing written"
+        );
+    }
+}
+
+/// D-259: a hold a rule issued carries its unsigned record. `repair`
+/// writes it, marked as not signed, after checking it against its latch,
+/// and refuses a record that does not match the latch or was not issued by
+/// a rule.
+#[test]
+fn repair_writes_a_rules_record_and_refuses_one_that_does_not_match() {
+    let env = Env::new("repairrule");
+    env.paths();
+    let name = "anl://tester/agent/r-1";
+    let now = now_ms();
+    let record = |id: &str, level: &str, issuer: &str| {
+        json!({
+            "type": "order", "v": "0.1", "id": id, "target": name, "level": level,
+            "reason": "4 identical model calls in a row",
+            "issued_by": { "type": issuer, "id": "loop" },
+            "issued_at": rfc3339(now), "expires_at": rfc3339(now + 300_000),
+            "epoch": now, "require": "confirmed",
+        })
+    };
+    let write = |id: &str, record: Value| {
+        fs::create_dir_all(env.state().join("latches")).unwrap();
+        fs::write(
+            latch_file(&env, name),
+            json!({ "name": name, "state": "held", "order": id,
+                    "reason": "4 identical model calls in a row", "at": rfc3339(now),
+                    "record": record })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    env.log(&[json!({ "type": "run_started", "name": name, "at": rfc3339(now) })]);
+    for (id, bad, why) in [
+        ("o-kill", record("o-kill", "kill", "rule"), "level"),
+        (
+            "o-operator",
+            record("o-operator", "hold", "operator"),
+            "not issued by a rule",
+        ),
+        (
+            "o-other",
+            record("o-else", "hold", "rule"),
+            "is not the latch's order",
+        ),
+    ] {
+        write(id, bad);
+        let before = fs::read_to_string(env.state().join("audit.jsonl")).unwrap();
+        let refused = env.killhook(&["repair", name]);
+        assert_eq!(refused.status.code(), Some(1), "{why}: {}", text(&refused));
+        assert!(
+            text(&refused).contains("repair refused") && text(&refused).contains(why),
+            "{why}: {}",
+            text(&refused)
+        );
+        assert_eq!(
+            fs::read_to_string(env.state().join("audit.jsonl")).unwrap(),
+            before
+        );
+    }
+    let good = record("o-rule", "hold", "rule");
+    write("o-rule", good.clone());
+    let repaired = env.killhook(&["repair", name]);
+    assert!(repaired.status.success(), "{}", text(&repaired));
+    let orders: Vec<Value> = env
+        .entries("order")
+        .into_iter()
+        .filter(|o| o["id"] == "o-rule")
+        .collect();
+    assert_eq!(orders, [good]);
+    let marks = env.entries("order_repaired");
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(
+        (
+            marks[0]["order"].clone(),
+            marks[0]["latch"].clone(),
+            marks[0]["signed"].clone()
+        ),
+        (json!("o-rule"), json!(name), json!(false))
+    );
+}
+
 /// One check service per machine: a second is refused while the first runs.
 #[test]
 fn check_service_refuses_to_start_twice() {
