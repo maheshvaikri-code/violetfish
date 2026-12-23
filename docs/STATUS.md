@@ -2,6 +2,8 @@
 
 Last updated 4 December 2026.
 
+**CI on macOS is not evidence for a Mac with SIP on.** Every mention in this file of CI on macOS, the macOS job or `macos-latest` means GitHub's hosted runners, which run with System Integrity Protection off (`csrutil status`: disabled, checked on 22 December 2026). On a Mac with SIP on, the default, a run's marker cannot be read for Apple's own programs, and 19 tests that pass on CI fail (see "macOS" in the limits table).
+
 ## What works
 
 On Linux. Runs are contained by default; `--observed` turns containment off.
@@ -71,7 +73,7 @@ One `killhookd` supervisor process per run (decision D-21).
 
 ## macOS
 
-Written on 1 December 2026 on a Linux machine with no macOS compiler available. **None of it has been compiled for or run on macOS.** The first run of CI on `macos-latest`, or `cargo test --workspace` on a Mac, is the test.
+Written on 1 December 2026 on a Linux machine with no macOS compiler available. It has since run on every push on GitHub's `macos-latest` runners, which have SIP off, and on 22 December 2026 on a Mac mini with macOS 27.3.1 and SIP on, as a separate test user without admin rights: 391 tests passed and 21 failed (the limits table, row "macOS"). The CI runs are not evidence for a Mac with SIP on.
 
 What it does:
 
@@ -169,7 +171,7 @@ The draft's report record requires an `id`, unique at the Warden that wrote it. 
 
 - **Change.** Every report now has an `id`: `rpt-` and 128 random bits in hexadecimal, drawn by the process that writes the report, the supervisor or the anchor (D-87). `report --json` prints it; the text form does not.
 - **Tested** by three new tests, one for each writer of reports: an operator's hold and kill (`m2.rs`), a loop breaker's hold (`m3.rs`), and a supervisor killed with SIGKILL, whose report the anchor writes (`m7.rs`). On Aroora (Ubuntu 26.04.1, kernel 7.0.0-48-generic) on 17 December 2026, all three failed before the change in both tracking modes ("a report without an id") and passed after. A unit test checks the form, and that 1,000 ids all differ. Full check on Aroora the same day: fmt and clippy clean, 159 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, probes with `--with-sudo` 66 passed and 0 failed.
-- **Not done here.** Report items still lack `basis` and `window_ms` (item S2), and no test yet validates reports against the upstream schema (S3). The anchor's report also carries an `issued_by` member, which the schema's report does not allow; S3 is where that is found and fixed. The systemd stop command writes its report through the anchor's code and was not tested separately. Not tested on macOS except by CI.
+- **Not done here.** Report items still lack `basis` and `window_ms` (item S2), and no test yet validates reports against the upstream schema (S3). The anchor's report also carries an `issued_by` member, which the schema's report does not allow; S3 is where that is found and fixed. The systemd stop command writes its report through the anchor's code and was not tested separately. Not tested on macOS except by CI, which has SIP off.
 
 ## Report items say how they were observed, 17 December 2026 (item S2, D-88)
 
@@ -177,7 +179,7 @@ Draft 00 requires each report item to carry `basis`, "direct" or "attested", and
 
 - **Change.** Every item now has `basis` `direct` and the window that applied: 5000 ms for a kill and 2000 ms for a hold in the supervisor, 5000 ms in the anchor (D-88). "Direct" is what the code does: each item is a process the supervisor or the anchor signalled and then listed again itself, and nothing relies on another party's statement. The windows are VioletFish's existing ones, not the draft's 10-second default, which the draft lets a deployment change.
 - **Tested** by three new tests, one for each writer of reports, as for S1: an operator's hold and kill (`m2.rs`), a loop breaker's hold (`m3.rs`), and the anchor's report after a supervisor killed with SIGKILL (`m7.rs`). On Aroora on 17 December 2026, all three failed before the change at the basis check, in both tracking modes, and passed after. Full check the same day: fmt and clippy clean, 162 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, probes with `--with-sudo` 66 passed and 0 failed.
-- **Not done here.** No test yet validates reports against the upstream schema (S3). Residual entries are not report items and do not carry these members. The systemd stop command lists no items, so it states no basis. Not tested on macOS except by CI.
+- **Not done here.** No test yet validates reports against the upstream schema (S3). Residual entries are not report items and do not carry these members. The systemd stop command lists no items, so it states no basis. Not tested on macOS except by CI, which has SIP off.
 
 ## Every record checked against the upstream schema, 17 December 2026 (item S3, D-89)
 
@@ -187,7 +189,7 @@ Item S requires every record the suite writes to validate against the KillHook s
 - **Found and fixed.** Every order, every reset and every supervisor's report already validated. The anchor's report after a lost supervisor did not: it carried `issued_by`, which a report does not have, and its items had stages `terminated` and `residual`, which the draft does not define. Its items are now `confirmed` for a process it signalled and then no longer found, and `applied` (or `delivered`, if it was first found too late to signal) for one still there when its window ended. Such a process is listed as residual with `last_state` and `why` `window-elapsed`, as the supervisor already did. The order the report names is still issued by rule `supervisor-lost` (D-89).
 - **Changed tests.** `an_agent_does_not_outlive_a_supervisor_killed_with_sigkill` (`m7.rs`) and `with_h2_an_agent_does_not_outlive_its_anchor_and_supervisor_killed_together` (`m8.rs`) asserted that both the order and the report carry `issued_by` rule `supervisor-lost`. They now assert that the order does and that the one `severed` report names that order, since the schema does not allow a report an issuer.
 - **Tested.** A new test (`m2.rs`) checks that the draft's example order, report and reset validate and that seven broken records are refused. With its check made to find nothing, it fails. On Aroora (Ubuntu 26.04.1, kernel 7.0.0-48-generic) on 17 December 2026, with the schema from killhook/killhook at `c96f616`: before the fix, five tests failed the check in each tracking mode, four in `m7.rs` and one in `m8.rs`, all on the anchor's report. After it, the full check: fmt and clippy clean, 200 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, probes with `--with-sudo` 66 passed and 0 failed. `m7.rs` and `m8.rs` with `KILLHOOK_SYSTEMD=1`: 13 passed in each of 3 rounds.
-- **Not tested.** No test leaves a process residual in the anchor's report, so no test exercises its new residual entries or its `applied` and `delivered` stages. The commit check's records are not written yet, so not checked. Not tested on macOS except by CI.
+- **Not tested.** No test leaves a process residual in the anchor's report, so no test exercises its new residual entries or its `applied` and `delivered` stages. The commit check's records are not written yet, so not checked. Not tested on macOS except by CI, which has SIP off.
 
 ## Records carry only the members the draft defines, 18 December 2026 (item S4, D-90)
 
@@ -197,7 +199,7 @@ Section 5 of draft 00 lets a record carry `ext`, whose members a receiver ignore
 - **Change.** A supervisor accepts an order or reset only with the members the draft defines for it, in `issued_by` too, and `ext` only as an object whose member names are reversed domain names; what `ext` holds is never read, so it cannot change what a record does. The reason for a refusal names the member. These checks come after the signature, the key and its role, so a record not signed by an enrolled key learns nothing about which members are allowed. Every refusal of a record that has passed that check, these and the existing ones, is written to the audit log as a `refused` entry with the record's id, the signing key and the reason. `reset` now exits with status 1 when a supervisor refuses it; it exited 0 before. `hold` and `kill` already exited with status 5. Each prints the supervisor's reason (D-90).
 - **Already held.** A record whose `v` is not `0.1` was already refused, but the refusal was not logged. Members were already read only after the signature check.
 - **Tested** by nine new tests in `m2.rs`, and unit tests in `supervisor.rs` of the member lists, the `ext` name pattern, and a long member name cut in the message. On Aroora (Ubuntu 26.04.1, kernel 7.0.0-48-generic) on 18 December 2026, six of the nine failed before the change: an order and a reset with an undefined member, each with a malformed `ext`, the version refusal (not logged), and `reset` refused by a supervisor (exit status 0). Three passed before it: an order and a reset with `ext` were applied as if it were absent, and members were already checked only after the signature. After the change, the full check, with the schema from killhook/killhook at `c96f616`: fmt and clippy clean, 212 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, and `m7.rs` and `m8.rs` with `KILLHOOK_SYSTEMD=1` passed in each of 3 rounds. Probes with `--with-sudo`: 66 passed and 0 failed. A first probe run failed P05 twice because of a run left behind by an earlier, failed attempt at one of the new tests. That run was under another state directory, and its supervisor answered the probe. With that run stopped, all 66 passed on the same tree.
-- **Not done here.** Refusals before the signature check (unsigned, a key not enrolled or without the role, a signature that does not verify, an issuer that is not the signing key) are answered to the sender but not logged, as before. `reset` still exits 0 when a supervisor does not answer. Member values are not checked against the schema, only member names: an `unknown level`, for example, is refused as before, by the existing checks. Records VioletFish writes carry no `ext`. Not tested on macOS except by CI.
+- **Not done here.** Refusals before the signature check (unsigned, a key not enrolled or without the role, a signature that does not verify, an issuer that is not the signing key) are answered to the sender but not logged, as before. `reset` still exits 0 when a supervisor does not answer. Member values are not checked against the schema, only member names: an `unknown level`, for example, is refused as before, by the existing checks. Records VioletFish writes carry no `ext`. Not tested on macOS except by CI, which has SIP off.
 
 ## What a record's members say is checked, 18 December 2026 (item T, D-91)
 
@@ -221,7 +223,7 @@ S4 checked which members an order or reset has. This checks what some of them sa
   - a reset after a refused `throttle` order was refused as superseded.
 
   Full check the same day, with the schema from killhook/killhook at `c96f616`: fmt and clippy clean, 216 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, `m7.rs` and `m8.rs` with `KILLHOOK_SYSTEMD=1` passed in each of 3 rounds, and probes with `--with-sudo` 66 passed and 0 failed.
-- **Not tested.** `deadline` is not checked, since `halt` is refused anyway. Not tested on macOS except by CI.
+- **Not tested.** `deadline` is not checked, since `halt` is refused anyway. Not tested on macOS except by CI, which has SIP off.
 
 ## The commit check for released calls, 19 December 2026 (fast track, tracks 2 to 5)
 
@@ -399,7 +401,7 @@ Issue #63: when a run's supervisor did not answer, `hold` and `kill` gave up aft
   - A supervisor that is hung rather than stopped: the tests stop it with SIGSTOP.
   - A run whose anchor is gone, not stopped, with an orphan that dropped the marker: the command cannot find it (design, Not covered).
   - The race where a command gives up just after the supervisor checked the connection.
-  - macOS, except by CI.
+  - macOS, except by CI, which has SIP off.
 
 ## A lost run's processes found by the run marker, 15 December 2026 (item R, D-71)
 
