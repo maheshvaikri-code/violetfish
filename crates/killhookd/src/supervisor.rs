@@ -1922,6 +1922,7 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     crate::anchor::attach();
     // For tests only, and read before anything else (D-257).
     crate::pause::read_at_start("killhookd");
+    crate::pause::read_release_at_start("killhookd");
     let _ = crate::pause::test_switch(
         "killhookd",
         "KILLHOOK_TEST_START_DELAY_MS",
@@ -2086,6 +2087,7 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
     command.env_remove(crate::decoy::VARIABLE);
     // The supervisor's own switch, not the agent's (D-257).
     command.env_remove(crate::pause::SWITCH);
+    command.env_remove(crate::pause::RELEASE_SWITCH);
     for (name, _) in std::env::vars_os() {
         if name
             .to_str()

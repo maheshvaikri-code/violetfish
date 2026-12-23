@@ -1483,7 +1483,8 @@ fn release(
         thread::sleep(Duration::from_millis(state.config.final_hold_ms));
     }
     match crate::latch::blocking(&gate.paths, &gate.name) {
-        Ok(None) => {}
+        // For tests only: a test latches the run here (D-265).
+        Ok(None) => crate::pause::before_release(),
         Ok(Some(latch)) => {
             return Err(format!(
                 "{} is {}, so this call was not released",
@@ -3774,6 +3775,122 @@ mod tests {
         let answered = waiting.join().unwrap();
         assert!(answered.starts_with("HTTP/1.1 403"), "{answered}");
         assert_eq!(answer_body(&answered)["id"], 7);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D-263, accepted by the owner on 2026-12-23: every refusal by the
+    /// gate is logged as `call_refused`, with its reason from an allow-list
+    /// and the order behind it where the gate knows one, and with nothing
+    /// from the request. On an MCP route: a method off the allow-list, a
+    /// body that is not one request, a call under a latch, every request
+    /// under a hold, a call beyond the throttle's queue, a decoy, a
+    /// compressed body under the decoy rule, and a `tools/call` on a route
+    /// that is not checked.
+    #[test]
+    fn each_refusal_on_an_mcp_route_is_logged_as_refused() {
+        let reasons = |gate: &Gate| -> Vec<(Value, Value, Value)> {
+            entries(gate, "call_refused")
+                .into_iter()
+                .map(|entry| {
+                    assert_eq!(entry["name"], RUN, "{entry}");
+                    assert_eq!(entry["route"], "tools", "{entry}");
+                    assert!(entry["at"].is_string(), "{entry}");
+                    assert!(entry["mono_ns"].is_u64(), "{entry}");
+                    for request in ["append", "taskId", "progressToken", DECOY] {
+                        assert!(!entry.to_string().contains(request), "{entry}");
+                    }
+                    (
+                        entry["reason"].clone(),
+                        entry["order"].clone(),
+                        entry["status"].clone(),
+                    )
+                })
+                .collect()
+        };
+        let (gate, root) = mcp_gate("refusals");
+        let (port, _seen, _) = mcp_upstream(Arc::new(|_: &Seen, writer: &mut TcpStream| {
+            json_answer(writer, r#"{"jsonrpc":"2.0","id":7,"result":{}}"#)
+        }));
+        let proxy = mcp_proxy(&gate, port, |_| {});
+        answer(
+            proxy.port(),
+            &mcp_post(&mcp_body("tasks/get", r#"{"taskId":"t"}"#), ""),
+        );
+        answer(proxy.port(), &mcp_post("[]", ""));
+        crate::latch::set(
+            &gate.paths,
+            &crate::latch::Latch {
+                name: RUN.to_string(),
+                state: killhook_proto::NameState::Held,
+                order: "o-9".into(),
+                reason: "test".into(),
+                at: crate::util::now_rfc3339(),
+            },
+        )
+        .unwrap();
+        answer(proxy.port(), &mcp_post(&tools_call(), ""));
+        crate::latch::clear_covered(&gate.paths, RUN).unwrap();
+        // A proxy of its own, so that no call before has taken a turn.
+        let proxy = mcp_proxy(&gate, port, |config| {
+            config.throttle_rate = Some(6.0);
+            config.throttle_queue = Some(1);
+        });
+        assert!(proxy.throttle("o-5"));
+        let list = mcp_post(&mcp_body("tools/list", "{}"), "");
+        assert!(answer(proxy.port(), &list).starts_with("HTTP/1.1 200"));
+        let proxy_port = proxy.port();
+        let waiting = thread::spawn(move || answer(proxy_port, &list));
+        thread::sleep(Duration::from_millis(200));
+        assert!(answer(proxy.port(), &mcp_post(&tools_call(), "")).starts_with("HTTP/1.1 429"));
+        proxy.halt("held by order o-6");
+        assert!(waiting.join().unwrap().starts_with("HTTP/1.1 403"));
+        assert_eq!(
+            reasons(&gate),
+            [
+                (json!("mcp_refused"), Value::Null, json!(403)),
+                (json!("mcp_refused"), Value::Null, json!(403)),
+                (json!("latched"), json!("o-9"), json!(403)),
+                (json!("throttle_full"), Value::Null, json!(429)),
+                (json!("held"), Value::Null, json!(403)),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(root);
+
+        let (gate, root) = mcp_gate("refusals-decoy");
+        let (proxy, _trips) = Proxy::start(Config {
+            upstreams: vec![("tools".into(), format!("http://127.0.0.1:{port}"))],
+            checks: vec![("tools".into(), Class::Final)],
+            mcp: vec!["tools".into()],
+            mcp_drain_ms: 5_000,
+            decoys: Some(decoys()),
+            gate: Some(gate.clone()),
+            ..Config::default()
+        })
+        .unwrap();
+        answer(
+            proxy.port(),
+            &mcp_post(&tools_call(), "content-encoding: gzip\r\n"),
+        );
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":"{DECOY}","method":"tools/call","params":{{"name":"append"}}}}"#
+        );
+        answer(proxy.port(), &mcp_post(&body, ""));
+        assert_eq!(
+            reasons(&gate),
+            [
+                (json!("compressed"), Value::Null, json!(403)),
+                (json!("decoy"), Value::Null, json!(403)),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(root);
+
+        let (gate, root) = mcp_gate("refusals-unchecked");
+        let proxy = mcp_proxy(&gate, port, |config| config.checks.clear());
+        answer(proxy.port(), &mcp_post(&tools_call(), ""));
+        assert_eq!(
+            reasons(&gate),
+            [(json!("mcp_unchecked"), Value::Null, json!(403))]
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -2301,6 +2301,209 @@ mod gate_support {
     }
 }
 
+// ---- A call latched after the gate read the latches (D-265) ----
+
+#[cfg(target_os = "linux")]
+mod late_release {
+    use super::gate_support::*;
+    use super::*;
+
+    const RELEASE_PAUSE: &str = "KILLHOOK_TEST_PAUSE_BEFORE_RELEASE";
+
+    /// A gated run (contained, since it holds the receiver's key), whose gate stops
+    /// each call between its reading of the latches and its logging of the
+    /// release, until the file it creates is removed. Returns the run's name
+    /// and that file once the gate has stopped there.
+    fn stopped_before_release(env: &Env, label: &str, receiver: &Receiver) -> (String, PathBuf) {
+        let pause = env.root.join(format!("{label}-paused"));
+        let upstream = format!("recv={}", receiver.url());
+        let child = env
+            .gated(
+                label,
+                &[
+                    "--upstream",
+                    &upstream,
+                    "--check",
+                    "recv=final",
+                    "--final-hold",
+                    "0",
+                    "--env",
+                    RELEASE_PAUSE,
+                ],
+                &["recv", "write this line"],
+            )
+            .env(RELEASE_PAUSE, &pause)
+            .stderr(fs::File::create(env.root.join(format!("{label}.stderr"))).unwrap())
+            .spawn()
+            .unwrap();
+        env.services.borrow_mut().push(child);
+        let began = Instant::now();
+        while !String::from_utf8_lossy(&env.killhook(&["status", "--json"]).stdout)
+            .contains(&format!("/{label}/"))
+        {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "the run did not start: {}",
+                fs::read_to_string(env.root.join(format!("{label}.stderr"))).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let name = env.run_name(label);
+        wait_until(
+            "the gate to stop between its latch read and its release entry",
+            || pause.exists().then_some(()),
+        );
+        (name, pause)
+    }
+
+    /// An entry's place among the entries of the log: enough to say which
+    /// came first.
+    fn place(env: &Env, matches: impl Fn(&Value) -> bool) -> usize {
+        fs::read_to_string(env.state().join("audit.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .position(|entry| matches(&entry))
+            .expect("the entry")
+    }
+
+    /// The call the gate logged as released, then refused: it is named by
+    /// a `call_refused` entry with D-261's time and nothing from the
+    /// request, and is not listed as released by `vf killhook calls`, by the
+    /// check service's index, or in the report of a later kill.
+    fn refused_after_release(env: &Env, service: &Service, name: &str, order: &str) {
+        let released = env.entries("call_released");
+        assert_eq!(released.len(), 1, "{released:?}");
+        let refused = env.entries("call_refused");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        let entry = &refused[0];
+        assert_eq!(entry["reason"], "latched_after_release", "{entry}");
+        assert_eq!(entry["call_id"], released[0]["call_id"], "{entry}");
+        assert_eq!(entry["order"], order, "{entry}");
+        assert_eq!(entry["name"], name, "{entry}");
+        assert_eq!(entry["route"], "recv", "{entry}");
+        assert_eq!(entry["class"], "final", "{entry}");
+        assert_eq!(entry["status"], 403, "{entry}");
+        assert!(entry["at"].is_string(), "{entry}");
+        assert!(entry["mono_ns"].is_u64(), "{entry}");
+        assert!(!entry.to_string().contains("write this line"), "{entry}");
+        assert!(
+            place(env, |e| e["type"] == "call_released")
+                < place(env, |e| e["type"] == "call_refused")
+        );
+
+        let listing: Value =
+            serde_json::from_slice(&env.killhook(&["calls", "anl://tester", "--json"]).stdout)
+                .unwrap();
+        assert_eq!(listing["calls"], json!([]), "{listing}");
+        let (status, body) = service.send("GET", "/calls?target=anl://tester", "");
+        assert_eq!(status, 200, "{body}");
+        let index: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(index["calls"], json!([]), "{index}");
+
+        let killed = env.killhook(&["kill", name, "--reason", "after the refusal"]);
+        assert!(
+            killed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&killed.stderr)
+        );
+        let kill = env
+            .entries("order")
+            .into_iter()
+            .find(|o| o["level"] == "kill" && o["target"] == name)
+            .expect("the kill");
+        let report = wait_until("the kill's report", || {
+            env.entries("report")
+                .into_iter()
+                .find(|r| r["order"] == kill["id"])
+        });
+        assert!(
+            report["calls"].as_array().is_none_or(Vec::is_empty),
+            "{report}"
+        );
+    }
+
+    /// D-265, adopted by the owner on 2026-12-23: a latch that appears
+    /// after the gate read the latches and before it logged the release, a
+    /// hold here, set straight on disk so that no order reaches the run's
+    /// supervisor, is read when the gate reads the latches again after the
+    /// release entry. The call is refused, never reaches the receiver, and
+    /// is logged as refused.
+    #[test]
+    fn a_call_latched_held_between_its_latch_read_and_its_release_is_refused() {
+        latched_between_latch_read_and_release(NameState::Held, "late-held");
+    }
+
+    /// The same for a latch of a kill.
+    #[test]
+    fn a_call_latched_killed_between_its_latch_read_and_its_release_is_refused() {
+        latched_between_latch_read_and_release(NameState::Killed, "late-killed");
+    }
+
+    fn latched_between_latch_read_and_release(state: NameState, label: &str) {
+        let env = Env::new(label);
+        let service = env.check_service();
+        let receiver = Receiver::start();
+        let (name, pause) = stopped_before_release(&env, label, &receiver);
+        latch::set(
+            &env.paths(),
+            &Latch {
+                name: name.clone(),
+                state,
+                order: "o-late".to_string(),
+                reason: "test".to_string(),
+                at: rfc3339(now_ms()),
+            },
+        )
+        .unwrap();
+        fs::remove_file(&pause).unwrap();
+        wait_until("the agent's call", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        assert_eq!(env.agent_log(), ["403"]);
+        assert!(receiver.seen().is_empty(), "{:?}", receiver.seen());
+        // The latch set by hand is taken away, so that the kill below is
+        // not refused for a name already killed.
+        let _ = fs::remove_file(latch_file(&env, &name));
+        refused_after_release(&env, &service, &name, "o-late");
+        env.end_runs();
+    }
+
+    /// D-265 with a hold from `vf`, latched, logged and delivered while the
+    /// gate is stopped: the release entry follows the order in the log, and
+    /// the call is still refused, and logged as refused by that order.
+    #[test]
+    fn a_call_whose_release_follows_a_hold_order_is_refused() {
+        let env = Env::new("late-order");
+        let service = env.check_service();
+        let receiver = Receiver::start();
+        let (name, pause) = stopped_before_release(&env, "late-order", &receiver);
+        let held = env.killhook(&["hold", &name, "--reason", "late"]);
+        assert!(
+            held.status.success(),
+            "{}",
+            String::from_utf8_lossy(&held.stderr)
+        );
+        let order = env
+            .entries("order")
+            .into_iter()
+            .find(|o| o["level"] == "hold")
+            .expect("the hold");
+        fs::remove_file(&pause).unwrap();
+        wait_until("the release to be refused", || {
+            (!env.entries("call_refused").is_empty()).then_some(())
+        });
+        assert!(receiver.seen().is_empty(), "{:?}", receiver.seen());
+        assert!(
+            place(&env, |e| e["type"] == "order" && e["id"] == order["id"])
+                < place(&env, |e| e["type"] == "call_released"),
+            "the release entry follows the order"
+        );
+        refused_after_release(&env, &service, &name, order["id"].as_str().unwrap());
+        env.end_runs();
+    }
+}
+
 // ---- `calls` in reports (D-120) ----
 
 #[cfg(target_os = "linux")]
