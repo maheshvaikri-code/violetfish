@@ -2195,13 +2195,13 @@ fn applied(env: &Env, order: &Value) -> Vec<(usize, Value)> {
 /// D-264: one order applied by the run's supervisor, once, after the
 /// order and before its report, with D-261's time.
 fn assert_applied(env: &Env, name: &str, level: &str) -> Value {
-    let audit = env.audit();
-    let (at, order) = audit
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, r)| r["type"] == "order" && r["level"] == level)
-        .unwrap_or_else(|| panic!("the {level} order"));
+    let (at, order) = wait_until(&format!("the {level} order"), || {
+        env.audit()
+            .into_iter()
+            .enumerate()
+            .rev()
+            .find(|(_, r)| r["type"] == "order" && r["level"] == level)
+    });
     let entries = wait_until(&format!("the {level} to be applied"), || {
         Some(applied(env, &order["id"])).filter(|found| !found.is_empty())
     });
@@ -2219,7 +2219,7 @@ fn assert_applied(env: &Env, name: &str, level: &str) -> Value {
     {
         assert!(*place < report, "applied before its report");
     }
-    order.clone()
+    order
 }
 
 /// D-264, accepted by the owner on 2026-12-23: the supervisor logs when it
