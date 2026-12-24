@@ -2022,3 +2022,324 @@ fn a_contained_agent_can_read_the_resolver_configuration() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(env.log(), ["readable"]);
 }
+
+// ---- D-263 and D-264: refused calls and applied orders on record ----
+
+/// A run whose agent writes its proxy's address and waits, so that the
+/// test makes the calls itself; observed, so that it runs anywhere. The
+/// proxy's address and the run's name.
+fn proxied(env: &Env, label: &str, options: &[&str]) -> (String, String) {
+    let mut all = vec!["--observed"];
+    all.extend_from_slice(options);
+    env.start(label, &all, "proxy_url.sh", &[]);
+    let out = env.work().join("out");
+    let text = wait_until("the agent's proxy address", || {
+        fs::read_to_string(&out)
+            .ok()
+            .filter(|t| t.lines().count() == 2)
+    });
+    let mut lines = text.lines();
+    let proxy = lines.next().unwrap().trim_end_matches('/').to_string();
+    (proxy, lines.next().unwrap().to_string())
+}
+
+/// A model call sent to the run's proxy on its Anthropic route, as the
+/// agent would send it; the status of the answer.
+fn model_call(proxy: &str, body: &str) -> u16 {
+    let host = proxy.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(host).unwrap();
+    write!(
+        stream,
+        "POST /anthropic/v1/messages HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\nx-api-key: sk-test-123\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    answer
+        .split(' ')
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or_else(|| panic!("no status in {answer:?}"))
+}
+
+/// The `call_refused` entries, in the order they were logged.
+fn refusals(env: &Env) -> Vec<Value> {
+    env.audit()
+        .into_iter()
+        .filter(|entry| entry["type"] == "call_refused")
+        .collect()
+}
+
+/// D-263: one refusal's entry, VioletFish's own, with D-261's time, and
+/// nothing from the request.
+fn assert_call_refused(entry: &Value, name: &str, reason: &str, order: &Value) {
+    assert_eq!(entry["reason"], reason, "{entry}");
+    assert_eq!(&entry["order"], order, "{entry}");
+    assert_eq!(entry["name"], name, "{entry}");
+    assert_eq!(entry["route"], "anthropic", "{entry}");
+    assert_eq!(entry["class"], Value::Null, "{entry}");
+    assert_eq!(entry["status"], 403, "{entry}");
+    assert!(entry["at"].is_string(), "{entry}");
+    assert!(entry["mono_ns"].is_u64(), "{entry}");
+    assert!(entry.get("call_id").is_none(), "{entry}");
+    for request in ["turn", "big-1", "sk-test-123", "messages"] {
+        assert!(!entry.to_string().contains(request), "{entry}");
+    }
+}
+
+/// D-263, accepted by the owner on 2026-12-23: the gate logs each call it
+/// refuses. The budget's refusal, then a call refused while the rule's
+/// hold is in force, naming that hold's order, then one refused under an
+/// operator's hold, naming its order.
+#[test]
+fn a_call_refused_for_the_budget_or_a_hold_is_logged_as_refused() {
+    let env = Env::new("refused");
+    let stub = Stub::start();
+    let (proxy, name) = proxied(
+        &env,
+        "refused",
+        &["--upstream", &upstream(&stub), "--budget", "1calls"],
+    );
+    let body = r#"{"model":"big-1","messages":"turn 1"}"#;
+    assert_eq!(model_call(&proxy, body), 200);
+    assert_eq!(model_call(&proxy, body), 403);
+    let refused = refusals(&env);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_call_refused(&refused[0], &name, "budget", &Value::Null);
+
+    env.wait_for_state("held");
+    let rule = env
+        .audit()
+        .into_iter()
+        .find(|r| r["type"] == "order" && r["issued_by"]["type"] == "rule")
+        .expect("the rule's hold");
+    assert_eq!(model_call(&proxy, body), 403);
+    let refused = refusals(&env);
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert_call_refused(&refused[1], &name, "held", &rule["id"]);
+
+    assert!(env
+        .killhook(&["reset", &name, "--reason", "look"])
+        .status
+        .success());
+    env.wait_for_state("running");
+    assert!(env
+        .killhook(&["hold", &name, "--reason", "operator"])
+        .status
+        .success());
+    let hold = env
+        .audit()
+        .into_iter()
+        .find(|r| r["type"] == "order" && r["issued_by"]["type"] != "rule")
+        .expect("the operator's hold");
+    assert_eq!(model_call(&proxy, body), 403);
+    let refused = refusals(&env);
+    assert_eq!(refused.len(), 3, "{refused:?}");
+    assert_call_refused(&refused[2], &name, "held", &hold["id"]);
+    assert_eq!(stub.seen().len(), 1, "only the first call left");
+}
+
+/// D-263: the loop breaker's refusal, and a dollar budget's refusal of a
+/// call it cannot price.
+#[test]
+fn a_call_refused_by_the_loop_breaker_or_for_no_price_is_logged_as_refused() {
+    let env = Env::new("refusedloop");
+    let stub = Stub::start();
+    let (proxy, name) = proxied(
+        &env,
+        "refusedloop",
+        &["--upstream", &upstream(&stub), "--loop-limit", "2"],
+    );
+    let body = r#"{"model":"big-1","messages":"again"}"#;
+    assert_eq!(model_call(&proxy, body), 200);
+    assert_eq!(model_call(&proxy, body), 403);
+    let refused = refusals(&env);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_call_refused(&refused[0], &name, "loop", &Value::Null);
+    env.wait_for_state("held");
+    assert!(env
+        .killhook(&["kill", &name, "--reason", "next"])
+        .status
+        .success());
+
+    let env = Env::new("refusedprice");
+    let prices = env.work().join("prices.json");
+    fs::write(&prices, r#"{"big-": {"input": 10, "output": 50}}"#).unwrap();
+    let (proxy, name) = proxied(
+        &env,
+        "refusedprice",
+        &[
+            "--upstream",
+            &upstream(&stub),
+            "--budget",
+            "1usd",
+            "--prices",
+            prices.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        model_call(&proxy, r#"{"model":"small-1","messages":"turn 1"}"#),
+        403
+    );
+    let refused = refusals(&env);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["reason"], "unpriced", "{}", refused[0]);
+    assert_eq!(refused[0]["name"], name.as_str());
+}
+
+/// The `order_applied` entries naming `order`.
+fn applied(env: &Env, order: &Value) -> Vec<(usize, Value)> {
+    env.audit()
+        .into_iter()
+        .enumerate()
+        .filter(|(_, entry)| entry["type"] == "order_applied" && &entry["order"] == order)
+        .collect()
+}
+
+/// D-264: one order applied by the run's supervisor, once, after the
+/// order and before its report, with D-261's time.
+fn assert_applied(env: &Env, name: &str, level: &str) -> Value {
+    let (at, order) = wait_until(&format!("the {level} order"), || {
+        env.audit()
+            .into_iter()
+            .enumerate()
+            .rev()
+            .find(|(_, r)| r["type"] == "order" && r["level"] == level)
+    });
+    let entries = wait_until(&format!("the {level} to be applied"), || {
+        Some(applied(env, &order["id"])).filter(|found| !found.is_empty())
+    });
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let (place, entry) = &entries[0];
+    assert_eq!(entry["name"], name, "{entry}");
+    assert_eq!(entry["level"], level, "{entry}");
+    assert!(entry["at"].is_string(), "{entry}");
+    assert!(entry["mono_ns"].is_u64(), "{entry}");
+    assert!(at < *place, "the order is logged before it is applied");
+    if let Some(report) = env
+        .audit()
+        .iter()
+        .position(|r| r["type"] == "report" && r["order"] == order["id"])
+    {
+        assert!(*place < report, "applied before its report");
+    }
+    order
+}
+
+/// D-264, accepted by the owner on 2026-12-23: the supervisor logs when it
+/// applies an order: a hold, a throttle, a halt and a kill from `vf`.
+#[test]
+fn each_order_a_run_applies_is_logged_as_applied() {
+    let env = Env::new("applied");
+    let stub = Stub::start();
+    let (_, name) = proxied(
+        &env,
+        "applied",
+        &["--upstream", &upstream(&stub), "--throttle-rate", "600"],
+    );
+    let order = |level: &str| {
+        let output = env.killhook(&[level, &name, "--reason", "applied"]);
+        assert!(
+            output.status.success(),
+            "{level}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    order("hold");
+    assert_applied(&env, &name, "hold");
+    assert!(env
+        .killhook(&["reset", &name, "--reason", "next"])
+        .status
+        .success());
+    env.wait_for_state("running");
+    order("throttle");
+    assert_applied(&env, &name, "throttle");
+    // `halt` waits for the halt to end, so it is left to run.
+    let halt = env
+        .vf()
+        .args([
+            "killhook",
+            "halt",
+            &name,
+            "--reason",
+            "applied",
+            "--deadline",
+            "30s",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    env.started.borrow_mut().push(halt);
+    assert_applied(&env, &name, "halt");
+    order("kill");
+    assert_applied(&env, &name, "kill");
+}
+
+/// D-264: a hold the run's own rule issues is logged as applied too.
+#[test]
+fn a_rules_hold_is_logged_as_applied() {
+    let env = Env::new("appliedrule");
+    let stub = Stub::start();
+    let (proxy, name) = proxied(
+        &env,
+        "appliedrule",
+        &["--upstream", &upstream(&stub), "--budget", "1calls"],
+    );
+    let body = r#"{"model":"big-1","messages":"turn 1"}"#;
+    assert_eq!(model_call(&proxy, body), 200);
+    assert_eq!(model_call(&proxy, body), 403);
+    env.wait_for_state("held");
+    let order = assert_applied(&env, &name, "hold");
+    assert_eq!(order["issued_by"]["type"], "rule");
+}
+
+const RELEASE_PAUSE: &str = "KILLHOOK_TEST_PAUSE_BEFORE_RELEASE";
+
+/// D-265, D-262: the gate's pause switch warns when it is set.
+#[test]
+fn the_release_pause_switch_warns_when_it_is_set() {
+    let env = Env::new("warnsrelease");
+    let output = env
+        .run_command("warns", &["--observed", "--env", RELEASE_PAUSE])
+        .env(RELEASE_PAUSE, env.root.join("never"))
+        .stderr(Stdio::piped())
+        .args(["--", "sh", "-c", "exit 0"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "killhookd: warning: {RELEASE_PAUSE} is set, which is for tests only"
+        )),
+        "{stderr}"
+    );
+}
+
+/// D-265: the gate's pause switch, passed to a contained run with `--env`,
+/// reaches the supervisor and not the agent.
+#[test]
+fn the_release_pause_switch_is_not_in_a_contained_agents_environment() {
+    let env = Env::new("releaseenv");
+    let child = env
+        .run_command("releaseenv", &["--env", RELEASE_PAUSE])
+        .env(RELEASE_PAUSE, env.root.join("never"))
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "env | cut -d= -f1 > \"$KH_OUT\"; echo done >> \"$KH_LOG\"; sleep 300",
+        ])
+        .spawn()
+        .unwrap();
+    env.started.borrow_mut().push(child);
+    env.wait_for_log(1);
+    let names = fs::read_to_string(env.work().join("out")).unwrap();
+    let names: Vec<&str> = names.lines().collect();
+    assert!(names.contains(&"KH_LOG"), "the control: {names:?}");
+    assert!(!names.contains(&RELEASE_PAUSE), "{names:?}");
+    assert_eq!(env.run_status().unwrap()["containment"], "contained");
+}

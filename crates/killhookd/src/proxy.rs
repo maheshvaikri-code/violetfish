@@ -552,6 +552,8 @@ pub struct Config {
     pub token_expiry_ms: u64,
     /// Set by the supervisor when `checks` is not empty.
     pub gate: Option<Gate>,
+    /// Where refusals are logged (D-263).
+    pub log: Option<RunLog>,
     /// The rate a throttle slows the run to, in calls a minute, set in
     /// advance (D-180). `None`: the run cannot be throttled.
     pub throttle_rate: Option<f64>,
@@ -634,6 +636,74 @@ struct Refusal {
     message: String,
     /// Set when this refusal is the one that trips the breaker.
     trip: Option<Trip>,
+    /// Why, as its `call_refused` entry gives it (D-263).
+    reason: Refused,
+    /// The order behind it, where the gate knows one (D-263).
+    order: Option<String>,
+}
+
+/// Why the gate refused a call, as its `call_refused` entry gives it
+/// (D-263): an allow-list, and nothing else is ever written there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The request carries a decoy string (D-63).
+    Decoy,
+    /// A compressed body under the decoy rule, which cannot read it.
+    Compressed,
+    /// On an MCP route, a message off the allow-list or not one request
+    /// (D-192).
+    McpRefused,
+    /// A `tools/call` on an MCP route that is not checked (D-191).
+    McpUnchecked,
+    /// Beyond the calls that may wait under a throttle (D-189).
+    ThrottleFull,
+    /// The budget is reached.
+    Budget,
+    /// Under a dollar budget, a call that cannot be priced.
+    Unpriced,
+    /// The loop breaker's limit is reached.
+    Loop,
+    /// The run is stopped at the gate: by a hold, halt or kill, or a rule's
+    /// hold.
+    Held,
+    /// A latch covers the run when the gate reads the latches.
+    Latched,
+    /// The latches cannot be read.
+    LatchUnreadable,
+    /// The release cannot be logged.
+    ReleaseUnlogged,
+    /// A latch covers the run when the gate reads the latches again, after
+    /// logging the release (D-265).
+    LatchedAfterRelease,
+}
+
+impl Refused {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Refused::Decoy => "decoy",
+            Refused::Compressed => "compressed",
+            Refused::McpRefused => "mcp_refused",
+            Refused::McpUnchecked => "mcp_unchecked",
+            Refused::ThrottleFull => "throttle_full",
+            Refused::Budget => "budget",
+            Refused::Unpriced => "unpriced",
+            Refused::Loop => "loop",
+            Refused::Held => "held",
+            Refused::Latched => "latched",
+            Refused::LatchUnreadable => "latch_unreadable",
+            Refused::ReleaseUnlogged => "release_unlogged",
+            Refused::LatchedAfterRelease => "latched_after_release",
+        }
+    }
+}
+
+/// Where the gate logs its refusals (D-263): the run's state directory and
+/// name. Without it, as in a proxy started alone, only a gate that releases
+/// calls logs them, where it logs its releases.
+#[derive(Debug, Clone)]
+pub struct RunLog {
+    pub paths: Paths,
+    pub name: String,
 }
 
 /// Tokens a provider reported for one call.
@@ -648,6 +718,8 @@ struct Usage {
 struct Meter {
     /// Set when a breaker has tripped; every call is refused until a reset.
     tripped: Option<String>,
+    /// The order the run is stopped by, once the gate knows it (D-263).
+    tripped_by: Option<String>,
     calls: u64,
     refused: u64,
     input_tokens: u64,
@@ -701,6 +773,8 @@ impl Meter {
             Some(reason) => Err(Refusal {
                 message: format!("this run is held: {reason}"),
                 trip: None,
+                reason: Refused::Held,
+                order: self.tripped_by.clone(),
             }),
             None => Ok(()),
         }
@@ -716,6 +790,8 @@ impl Meter {
             return Err(Refusal {
                 message: format!("this run is held: {reason}"),
                 trip: None,
+                reason: Refused::Held,
+                order: self.tripped_by.clone(),
             });
         }
         let over = match config.budget {
@@ -733,6 +809,8 @@ impl Meter {
                     rule: "budget",
                     reason,
                 }),
+                reason: Refused::Budget,
+                order: None,
             });
         }
         // Under a dollar budget, a call that cannot be priced cannot be
@@ -746,6 +824,8 @@ impl Meter {
                             "no price is configured for model `{model}`, so the call cannot be counted against the budget"
                         ),
                         trip: None,
+                        reason: Refused::Unpriced,
+                        order: None,
                     });
                 }
                 Some(_) => {}
@@ -753,6 +833,8 @@ impl Meter {
                     return Err(Refusal {
                         message: "the call names no model, in its body or its path, so it cannot be counted against the budget".to_string(),
                         trip: None,
+                        reason: Refused::Unpriced,
+                        order: None,
                     });
                 }
             }
@@ -775,6 +857,8 @@ impl Meter {
                         rule: "loop",
                         reason,
                     }),
+                    reason: Refused::Loop,
+                    order: None,
                 });
             }
         }
@@ -795,6 +879,8 @@ impl Meter {
         Refusal {
             message: "this request carries a decoy string, so it was not sent and the run is held (rule `decoy`). A reset does not clear it while the conversation still holds the string".to_string(),
             trip,
+            reason: Refused::Decoy,
+            order: None,
         }
     }
 
@@ -1099,10 +1185,19 @@ impl Proxy {
     /// and the calls waiting at the gate are woken and refused (D-182,
     /// D-183).
     pub fn halt(&self, reason: &str) {
+        self.halt_for(None, reason);
+    }
+
+    /// `halt`, by `order`, which the gate's refusals name from then on
+    /// (D-263).
+    pub fn halt_for(&self, order: Option<&str>, reason: &str) {
         let old = {
             let mut meter = self.state.meter.lock().unwrap();
             if meter.tripped.is_none() {
                 meter.tripped = Some(reason.to_string());
+            }
+            if meter.tripped_by.is_none() {
+                meter.tripped_by = order.map(str::to_string);
             }
             meter.throttle = None;
             self.state.turns.notify_all();
@@ -1118,9 +1213,18 @@ impl Proxy {
     /// As `halt`, a throttle in force ends, and the calls waiting at the
     /// gate are refused, since they are new calls (D-182, D-183).
     pub fn refuse_new(&self, reason: &str) {
+        self.refuse_new_for(None, reason);
+    }
+
+    /// `refuse_new`, by `order`, which the gate's refusals name from then on
+    /// (D-263).
+    pub fn refuse_new_for(&self, order: Option<&str>, reason: &str) {
         let mut meter = self.state.meter.lock().unwrap();
         if meter.tripped.is_none() {
             meter.tripped = Some(reason.to_string());
+        }
+        if meter.tripped_by.is_none() {
+            meter.tripped_by = order.map(str::to_string);
         }
         meter.throttle = None;
         self.state.turns.notify_all();
@@ -1132,6 +1236,7 @@ impl Proxy {
     pub fn clear(&self) {
         let mut meter = self.state.meter.lock().unwrap();
         meter.tripped = None;
+        meter.tripped_by = None;
         meter.last_hash = None;
         meter.streak = 0;
         end_throttle(&mut meter);
@@ -1470,6 +1575,12 @@ const CALL_TOKEN: &str = "killhook-call-token";
 /// an MCP call the body as forwarded with the token's value emptied
 /// (D-194). Returns the call's identifier and its token, or why the call is
 /// refused.
+///
+/// The latches are read again once the release is logged (D-265): an order
+/// latched in between, after the first reading, refuses the call, which is
+/// logged as refused, naming its release. Since a hold or a kill is latched
+/// before its order is logged (D-258), every hold or kill logged before the
+/// release is seen there. A halt, logged first (D-177), is not (#106).
 fn release(
     state: &State,
     gate: &Gate,
@@ -1477,24 +1588,33 @@ fn release(
     method: &str,
     body: &[u8],
     url: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), NotReleased> {
     use sha2::{Digest, Sha256};
     if class == Class::Final && state.config.final_hold_ms > 0 {
         thread::sleep(Duration::from_millis(state.config.final_hold_ms));
     }
     match crate::latch::blocking(&gate.paths, &gate.name) {
-        Ok(None) => {}
+        // For tests only: a test latches the run here (D-265).
+        Ok(None) => crate::pause::before_release(),
         Ok(Some(latch)) => {
-            return Err(format!(
-                "{} is {}, so this call was not released",
-                latch.name,
-                latch.state.as_str()
-            ))
+            return Err(NotReleased {
+                message: format!(
+                    "{} is {}, so this call was not released",
+                    latch.name,
+                    latch.state.as_str()
+                ),
+                reason: Refused::Latched,
+                order: Some(latch.order),
+                call_id: None,
+            })
         }
         Err(e) => {
-            return Err(format!(
-                "the latches cannot be read ({e}), so this call was not released"
-            ))
+            return Err(NotReleased {
+                message: format!("the latches cannot be read ({e}), so this call was not released"),
+                reason: Refused::LatchUnreadable,
+                order: None,
+                call_id: None,
+            })
         }
     }
     // The request target as the receiving system receives it (D-73).
@@ -1530,8 +1650,76 @@ fn release(
             "at": crate::util::rfc3339(now),
         }),
     )
-    .map_err(|e| format!("the release could not be logged ({e}), so this call was not released"))?;
-    Ok((id, gate.key.sign(&token)))
+    .map_err(|e| NotReleased {
+        message: format!("the release could not be logged ({e}), so this call was not released"),
+        reason: Refused::ReleaseUnlogged,
+        order: None,
+        call_id: None,
+    })?;
+    match crate::latch::blocking(&gate.paths, &gate.name) {
+        Ok(None) => Ok((id, gate.key.sign(&token))),
+        Ok(Some(latch)) => Err(NotReleased {
+            message: format!(
+                "{} was {} by the time this call's release was logged, so it was not released",
+                latch.name,
+                latch.state.as_str()
+            ),
+            reason: Refused::LatchedAfterRelease,
+            order: Some(latch.order),
+            call_id: Some(id),
+        }),
+        Err(e) => Err(NotReleased {
+            message: format!(
+                "the latches cannot be read again once the release was logged ({e}), so this call was not released"
+            ),
+            reason: Refused::LatchUnreadable,
+            order: None,
+            call_id: Some(id),
+        }),
+    }
+}
+
+/// Why the gate did not release a call (D-263): with the release it logged
+/// first, when the latches were read again after it (D-265).
+struct NotReleased {
+    message: String,
+    reason: Refused,
+    order: Option<String>,
+    call_id: Option<String>,
+}
+
+/// Logs a refusal by the gate (D-263): VioletFish's own entry, which
+/// `audit::append` gives D-261's time. Nothing from the request: the route
+/// only when it is one the run has, since a route that is not may be a
+/// decoy (D-63). A refusal that cannot be logged is still a refusal.
+fn log_refused(
+    state: &State,
+    route: Option<&str>,
+    class: Option<Class>,
+    reason: Refused,
+    order: Option<&str>,
+    status: u16,
+    call_id: Option<&str>,
+) {
+    let (paths, name) = match (&state.config.log, &state.config.gate) {
+        (Some(log), _) => (&log.paths, log.name.as_str()),
+        (None, Some(gate)) => (&gate.paths, gate.name.as_str()),
+        (None, None) => return,
+    };
+    let mut entry = json!({
+        "type": "call_refused",
+        "name": name,
+        "route": route,
+        "class": class.map(Class::as_str),
+        "reason": reason.as_str(),
+        "order": order,
+        "status": status,
+        "at": crate::util::now_rfc3339(),
+    });
+    if let Some(call_id) = call_id {
+        entry["call_id"] = json!(call_id);
+    }
+    let _ = crate::audit::append(paths, &entry);
 }
 
 const HOP_BY_HOP: [&str; 9] = [
@@ -1627,6 +1815,26 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     let (route, rest) = path.split_once('/').unwrap_or((path, ""));
     // A route marked as an MCP endpoint (D-190, D-191).
     let mcp_route = state.config.mcp.iter().any(|marked| marked == route);
+    // The class of a checked route; and each refusal on record (D-263),
+    // with the route only when the run has it.
+    let class = state
+        .config
+        .checks
+        .iter()
+        .find(|(checked, _)| checked == route)
+        .map(|(_, class)| *class);
+    let known = state.routes.iter().any(|(name, _)| name == route);
+    let refused = |reason: Refused, order: Option<&str>, status: u16, call_id: Option<&str>| {
+        log_refused(
+            state,
+            known.then_some(route),
+            class,
+            reason,
+            order,
+            status,
+            call_id,
+        )
+    };
 
     let parsed = serde_json::from_slice::<Value>(&request.body).ok();
     // The decoy rule reads the whole request before anything is done with
@@ -1642,11 +1850,14 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
                 Some(Refusal {
                     message: "a compressed request body (any content-encoding other than identity) cannot be read for decoy strings, so it is refused while the decoy rule is on".to_string(),
                     trip: None,
+                    reason: Refused::Compressed,
+                    order: None,
                 })
             }
             Screen::Decoy => Some(state.meter.lock().unwrap().decoy_found()),
         };
         if let Some(refusal) = refusal {
+            refused(refusal.reason, refusal.order.as_deref(), 403, None);
             let answered = refuse(&mut writer, mcp_route.then_some(None), &refusal.message);
             if let Some(trip) = refusal.trip {
                 let _ = state.trips.lock().unwrap().send(trip);
@@ -1670,8 +1881,9 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     let message = if mcp_route {
         match crate::mcp::classify(&request.method, &request.headers, &request.body) {
             Ok(message) => Some(message),
-            Err(refused) => {
-                return respond_mcp(&mut writer, refused.id.as_deref(), &refused.message);
+            Err(message) => {
+                refused(Refused::McpRefused, None, 403, None);
+                return respond_mcp(&mut writer, message.id.as_deref(), &message.message);
             }
         }
     } else {
@@ -1686,6 +1898,7 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     // error with the request's id, the one refusal there that is not 403
     // (D-199 as amended by the owner on 2026-12-21).
     if let Err(beyond) = take_turn(state) {
+        refused(Refused::ThrottleFull, None, 429, None);
         let status = "429 Too Many Requests";
         let retry_after = format!("retry-after: {}\r\n", beyond.retry_after);
         return match &message {
@@ -1733,6 +1946,7 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         (admitted, state.agent.lock().unwrap().clone())
     };
     if let Err(refusal) = admitted {
+        refused(refusal.reason, refusal.order.as_deref(), 403, None);
         let answered = refuse(&mut writer, mcp_id, &refusal.message);
         if let Some(trip) = refusal.trip {
             let _ = state.trips.lock().unwrap().send(trip);
@@ -1744,12 +1958,6 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     // call token, after its release is logged (part 1). On an MCP route only
     // a `tools/call` is a call, and its token goes in its body (D-192,
     // D-193).
-    let class = state
-        .config
-        .checks
-        .iter()
-        .find(|(checked, _)| checked == route)
-        .map(|(_, class)| *class);
     let mcp_call = message
         .as_ref()
         .filter(|message| message.kind == crate::mcp::Kind::Call);
@@ -1778,7 +1986,7 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
                         token = Some(signed);
                     }
                 }
-                Err(message) => {
+                Err(not) => {
                     if model_call {
                         state.meter.lock().unwrap().complete(
                             &state.config,
@@ -1788,13 +1996,20 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
                             model.as_deref(),
                         );
                     }
-                    return refuse(&mut writer, mcp_id, &message);
+                    refused(
+                        not.reason,
+                        not.order.as_deref(),
+                        403,
+                        not.call_id.as_deref(),
+                    );
+                    return refuse(&mut writer, mcp_id, &not.message);
                 }
             }
         }
         // A `tools/call` never leaves without a token. `run` and the
         // supervisor refuse `--mcp` without `--check`, so this is a guard.
         _ if mcp_call.is_some() => {
+            refused(Refused::McpUnchecked, None, 403, None);
             return respond_mcp(
                 &mut writer,
                 mcp_id.flatten(),
@@ -3774,6 +3989,122 @@ mod tests {
         let answered = waiting.join().unwrap();
         assert!(answered.starts_with("HTTP/1.1 403"), "{answered}");
         assert_eq!(answer_body(&answered)["id"], 7);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D-263, accepted by the owner on 2026-12-23: every refusal by the
+    /// gate is logged as `call_refused`, with its reason from an allow-list
+    /// and the order behind it where the gate knows one, and with nothing
+    /// from the request. On an MCP route: a method off the allow-list, a
+    /// body that is not one request, a call under a latch, every request
+    /// under a hold, a call beyond the throttle's queue, a decoy, a
+    /// compressed body under the decoy rule, and a `tools/call` on a route
+    /// that is not checked.
+    #[test]
+    fn each_refusal_on_an_mcp_route_is_logged_as_refused() {
+        let reasons = |gate: &Gate| -> Vec<(Value, Value, Value)> {
+            entries(gate, "call_refused")
+                .into_iter()
+                .map(|entry| {
+                    assert_eq!(entry["name"], RUN, "{entry}");
+                    assert_eq!(entry["route"], "tools", "{entry}");
+                    assert!(entry["at"].is_string(), "{entry}");
+                    assert!(entry["mono_ns"].is_u64(), "{entry}");
+                    for request in ["append", "taskId", "progressToken", DECOY] {
+                        assert!(!entry.to_string().contains(request), "{entry}");
+                    }
+                    (
+                        entry["reason"].clone(),
+                        entry["order"].clone(),
+                        entry["status"].clone(),
+                    )
+                })
+                .collect()
+        };
+        let (gate, root) = mcp_gate("refusals");
+        let (port, _seen, _) = mcp_upstream(Arc::new(|_: &Seen, writer: &mut TcpStream| {
+            json_answer(writer, r#"{"jsonrpc":"2.0","id":7,"result":{}}"#)
+        }));
+        let proxy = mcp_proxy(&gate, port, |_| {});
+        answer(
+            proxy.port(),
+            &mcp_post(&mcp_body("tasks/get", r#"{"taskId":"t"}"#), ""),
+        );
+        answer(proxy.port(), &mcp_post("[]", ""));
+        crate::latch::set(
+            &gate.paths,
+            &crate::latch::Latch {
+                name: RUN.to_string(),
+                state: killhook_proto::NameState::Held,
+                order: "o-9".into(),
+                reason: "test".into(),
+                at: crate::util::now_rfc3339(),
+            },
+        )
+        .unwrap();
+        answer(proxy.port(), &mcp_post(&tools_call(), ""));
+        crate::latch::clear_covered(&gate.paths, RUN).unwrap();
+        // A proxy of its own, so that no call before has taken a turn.
+        let proxy = mcp_proxy(&gate, port, |config| {
+            config.throttle_rate = Some(6.0);
+            config.throttle_queue = Some(1);
+        });
+        assert!(proxy.throttle("o-5"));
+        let list = mcp_post(&mcp_body("tools/list", "{}"), "");
+        assert!(answer(proxy.port(), &list).starts_with("HTTP/1.1 200"));
+        let proxy_port = proxy.port();
+        let waiting = thread::spawn(move || answer(proxy_port, &list));
+        thread::sleep(Duration::from_millis(200));
+        assert!(answer(proxy.port(), &mcp_post(&tools_call(), "")).starts_with("HTTP/1.1 429"));
+        proxy.halt("held by order o-6");
+        assert!(waiting.join().unwrap().starts_with("HTTP/1.1 403"));
+        assert_eq!(
+            reasons(&gate),
+            [
+                (json!("mcp_refused"), Value::Null, json!(403)),
+                (json!("mcp_refused"), Value::Null, json!(403)),
+                (json!("latched"), json!("o-9"), json!(403)),
+                (json!("throttle_full"), Value::Null, json!(429)),
+                (json!("held"), Value::Null, json!(403)),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(root);
+
+        let (gate, root) = mcp_gate("refusals-decoy");
+        let (proxy, _trips) = Proxy::start(Config {
+            upstreams: vec![("tools".into(), format!("http://127.0.0.1:{port}"))],
+            checks: vec![("tools".into(), Class::Final)],
+            mcp: vec!["tools".into()],
+            mcp_drain_ms: 5_000,
+            decoys: Some(decoys()),
+            gate: Some(gate.clone()),
+            ..Config::default()
+        })
+        .unwrap();
+        answer(
+            proxy.port(),
+            &mcp_post(&tools_call(), "content-encoding: gzip\r\n"),
+        );
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":"{DECOY}","method":"tools/call","params":{{"name":"append"}}}}"#
+        );
+        answer(proxy.port(), &mcp_post(&body, ""));
+        assert_eq!(
+            reasons(&gate),
+            [
+                (json!("compressed"), Value::Null, json!(403)),
+                (json!("decoy"), Value::Null, json!(403)),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(root);
+
+        let (gate, root) = mcp_gate("refusals-unchecked");
+        let proxy = mcp_proxy(&gate, port, |config| config.checks.clear());
+        answer(proxy.port(), &mcp_post(&tools_call(), ""));
+        assert_eq!(
+            reasons(&gate),
+            [(json!("mcp_unchecked"), Value::Null, json!(403))]
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -6,7 +6,9 @@
 //! VioletFish's, not records of the draft): `call_released`, written by the
 //! gate; `call_checked`, one for each verdict; `call_outcome`, one for each
 //! outcome received. Kill orders are read from the `order` records every
-//! issuer writes.
+//! issuer writes. A `call_refused` entry that names a released call takes it
+//! out: the gate logged its release, then found a latch and refused it
+//! (D-265), so it never left.
 
 use crate::paths::Paths;
 use killhook_proto::covers;
@@ -171,6 +173,13 @@ impl Index {
                     reason: number("reason").and_then(|r| u8::try_from(r).ok()),
                     at: text("at").unwrap_or_default().to_string(),
                 });
+            }
+            // A call refused after its release was logged is not a released
+            // call (D-265).
+            Some("call_refused") => {
+                if self.calls.remove(call_id).is_some() {
+                    self.order.retain(|id| id != call_id);
+                }
             }
             Some("call_outcome") => {
                 let outcome = record
@@ -609,6 +618,66 @@ mod tests {
         assert_eq!(outcome_name(0), "committed");
         assert_eq!(outcome_name(4), "undo failed");
         assert_eq!(outcome_name(5), "indeterminate");
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-265, asked for by the owner: a call logged as released and then
+    /// refused by the gate (`call_refused` naming it) is not a released
+    /// call: not in the index, its listing or a report's calls. A refusal
+    /// naming no call, or another call, changes nothing.
+    #[test]
+    fn a_call_refused_after_its_release_is_not_listed_as_released() {
+        let paths = temp_paths("refused");
+        for entry in [
+            released("c-1", "anl://a/b/r-1", "final"),
+            released("c-22", "anl://a/b/r-1", "final"),
+            json!({ "type": "call_refused", "call_id": "c-1", "name": "anl://a/b/r-1",
+                    "route": "recv", "class": "final", "reason": "latched_after_release",
+                    "order": "o-2", "status": 403, "at": "2026-12-23T10:00:00.000Z" }),
+            json!({ "type": "call_refused", "name": "anl://a/b/r-1", "route": "recv",
+                    "class": "final", "reason": "held", "order": "o-2", "status": 403,
+                    "at": "2026-12-23T10:00:00.001Z" }),
+            json!({ "type": "call_refused", "call_id": "c-unknown", "name": "anl://a/b/r-1",
+                    "route": "recv", "class": "final", "reason": "latched_after_release",
+                    "order": "o-2", "status": 403, "at": "2026-12-23T10:00:00.002Z" }),
+        ] {
+            audit::append(&paths, &entry).unwrap();
+        }
+        let index = Index::build(&paths).unwrap();
+        assert!(index.call("c-1").is_none());
+        assert!(index.call("c-22").is_some());
+        let listing = index.listing("anl://a");
+        let ids: Vec<&Value> = listing["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| &call["call_id"])
+            .collect();
+        assert_eq!(ids, [&json!("c-22")], "{listing}");
+        let reported = report_calls(&paths, "anl://a/b/r-1", None).unwrap();
+        assert_eq!(
+            reported,
+            json!([{ "call_id": "c-22", "class": "final", "outcome": "unknown" }])
+        );
+
+        fs::remove_dir_all(&paths.state).unwrap();
+
+        // Read in two parts, the refusal after the release was indexed.
+        let paths = temp_paths("refused-later");
+        audit::append(&paths, &released("c-1", "anl://a/b/r-1", "final")).unwrap();
+        let mut index = Index::build(&paths).unwrap();
+        assert!(index.call("c-1").is_some());
+        audit::append(
+            &paths,
+            &json!({ "type": "call_refused", "call_id": "c-1", "name": "anl://a/b/r-1",
+                     "route": "recv", "class": "final", "reason": "latched_after_release",
+                     "order": "o-2", "status": 403, "at": "2026-12-23T10:00:00.000Z" }),
+        )
+        .unwrap();
+        index.refresh(&paths).unwrap();
+        assert!(index.call("c-1").is_none());
+        assert_eq!(index.listing("anl://a"), json!({ "calls": [] }));
+        assert_eq!(report_calls(&paths, "anl://a/b/r-1", None), None);
         fs::remove_dir_all(&paths.state).unwrap();
     }
 }
