@@ -1,0 +1,25 @@
+part	case	samples	median_ms	p95_ms	max_ms
+receipt	0 other latch files, route not checked, plain credential, 1 at once: send to receipt	200	0.078	0.101	0.288
+receipt	0 other latch files, route not checked, plain credential, 1 at once: send to answer	200	0.151	0.184	0.425
+receipt	0 other latch files, route not checked, plain credential, 20 at once: send to receipt	200	0.198	0.844	2.162
+receipt	0 other latch files, route not checked, plain credential, 20 at once: send to answer	200	0.449	1.165	2.301
+receipt	0 other latch files, checked final, --final-hold 0, 1 at once: send to receipt	200	0.185	0.219	0.377
+receipt	0 other latch files, checked final, --final-hold 0, 1 at once: send to answer	200	0.541	0.611	0.883
+receipt	0 other latch files, checked final, --final-hold 0, 20 at once: send to receipt	200	0.515	1.513	2.154
+receipt	0 other latch files, checked final, --final-hold 0, 20 at once: send to answer	200	1.991	3.308	4.239
+receipt	1000 other latch files, route not checked, plain credential, 1 at once: send to receipt	200	0.112	0.143	0.241
+receipt	1000 other latch files, route not checked, plain credential, 1 at once: send to answer	200	0.185	0.229	0.380
+receipt	1000 other latch files, route not checked, plain credential, 20 at once: send to receipt	200	0.228	0.848	1.522
+receipt	1000 other latch files, route not checked, plain credential, 20 at once: send to answer	200	0.470	1.302	1.950
+receipt	1000 other latch files, checked final, --final-hold 0, 1 at once: send to receipt	200	0.186	0.229	0.404
+receipt	1000 other latch files, checked final, --final-hold 0, 1 at once: send to answer	200	0.542	0.618	0.925
+receipt	1000 other latch files, checked final, --final-hold 0, 20 at once: send to receipt	200	0.539	1.485	2.802
+receipt	1000 other latch files, checked final, --final-hold 0, 20 at once: send to answer	200	2.018	3.147	3.961
+receipt	10000 other latch files, route not checked, plain credential, 1 at once: send to receipt	200	0.078	0.109	0.300
+receipt	10000 other latch files, route not checked, plain credential, 1 at once: send to answer	200	0.151	0.197	0.458
+receipt	10000 other latch files, route not checked, plain credential, 20 at once: send to receipt	200	0.235	1.126	1.876
+receipt	10000 other latch files, route not checked, plain credential, 20 at once: send to answer	200	0.507	1.580	2.731
+receipt	10000 other latch files, checked final, --final-hold 0, 1 at once: send to receipt	200	0.185	0.217	0.418
+receipt	10000 other latch files, checked final, --final-hold 0, 1 at once: send to answer	200	0.540	0.611	0.957
+receipt	10000 other latch files, checked final, --final-hold 0, 20 at once: send to receipt	200	0.621	1.668	2.750
+receipt	10000 other latch files, checked final, --final-hold 0, 20 at once: send to answer	200	2.395	3.852	5.089

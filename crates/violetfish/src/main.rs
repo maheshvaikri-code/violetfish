@@ -93,6 +93,7 @@ Usage:
   violetfish killhook repair <name or prefix>
   violetfish killhook report [--json]
   violetfish killhook calls  <name or prefix> [--json]
+  violetfish killhook log    [--json]
   violetfish killhook check-service --listen 127.0.0.1:<port>
   violetfish keys init | show [--warden] | list
   violetfish keys enrol <file> --role stop|reset [--role ...]
@@ -2396,7 +2397,7 @@ fn calls(args: &[String]) -> Result<u8, Failure> {
     let paths = Paths::resolve()?;
     let index = killhookd::calls::Index::build(&paths)?;
     if as_json {
-        println!("{}", index.listing(target));
+        println!("{}", index.listing_with_positions(target));
         return Ok(0);
     }
     let released = index.released(target);
@@ -2427,6 +2428,64 @@ fn calls(args: &[String]) -> Result<u8, Failure> {
         );
     }
     Ok(0)
+}
+
+/// Prints every entry of the audit log with the byte position at which its
+/// line starts, its sequence number (D-261).
+fn log(args: &[String]) -> Result<u8, Failure> {
+    use std::io::Write;
+    let mut as_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            option if option.starts_with('-') => {
+                return Err(usage(format!("`log` has no option `{option}`")))
+            }
+            _ => return Err(usage("`log` takes no name: it prints the whole log")),
+        }
+    }
+    let paths = Paths::resolve()?;
+    let entries = audit::read_positioned(&paths)?;
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    for (position, entry) in entries {
+        let line = if as_json {
+            json!({ "position": position, "entry": entry }).to_string()
+        } else {
+            log_line(position, &entry)
+        };
+        // A reader that stopped reading, such as `head`, ends the listing.
+        if writeln!(out, "{line}").is_err() {
+            return Ok(0);
+        }
+    }
+    let _ = out.flush();
+    Ok(0)
+}
+
+/// One entry of the log as `log` prints it without `--json`: its position,
+/// its type, and the first of its identifier, its name and its time that it
+/// has of each.
+fn log_line(position: u64, entry: &Value) -> String {
+    let Some(members) = entry.as_object() else {
+        return format!("{position}  {entry}");
+    };
+    let first = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| members.get(*key).and_then(Value::as_str))
+    };
+    let mut line = format!("{position}  {}", first(&["type"]).unwrap_or("-"));
+    for keys in [
+        &["id", "call_id", "record", "order"][..],
+        &["name", "target"],
+        &["at", "reported_at", "issued_at"],
+    ] {
+        if let Some(value) = first(keys) {
+            line.push_str("  ");
+            line.push_str(value);
+        }
+    }
+    line
 }
 
 /// Runs the commit check's check address until stopped (D-78, D-110).
@@ -2700,6 +2759,7 @@ fn killhook(args: &[String]) -> Result<u8, Failure> {
         "repair" => repair(rest),
         "report" => report(rest),
         "calls" => calls(rest),
+        "log" => log(rest),
         "check-service" => check_service(rest),
         other => Err(usage(format!("unknown operation `{other}`"))),
     }

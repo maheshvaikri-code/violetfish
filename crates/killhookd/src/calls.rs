@@ -55,13 +55,22 @@ pub struct Index {
     read_to: u64,
     order: Vec<String>,
     calls: HashMap<String, Released>,
-    /// Each kill order's target and where it starts in the log. A halt's
-    /// escalation (`halt_escalated`) is one too, with the run's name as its
-    /// target (D-177).
-    kills: Vec<(String, u64)>,
+    /// Each kill order's target, where it starts in the log, and its id.
+    /// A halt's escalation (`halt_escalated`) is one too, with the run's
+    /// name as its target and the halt's order id (D-177, D-261).
+    kills: Vec<Kill>,
     /// Each halt, by order id: its target, its deadline in milliseconds,
     /// and where it first appears in the log (D-177).
     halts: HashMap<String, Halt>,
+}
+
+/// A kill order, as the index keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kill {
+    pub target: String,
+    pub position: u64,
+    /// The order's id; empty if the entry had none.
+    pub order: String,
 }
 
 /// A halt order, as the index keeps it.
@@ -174,7 +183,11 @@ impl Index {
             }
             Some("order") if text("level") == Some("kill") => {
                 if let Some(target) = text("target") {
-                    self.kills.push((target.to_string(), position));
+                    self.kills.push(Kill {
+                        target: target.to_string(),
+                        position,
+                        order: text("id").unwrap_or_default().to_string(),
+                    });
                 }
             }
             // A halt, from the order record its issuer writes or from the
@@ -201,7 +214,11 @@ impl Index {
             // An escalation is a kill of the run, at this place in the log.
             Some("halt_escalated") => {
                 if let Some(name) = text("name") {
-                    self.kills.push((name.to_string(), position));
+                    self.kills.push(Kill {
+                        target: name.to_string(),
+                        position,
+                        order: text("order").unwrap_or_default().to_string(),
+                    });
                 }
             }
             _ => {}
@@ -230,9 +247,17 @@ impl Index {
     /// Whether the log holds a kill order covering `name` written after the
     /// record that starts at `position` (D-86).
     pub fn killed_after(&self, name: &str, position: u64) -> bool {
+        !self.kills_after(name, position).is_empty()
+    }
+
+    /// The ids of the kill orders `killed_after` finds, in the order they
+    /// were logged (D-261).
+    pub fn kills_after(&self, name: &str, position: u64) -> Vec<&str> {
         self.kills
             .iter()
-            .any(|(target, at)| *at > position && covers(target, name))
+            .filter(|kill| kill.position > position && covers(&kill.target, name))
+            .map(|kill| kill.order.as_str())
+            .collect()
     }
 
     /// The deadline of the halt with this order id, in milliseconds, if
@@ -246,13 +271,27 @@ impl Index {
     /// `now`: a call released before it is aborted with reason 20 once the
     /// deadline has passed, whether or not anyone escalated (D-177).
     pub fn halted_after(&self, name: &str, position: u64, now: u64) -> bool {
-        self.halts.values().any(|halt| {
-            halt.position > position && halt.deadline_ms <= now && covers(&halt.target, name)
-        })
+        !self.halts_after(name, position, now).is_empty()
     }
 
-    /// The released calls at or beneath `target`, as `vf killhook calls
-    /// --json` prints them (D-111).
+    /// The ids of the halts `halted_after` finds, in the order they were
+    /// first logged (D-261).
+    pub fn halts_after(&self, name: &str, position: u64, now: u64) -> Vec<&str> {
+        let mut found: Vec<(u64, &str)> = self
+            .halts
+            .iter()
+            .filter(|(_, halt)| {
+                halt.position > position && halt.deadline_ms <= now && covers(&halt.target, name)
+            })
+            .map(|(id, halt)| (halt.position, id.as_str()))
+            .collect();
+        found.sort();
+        found.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// The released calls at or beneath `target` (D-111), each without its
+    /// position. `vf killhook calls --json` and the check service's `GET
+    /// /calls` give `listing_with_positions`.
     pub fn listing(&self, target: &str) -> Value {
         let calls: Vec<Value> = self
             .released(target)
@@ -276,6 +315,19 @@ impl Index {
             })
             .collect();
         json!({ "calls": calls })
+    }
+
+    /// The listing, each call with its `position`: where its release
+    /// record starts in the log, its sequence number (D-261). As `vf
+    /// killhook calls --json` prints it.
+    pub fn listing_with_positions(&self, target: &str) -> Value {
+        let mut listing = self.listing(target);
+        if let Some(calls) = listing["calls"].as_array_mut() {
+            for (call, released) in calls.iter_mut().zip(self.released(target)) {
+                call["position"] = json!(released.position);
+            }
+        }
+        listing
     }
 }
 

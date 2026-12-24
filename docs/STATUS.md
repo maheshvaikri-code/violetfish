@@ -315,6 +315,45 @@ Draft 00's `throttle` level, as designed in `docs/THROTTLE.md` and merged in #93
 - **Not tested.** A second throttle on a throttled run; a halt of a throttled run, and a throttle on a halting one; a breaker trip on a throttled run; a child registering beneath a throttled run; a run started while `vf killhook throttle` is delivering; a record whose signed order does not verify; a narrower reset superseding a record; `status`'s text lines; a throttle of a child or with a supervisor that does not answer; macOS and `--observed`; the 429 against a real provider SDK's retries. On Aroora the schema check and `KILLHOOK_SYSTEMD=1` were not run; CI ran both.
 - **Open.** A held run without `--throttle-rate` refuses a throttle, where D-186 would accept it and change nothing; the run stays held either way. For the owner to confirm. The draft questions are listed in `docs/THROTTLE.md`.
 
+## Positions, times and the orders a verdict applied, 23 December 2026 (D-261)
+
+- **Asked for by.** AgentOutlaw, for its benchmark: a monotonic time and a sequence number on every audit entry, and in each verdict's entry the order it applied. Accepted by the owner on 23 December, with a verdict that no order decided saying so.
+- **Change.** An entry's sequence number is the byte position its line starts at; nothing is written for it. `vf killhook calls --json` (and `GET /calls`) give each call's `position`, and the new `vf killhook log [--json]` prints every entry with its own. `audit::append` adds `mono_ns`, `CLOCK_MONOTONIC` as `kh-receiver` reads it, and `boot` to every entry of VioletFish's own, never replacing one the caller set; a draft record is written as given, with a `logged` entry giving its time on the next line, in the same write. Each `call_checked` entry gains `applied`, `decided_by` (`orders`, `expiry`, `no order`) and `read_to`. The signed verdict is unchanged. One deviation from the text first accepted, recorded in D-261: `logged` for every draft record, not `order_logged` for orders issued by rule alone.
+- **Tested.** AS1 to AS7 in `docs/TEST-PLAN.md`, written first and committed alone. On WSL (Ubuntu 24.04, kernel 6.6) before the change, each of the seven failed: no `mono_ns`, no `logged` entry, no `applied`, and `log` an unknown operation. Two of `audit.rs`'s five tests passed then too, since they ask that nothing be changed: members a caller set, and an entry that is not an object. After it, all passed, with the `killhookd` unit tests and `violetfish`'s own; fmt and clippy clean. `cc.rs` and `m2.rs` were run whole before and after: the same tests fail in both, 12 of `cc.rs`'s 35 and 32 of `m2.rs`'s 34, each needing a contained run, which WSL cannot enforce.
+- **Not tested.** macOS: `clock.rs`, with the boot from `kern.bootsessionuuid`, was type-checked alone for `aarch64-apple-darwin`, never run; whether `CLOCK_MONOTONIC` there is the clock AgentOutlaw reads is not known. Anything in a contained run: verdict entries during a run (`gate_support`, `end_to_end` and `report_calls` in `cc.rs`), and the entries the supervisor, the gate and the anchor write: on Aroora. A clock reading that fails, so that an entry has no `mono_ns`. `log` over a log too large to hold in memory: it reads the whole file.
+- **Existing tests.** None changed. `calls.rs`'s listing test compares a call's listing exactly, so `Index::listing` is as it was, and `listing_with_positions`, which `calls --json` and `GET /calls` use, adds `position`.
+
+## A check reads only the latches above its name, 23 December 2026 (D-260, D-261)
+
+- **Found by.** AgentOutlaw's run 20261222T185204Z-222c8c: with `--check`, send to receipt was 11.4 ms median for one call and about 94 ms for 20 at once, against 1.5 ms without, with 2,346 latch files on the VM. Every check, and every call the gate released, opened and parsed every latch file; the check did so holding the index's lock, so checks at once waited on each other.
+- **Change.** `latch::covering` and `latch::blocking` read only the files of the name and of each prefix above it (D-260). The check service, the gate, a run's start, a child's registration and `vf`'s orders use them. `status` and a reset still read every latch.
+- **Tested.** LA1 to LA4 in `docs/TEST-PLAN.md`, written first. On WSL (Ubuntu 24.04, kernel 6.6) before the change, LA1 and LA2 failed: both opened the FIFO and waited in it. After it, both passed, with the other `latch.rs` unit tests and the check-service tests in `cc.rs`; fmt and clippy clean.
+- **Measured** on WSL, release builds, by LA4, 200 samples each, median / 90th percentile / slowest in ms:
+
+| Latch files of other names | 0 | 1,000 | 10,000 |
+| --- | --- | --- | --- |
+| `blocking`, before | 0.005 / 0.005 / 0.087 | 2.94 / 3.42 / 6.83 | 38.4 / 41.3 / 55.2 |
+| `blocking`, after | 0.004 / 0.005 / 0.023 | 0.004 / 0.005 / 0.048 | 0.004 / 0.005 / 0.021 |
+| A check, one at a time, before | 0.28 / 0.38 / 3.96 | 3.99 / 4.74 / 11.0 | 44.5 / 51.8 / 71.4 |
+| A check, one at a time, after | 0.28 / 0.39 / 4.22 | 0.27 / 0.38 / 3.05 | 0.26 / 0.33 / 0.69 |
+| A check, 20 at once, before | 1.24 / 2.04 / 3.63 | 38.4 / 67.2 / 86.1 | 459 / 801 / 937 |
+| A check, 20 at once, after | 1.30 / 3.30 / 5.62 | 1.25 / 2.09 / 8.14 | 1.14 / 1.88 / 2.25 |
+
+- **Send to receipt, on Aroora.** As AgentOutlaw measured it: from `CLOCK_MONOTONIC` just before a contained agent writes its call to the gate, to `kh-receiver`'s `received` event on the same clock, with `cc-measure`'s new `receipt` part (`docs/measurements/commit-check/results/receipt/`). Release builds, three runs per tree, 200 calls each; the median, as the range over the three runs, in ms:
+
+| Latch files of other names | 0 | 1,000 | 10,000 |
+| --- | --- | --- | --- |
+| Route not checked, one at a time, before / after | 0.08 / 0.08 | 0.08 / 0.08–0.11 | 0.08 / 0.08–0.09 |
+| Checked `final`, one at a time, before | 0.18 | 3.39–3.44 | 36.6–37.0 |
+| Checked `final`, one at a time, after | 0.18–0.19 | 0.18–0.19 | 0.18–0.21 |
+| Checked `final`, 20 at once, before | 0.50–0.56 | 8.70–9.16 | 101–103 |
+| Checked `final`, 20 at once, after | 0.44–0.52 | 0.49–0.54 | 0.59–0.71 |
+| Checked `final`, 20 at once, send to answer, before / after | 1.97–2.00 / 1.99–2.17 | 44.5–45.8 / 2.02–2.08 | 490–500 / 2.27–2.40 |
+
+Before, send to receipt grew with the latch files, from the gate's release reading every one; send to answer grew more, since the receiver's check then read them all again under the index's lock. After, neither depends on them. Two other virtual machines were running on the host. The full check on Aroora on `d77cfc6`, without the schema: fmt and clippy clean, 564 passed and 0 failed in each of 5 rounds per tracking mode, selfcheck 12 ok, probes with `--with-sudo` 66 passed and 0 failed. `cc-measure` itself had stopped working with `--check` since D-222 (its check service listened on port 0); fixed in `e8911a3`, which changes nothing in the workspace.
+- **Not tested.** The check service still answers one check at a time under the index's lock. macOS; `KILLHOOK_SYSTEMD=1` and the schema check on Aroora, which CI runs.
+- **Open.** D-261, a sequence number and a monotonic time for the audit log, was proposed for the owner; accepted and built, in the entry above.
+
 ## A hold or kill is latched before it is logged, 23 December 2026 (D-257 to D-259, D-262)
 
 - **Found by.** AgentOutlaw's released-call table (run 20261222T185204Z-222c8c, trial 1537, build 0986a50). A hold order was in the audit log, and the check service then answered go for a final call, which committed. The check service decides a hold from the latch file, and `vf` wrote the latch after logging the order, with no lock. Four go verdicts in that run were logged before their latch was written. A kill had the same gap for a call released inside it: D-86 reads a kill from the log only for calls released before it. A hold issued by a supervisor's own rule (`breaker_hold`) had it too.

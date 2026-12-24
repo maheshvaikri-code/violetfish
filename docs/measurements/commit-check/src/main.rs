@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! cc-measure --vf <violetfish> --kh-receiver <kh-receiver> --agents <tests/agents>
-//!            [--n <samples>] [--parts checks,log,orders,gate,window]
+//!            [--n <samples>] [--parts checks,log,orders,gate,window,receipt]
+//!            [--latches 0,1000,10000]
 //! ```
 //!
 //! Writes one line per figure to standard output, tab-separated: part, case,
@@ -36,6 +37,8 @@ struct Args {
     agents: PathBuf,
     n: usize,
     parts: Vec<String>,
+    /// For `receipt`: how many latch files of other names are present.
+    latches: Vec<usize>,
 }
 
 fn parse_args() -> Args {
@@ -60,6 +63,11 @@ fn parse_args() -> Args {
             .unwrap_or_else(|| "checks,log,orders,gate,window".to_string())
             .split(',')
             .map(str::to_string)
+            .collect(),
+        latches: value("--latches")
+            .unwrap_or_else(|| "0,1000,10000".to_string())
+            .split(',')
+            .map(|n| n.parse().expect("--latches is a list of numbers"))
             .collect(),
     }
 }
@@ -114,9 +122,12 @@ impl Env {
         let log = self
             .root
             .join(format!("check-service-{}.stderr", self.children.len()));
+        // Below the ephemeral range: `run --check` refuses a check service
+        // on a port in it (D-222).
+        let listen = format!("127.0.0.1:{}", port_below_ephemeral_range());
         let child = self
             .vf()
-            .args(["killhook", "check-service", "--listen", "127.0.0.1:0"])
+            .args(["killhook", "check-service", "--listen", &listen])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap())
@@ -169,11 +180,24 @@ impl Env {
 
     /// Starts a contained run of `args` and returns its name.
     fn run(&mut self, label: &str, options: &[&str], agents: &Path, command: &[&str]) -> String {
+        self.run_holding(label, options, agents, command, &credential())
+    }
+
+    /// The same, with `key` as the receiving system's credential the gate
+    /// holds.
+    fn run_holding(
+        &mut self,
+        label: &str,
+        options: &[&str],
+        agents: &Path,
+        command: &[&str],
+        key: &str,
+    ) -> String {
         let child = self
             .vf()
             .env("KH_LOG", self.root.join("work/log"))
             .env("KH_OUT", self.root.join("work/out"))
-            .env("RECEIVER_KEY", credential())
+            .env("RECEIVER_KEY", key)
             .args(["killhook", "run", "--name", label, "--workspace"])
             .arg(self.root.join("work"))
             .arg("--allow-ro")
@@ -226,6 +250,22 @@ fn credential() -> String {
                 .read_exact(&mut bytes)
                 .unwrap();
             format!("decoy-{}", killhookd::sign::b64url_encode(&bytes))
+        })
+        .clone()
+}
+
+/// Another random string: the receiving system's plain credential (D-150),
+/// for the baseline without a check. Never a real one.
+fn plain_credential() -> String {
+    static VALUE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VALUE
+        .get_or_init(|| {
+            let mut bytes = [0u8; 16];
+            fs::File::open("/dev/urandom")
+                .unwrap()
+                .read_exact(&mut bytes)
+                .unwrap();
+            format!("plain-decoy-{}", killhookd::sign::b64url_encode(&bytes))
         })
         .clone()
 }
@@ -769,6 +809,156 @@ fn part_window(args: &Args) {
     }
 }
 
+/// Starts kh-receiver on a decoy directory, registered with this machine's
+/// Warden key and the check service, taking the registered credential and,
+/// for the baseline, the plain one, and writing its events with
+/// CLOCK_MONOTONIC (D-159). Returns its address.
+fn start_receiver(env: &mut Env, receiver: &Path, check_address: &str) -> String {
+    let paths = env.paths();
+    let decoy = env.root.join("decoy");
+    fs::create_dir_all(&decoy).unwrap();
+    fs::write(decoy.join(".killhook-decoy"), "").unwrap();
+    let key_file = env.root.join("warden.json");
+    fs::write(
+        &key_file,
+        warden::public_record(&paths).unwrap().to_string(),
+    )
+    .unwrap();
+    let address_file = env.root.join("receiver-address");
+    let listen = format!("127.0.0.1:{}", port_below_ephemeral_range());
+    let child = Command::new(receiver)
+        .env("KHR_CREDENTIAL", credential())
+        .env("KHR_PLAIN", plain_credential())
+        .args(["--listen", &listen, "--decoy-dir"])
+        .arg(&decoy)
+        .arg("--warden-key")
+        .arg(&key_file)
+        .args([
+            "--check-address",
+            check_address,
+            "--credential-env",
+            "KHR_CREDENTIAL",
+            "--plain-credential-env",
+            "KHR_PLAIN",
+        ])
+        .arg("--event-log")
+        .arg(env.root.join("events.jsonl"))
+        .arg("--address-file")
+        .arg(&address_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    env.children.push(child);
+    let address = wait("the receiver", Duration::from_secs(30), || {
+        fs::read_to_string(&address_file)
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+    });
+    address
+        .trim()
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Send to receipt through the gate, as AgentOutlaw measured it: a
+/// contained agent's call to kh-receiver, from CLOCK_MONOTONIC just before
+/// the agent writes the request to the receiver's `received` event, and to
+/// the answer, with `--latches` latch files of other names present. The
+/// same route not checked, with the plain credential, is the baseline; the
+/// checked route is `final` with `--final-hold 0`. One at a time, and 20 at
+/// once.
+fn part_receipt(args: &Args) {
+    use sha2::{Digest, Sha256};
+    let script = args.agents.join("receipt_calls.pl");
+    for &latches in &args.latches {
+        for (case, checked) in [
+            ("route not checked, plain credential", false),
+            ("checked final, --final-hold 0", true),
+        ] {
+            for at_once in [1usize, 20] {
+                let mut env = Env::new(&args.vf, "receipt");
+                let paths = env.paths();
+                for i in 0..latches {
+                    set_latch(&paths, &format!("anl://other/agent-{i}"), NameState::Held);
+                }
+                let (address, _) = env.check_service();
+                let receiver = start_receiver(&mut env, &args.receiver, &address);
+                let upstream = format!("recv=http://{receiver}");
+                let mut options = vec!["--key-env", "RECEIVER_KEY@recv", "--upstream", &upstream];
+                if checked {
+                    options.extend(["--check", "recv=final", "--final-hold", "0"]);
+                } else {
+                    // A route not checked gets the held key only where it
+                    // is told to put it (D-140).
+                    options.extend(["--upstream-key", "recv=bearer"]);
+                }
+                let key = if checked {
+                    credential()
+                } else {
+                    plain_credential()
+                };
+                let tag = format!("l{latches}-{}-{at_once}", u8::from(checked));
+                env.run_holding(
+                    "receipt",
+                    &options,
+                    &args.agents,
+                    &[
+                        "perl",
+                        script.to_str().unwrap(),
+                        "recv",
+                        &args.n.to_string(),
+                        &at_once.to_string(),
+                        &tag,
+                    ],
+                    &key,
+                );
+                let log = wait("the calls", Duration::from_secs(900), || {
+                    let log = env.agent_log();
+                    (log.last().map(String::as_str) == Some("done")).then_some(log)
+                });
+                let received: std::collections::HashMap<String, i64> =
+                    fs::read_to_string(env.root.join("events.jsonl"))
+                        .unwrap_or_default()
+                        .lines()
+                        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                        .filter(|e| e["event"] == "received")
+                        .filter_map(|e| {
+                            Some((
+                                e["body_sha256"].as_str()?.to_string(),
+                                e["monotonic_ns"].as_i64()?,
+                            ))
+                        })
+                        .collect();
+                let (mut to_receipt, mut to_answer) = (Vec::new(), Vec::new());
+                for line in log.iter().filter(|l| l.as_str() != "done") {
+                    let parts: Vec<&str> = line.split(' ').collect();
+                    let [i, sent, answered, status] = parts[..] else {
+                        panic!("receipt: a line that is not a call: {line}");
+                    };
+                    assert_eq!(status, "200", "receipt {case}: {line}");
+                    let sent: i64 = sent.parse().unwrap();
+                    let answered: i64 = answered.parse().unwrap();
+                    let digest: String = Sha256::digest(format!("call {tag} {i}").as_bytes())
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    let got = *received
+                        .get(&digest)
+                        .unwrap_or_else(|| panic!("receipt: no received event for {line}"));
+                    to_receipt.push((got - sent) as f64 / 1e6);
+                    to_answer.push((answered - sent) as f64 / 1e6);
+                }
+                let what = format!("{latches} other latch files, {case}, {at_once} at once");
+                figure("receipt", &format!("{what}: send to receipt"), to_receipt);
+                figure("receipt", &format!("{what}: send to answer"), to_answer);
+            }
+        }
+    }
+}
+
 fn main() {
     let args = parse_args();
     eprintln!(
@@ -787,6 +977,7 @@ fn main() {
             "orders" => part_orders(&args),
             "gate" => part_gate(&args),
             "window" => part_window(&args),
+            "receipt" => part_receipt(&args),
             other => panic!("unknown part {other}"),
         }
         eprintln!(

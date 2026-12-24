@@ -649,6 +649,486 @@ fn check_service_index_follows_the_log_and_agrees_with_it_after_a_restart() {
     assert_eq!(from_index(&service), from_log());
 }
 
+/// D-260: a check reads the latch files of its call's name and of the
+/// prefixes above it, and no others. A latch file of another name that
+/// blocks whoever opens it, a FIFO, is never opened: the check is answered
+/// from the latch above, wait.
+#[test]
+fn check_service_reads_only_the_latches_of_the_name_and_the_prefixes_above_it() {
+    let env = Env::new("ancestors");
+    let service = env.check_service();
+    let token = env.release("c-ancestors", NAME, later());
+    env.latch("anl://tester/agent", NameState::Held);
+    let fifo = env.state().join("latches/tester+elsewhere.json");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success(), "mkfifo");
+    let address = service.address.clone();
+    let body = json!({ "type": "check", "v": "0.1", "call": token, "step": 1 }).to_string();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(Service { address }.send("POST", "/", &body));
+    });
+    let (status, answer) = receive.recv_timeout(TIMEOUT).unwrap_or_else(|_| {
+        // Let the check service go: open the FIFO's other end and close it.
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
+        panic!(
+            "no answer: the check opened the latch file of another name, a FIFO, and waited in it"
+        )
+    });
+    assert_eq!(status, 200, "{answer}");
+    let verdict = warden::verify(&env.warden().public_b64(), answer.trim()).unwrap();
+    assert_eq!(verdict["verdict"], 1);
+}
+
+// ---- D-261: positions, times and the orders a verdict applied ----
+
+/// `vf killhook log --json`: each entry of the log with where it starts.
+fn positioned(env: &Env) -> Vec<(u64, Value)> {
+    let output = env.killhook(&["log", "--json"]);
+    assert!(output.status.success(), "{}", text(&output));
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| {
+            let printed: Value =
+                serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+            let keys: Vec<&String> = printed.as_object().unwrap().keys().collect();
+            assert_eq!(keys.len(), 2, "{printed}");
+            (
+                printed["position"].as_u64().unwrap(),
+                printed["entry"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// CLOCK_MONOTONIC, read by the test: the clock of `kh-receiver`'s events
+/// (D-159).
+fn monotonic_ns() -> i64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec given.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    assert_eq!(read, 0);
+    #[allow(clippy::useless_conversion)]
+    let ns = i64::from(now.tv_sec) * 1_000_000_000 + i64::from(now.tv_nsec);
+    ns
+}
+
+#[cfg(target_os = "linux")]
+fn boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+fn latch_by(env: &Env, name: &str, state: NameState, order: &str) {
+    latch::set(
+        &env.paths(),
+        &Latch {
+            name: name.to_string(),
+            state,
+            order: order.to_string(),
+            reason: "test".to_string(),
+            at: rfc3339(now_ms()),
+        },
+    )
+    .unwrap();
+}
+
+/// The one `call_checked` entry of a call.
+fn checked_entry(env: &Env, id: &str) -> Value {
+    let entries: Vec<Value> = env
+        .entries("call_checked")
+        .into_iter()
+        .filter(|e| e["call_id"] == id)
+        .collect();
+    assert_eq!(entries.len(), 1, "{id}: {entries:?}");
+    entries[0].clone()
+}
+
+/// The ids in a verdict entry's `applied`, sorted, none twice.
+fn applied(entry: &Value) -> Vec<String> {
+    let ids: Vec<String> = entry["applied"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no applied: {entry}"))
+        .iter()
+        .map(|id| id.as_str().unwrap().to_string())
+        .collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), ids.len(), "an id twice: {entry}");
+    sorted
+}
+
+/// AS3 (D-261): `vf killhook log` prints every entry with the byte
+/// position at which its line starts; a line that is not JSON is not
+/// printed but its bytes count, and a last line not yet complete is not
+/// printed.
+#[test]
+fn log_prints_every_entry_with_the_position_its_line_starts_at() {
+    let env = Env::new("log");
+    let none = env.killhook(&["log", "--json"]);
+    assert_eq!(none.status.code(), Some(0), "{}", text(&none));
+    assert!(none.stdout.is_empty(), "{}", text(&none));
+
+    let first = json!({ "type": "run_started", "name": NAME, "at": "2026-12-23T10:00:00.000Z" });
+    let second = kill_order("o-log", "anl://tester/agent");
+    let third = json!({ "type": "call_released", "call_id": "c-log", "name": NAME,
+                        "class": "final", "digest": "d", "at": "2026-12-23T10:00:01.000Z" });
+    let append_raw = |bytes: &[u8]| {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(env.state().join("audit.jsonl"))
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    };
+    env.log(std::slice::from_ref(&first));
+    append_raw(b"not json\n");
+    env.log(&[second.clone(), third.clone()]);
+    append_raw(b"{\"type\":\"call_rel");
+    let b = (format!("{first}\n").len() + "not json\n".len()) as u64;
+    let c = b + format!("{second}\n").len() as u64;
+    assert_eq!(
+        positioned(&env),
+        [(0, first), (b, second), (c, third)],
+        "the positions are the lines' byte offsets"
+    );
+
+    let shown = env.killhook(&["log"]);
+    assert!(shown.status.success(), "{}", text(&shown));
+    let out = String::from_utf8_lossy(&shown.stdout).to_string();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    for (line, (position, words)) in lines.iter().zip([
+        (0, vec!["run_started", NAME]),
+        (b, vec!["order", "o-log"]),
+        (c, vec!["call_released", "c-log"]),
+    ]) {
+        assert!(
+            line.starts_with(&format!("{position} ")),
+            "{line:?} does not start with {position}"
+        );
+        for word in words {
+            assert!(line.contains(word), "{word:?} not in {line:?}");
+        }
+    }
+    assert_eq!(env.killhook(&["log", "--bogus"]).status.code(), Some(2));
+    assert_eq!(env.killhook(&["log", NAME]).status.code(), Some(2));
+}
+
+/// AS4 (D-261): `calls --json` gives each call's position: where its
+/// release record starts in the log, as `log --json` gives it.
+#[test]
+fn calls_json_gives_each_calls_position_in_the_log() {
+    let env = Env::new("calls-position");
+    let at = "2026-12-23T10:00:00.000Z";
+    env.log(&[
+        json!({ "type": "run_started", "name": NAME, "at": at }),
+        json!({ "type": "call_released", "call_id": "c-p1", "name": NAME,
+                "class": "pending", "digest": "d1", "at": at }),
+        json!({ "type": "call_checked", "call_id": "c-p1", "step": 1, "verdict": 0, "at": at }),
+        json!({ "type": "call_released", "call_id": "c-p2", "name": NAME,
+                "class": "final", "digest": "d2", "at": at }),
+    ]);
+    let listing: Value =
+        serde_json::from_slice(&env.killhook(&["calls", NAME, "--json"]).stdout).unwrap();
+    let calls = listing["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2, "{listing}");
+    let log = positioned(&env);
+    for call in calls {
+        let (position, _) = log
+            .iter()
+            .find(|(_, e)| e["type"] == "call_released" && e["call_id"] == call["call_id"])
+            .unwrap();
+        assert_eq!(call["position"], json!(position), "{call}");
+    }
+}
+
+/// AS5 (D-261): the check service's entries, written by another process,
+/// carry `mono_ns` by the machine's CLOCK_MONOTONIC, the clock the test
+/// reads, and the boot.
+#[test]
+fn check_service_entries_carry_the_machines_monotonic_time_and_boot() {
+    let env = Env::new("mono");
+    let service = env.check_service();
+    let token = env.release("c-mono", NAME, later());
+    let before = monotonic_ns();
+    let (_, verdict, _) = service.check(&env, &token, 1);
+    assert_eq!(verdict.unwrap()["verdict"], 0);
+    let outcome = json!({ "type": "outcome", "v": "0.1", "call": token, "outcome": 0,
+                          "at": rfc3339(now_ms()) });
+    assert_eq!(service.send("POST", "/", &outcome.to_string()).0, 204);
+    let after = monotonic_ns();
+    for kind in ["call_checked", "call_outcome"] {
+        let entries = env.entries(kind);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let stamp = entries[0]["mono_ns"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("no mono_ns: {}", entries[0]));
+        assert!(
+            before <= stamp && stamp <= after,
+            "{}: not between {before} and {after}",
+            entries[0]
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(entries[0]["boot"], boot_id(), "{}", entries[0]);
+    }
+}
+
+/// AS6 (D-90, D-261): an order and a reset `vf` issues are logged as
+/// signed, each followed by a `logged` entry that gives its time, then by
+/// its `jws` entry, which has its own.
+#[test]
+fn an_order_vf_issues_is_logged_as_signed_with_its_time_beside_it() {
+    let env = Env::new("logged");
+    let target = "anl://tester/agent";
+    let before = monotonic_ns();
+    let held = env.killhook(&["hold", target, "--reason", "as6"]);
+    assert!(held.status.success(), "{}", text(&held));
+    let reset = env.killhook(&["reset", target, "--reason", "as6"]);
+    assert!(reset.status.success(), "{}", text(&reset));
+    let after = monotonic_ns();
+    let log: Vec<Value> = positioned(&env).into_iter().map(|(_, e)| e).collect();
+    let mut seen = Vec::new();
+    for (i, record) in log.iter().enumerate() {
+        let kind = record["type"].as_str().unwrap_or_default();
+        if kind != "order" && kind != "reset" {
+            continue;
+        }
+        seen.push(kind.to_string());
+        let logged = &log[i + 1];
+        assert_eq!(logged["type"], "logged", "after {record}: {logged}");
+        assert_eq!(logged["record"], record["id"], "{logged}");
+        assert_eq!(logged["record_type"], kind, "{logged}");
+        let stamp = logged["mono_ns"].as_i64().unwrap();
+        assert!(before <= stamp && stamp <= after, "{logged}");
+        #[cfg(target_os = "linux")]
+        assert_eq!(logged["boot"], boot_id(), "{logged}");
+        let jws = &log[i + 2];
+        assert_eq!(jws["type"], "jws", "{jws}");
+        assert_eq!(jws["record"], record["id"], "{jws}");
+        let jws_stamp = jws["mono_ns"].as_i64().unwrap();
+        assert!(stamp <= jws_stamp && jws_stamp <= after, "{jws}");
+        // As signed: the record is the signature's payload, member for
+        // member.
+        let payload = jws["jws"].as_str().unwrap().split('.').nth(1).unwrap();
+        let payload: Value =
+            serde_json::from_slice(&killhookd::sign::b64url_decode(payload).unwrap()).unwrap();
+        assert_eq!(&payload, record);
+    }
+    assert_eq!(seen, ["order", "reset"]);
+}
+
+/// AS7 (D-261, and the owner's addition of 23 December): each verdict's
+/// entry names the orders that decided it, says `no order` for go and
+/// `expiry` for reason 21, and gives how far the index had read. The
+/// signed verdict is as before.
+#[test]
+fn check_service_verdict_entries_name_the_orders_that_decided_them() {
+    let env = Env::new("applied");
+    let service = env.check_service();
+    let past = rfc3339(now_ms() - 1_000);
+    let check = |id: &str, name: &str, expires: u64| -> (Value, Value) {
+        let token = env.release(id, name, expires);
+        let (status, verdict, _) = service.check(&env, &token, 1);
+        assert_eq!(status, 200, "{id}");
+        let verdict = verdict.unwrap();
+        for member in ["applied", "decided_by", "read_to"] {
+            assert!(verdict.get(member).is_none(), "{verdict}");
+        }
+        (verdict, checked_entry(&env, id))
+    };
+    // Released, then something logged, then checked.
+    let check_after = |id: &str, name: &str, logged: Value| -> Value {
+        let token = env.release(id, name, later());
+        env.log(&[logged]);
+        let (_, verdict, _) = service.check(&env, &token, 1);
+        assert_eq!(verdict.unwrap()["reason"], 20, "{id}");
+        checked_entry(&env, id)
+    };
+
+    // Go: no order decided it, and it says so.
+    let (verdict, entry) = check("c-go", NAME, later());
+    assert_eq!(verdict["verdict"], 0);
+    assert_eq!(entry["decided_by"], "no order", "{entry}");
+    assert!(applied(&entry).is_empty(), "{entry}");
+    // The index had read the whole log: up to where this entry starts.
+    let (position, _) = positioned(&env)
+        .into_iter()
+        .find(|(_, e)| e["type"] == "call_checked" && e["call_id"] == "c-go")
+        .unwrap();
+    assert_eq!(entry["read_to"], json!(position), "{entry}");
+
+    // Wait: each held latch above the name.
+    latch_by(&env, "anl://tester/held", NameState::Held, "o-held-1");
+    latch_by(&env, "anl://tester/held/r-1", NameState::Held, "o-held-2");
+    let (verdict, entry) = check("c-wait", "anl://tester/held/r-1", later());
+    assert_eq!(verdict["verdict"], 1);
+    assert_eq!(entry["decided_by"], "orders", "{entry}");
+    assert_eq!(applied(&entry), ["o-held-1", "o-held-2"]);
+
+    // Killed by a latch: the kill, not the hold beneath it.
+    latch_by(&env, "anl://tester/killed", NameState::Killed, "o-killed");
+    latch_by(&env, "anl://tester/killed/r-1", NameState::Held, "o-held-3");
+    let (verdict, entry) = check("c-latched", "anl://tester/killed/r-1", later());
+    assert_eq!(
+        (verdict["verdict"].clone(), verdict["reason"].clone()),
+        (json!(2), json!(20))
+    );
+    assert_eq!(entry["decided_by"], "orders", "{entry}");
+    assert_eq!(applied(&entry), ["o-killed"]);
+
+    // Severed, and halting with no deadline in the log, by their latches.
+    latch_by(
+        &env,
+        "anl://tester/severed",
+        NameState::Severed,
+        "o-severed",
+    );
+    let (_, entry) = check("c-severed", "anl://tester/severed/r-1", later());
+    assert_eq!(entry["reason"], 20, "{entry}");
+    assert_eq!(applied(&entry), ["o-severed"]);
+    latch_by(
+        &env,
+        "anl://tester/halting",
+        NameState::Halting,
+        "o-halting",
+    );
+    let (_, entry) = check("c-halting", "anl://tester/halting/r-1", later());
+    assert_eq!(entry["reason"], 20, "{entry}");
+    assert_eq!(applied(&entry), ["o-halting"]);
+
+    // A kill logged after the release counts; one logged before it does
+    // not.
+    env.log(&[kill_order("o-before", "anl://tester/logged")]);
+    let entry = check_after(
+        "c-logged",
+        "anl://tester/logged/r-1",
+        kill_order("o-after", "anl://tester/logged"),
+    );
+    assert_eq!(entry["decided_by"], "orders", "{entry}");
+    assert_eq!(applied(&entry), ["o-after"]);
+
+    // An escalated halt, and a halt past its deadline, logged after the
+    // release.
+    let entry = check_after(
+        "c-escalated",
+        "anl://tester/esc/r-1",
+        json!({ "type": "halt_escalated", "order": "o-esc", "name": "anl://tester/esc/r-1",
+                "deadline": past, "at": rfc3339(now_ms()) }),
+    );
+    assert_eq!(entry["decided_by"], "orders", "{entry}");
+    assert_eq!(applied(&entry), ["o-esc"]);
+    let entry = check_after(
+        "c-halted",
+        "anl://tester/halt/r-1",
+        json!({ "type": "halt_accepted", "order": "o-halt", "target": "anl://tester/halt",
+                "name": "anl://tester/halt/r-1", "deadline": past, "at": rfc3339(now_ms()) }),
+    );
+    assert_eq!(entry["decided_by"], "orders", "{entry}");
+    assert_eq!(applied(&entry), ["o-halt"]);
+
+    // One kill, logged after the release and latched: named once.
+    latch_by(&env, "anl://tester/both", NameState::Killed, "o-both");
+    let entry = check_after(
+        "c-both",
+        "anl://tester/both/r-1",
+        kill_order("o-both", "anl://tester/both"),
+    );
+    assert_eq!(applied(&entry), ["o-both"]);
+
+    // Expiry: a first check after the token expired, held or not.
+    latch_by(&env, "anl://tester/late", NameState::Held, "o-held-late");
+    let (verdict, entry) = check("c-late", "anl://tester/late/r-1", now_ms() - 1_000);
+    assert_eq!(verdict["reason"], 21);
+    assert_eq!(entry["decided_by"], "expiry", "{entry}");
+    assert!(applied(&entry).is_empty(), "{entry}");
+    assert!(entry["read_to"].is_u64(), "{entry}");
+}
+
+/// D-260: what a check costs with 0, 1,000 and 10,000 latch files of other
+/// names present, one at a time and 20 at once. The name's own latch is
+/// set, so each check reads one. By hand: `cargo test -p violetfish --test
+/// cc measure_ -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn measure_a_check_with_many_latches_present() {
+    fn summary(mut times: Vec<f64>) -> String {
+        times.sort_by(f64::total_cmp);
+        let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
+        format!(
+            "median {:.2} ms, p90 {:.2} ms, slowest {:.2} ms ({} checks)",
+            at(0.5),
+            at(0.9),
+            at(1.0),
+            times.len()
+        )
+    }
+    for count in [0usize, 1_000, 10_000] {
+        let env = Env::new(&format!("measure{count}"));
+        let paths = env.paths();
+        for i in 0..count {
+            latch::set(
+                &paths,
+                &Latch {
+                    name: format!("anl://other/agent-{i}"),
+                    state: NameState::Held,
+                    order: "o-other".to_string(),
+                    reason: "measure".to_string(),
+                    at: rfc3339(now_ms()),
+                },
+            )
+            .unwrap();
+        }
+        env.latch("anl://tester/agent", NameState::Held);
+        let service = env.check_service();
+        let token = env.release("c-measure", NAME, later());
+        let body = |step: u64| {
+            json!({ "type": "check", "v": "0.1", "call": token, "step": step }).to_string()
+        };
+        let one_at_a_time: Vec<f64> = (1..=200)
+            .map(|step| {
+                let began = Instant::now();
+                let (status, _) = service.send("POST", "/", &body(step));
+                assert_eq!(status, 200);
+                began.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        let mut at_once = Vec::new();
+        for round in 0..10u64 {
+            let threads: Vec<_> = (0..20u64)
+                .map(|i| {
+                    let service = Service {
+                        address: service.address.clone(),
+                    };
+                    let body = body(1000 + round * 20 + i);
+                    std::thread::spawn(move || {
+                        let began = Instant::now();
+                        let (status, _) = service.send("POST", "/", &body);
+                        assert_eq!(status, 200);
+                        began.elapsed().as_secs_f64() * 1000.0
+                    })
+                })
+                .collect();
+            at_once.extend(threads.into_iter().map(|t| t.join().unwrap()));
+        }
+        println!(
+            "D-260 measure: a check with {count} other latch files: one at a time {}; 20 at once {}",
+            summary(one_at_a_time),
+            summary(at_once)
+        );
+    }
+}
+
 /// A `vf killhook` order or reset stopped between its two writes (D-257).
 struct Paused {
     vf: Child,

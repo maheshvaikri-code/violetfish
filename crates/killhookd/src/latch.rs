@@ -131,19 +131,12 @@ pub fn list(paths: &Paths) -> io::Result<Vec<Latch>> {
             .and_then(|value| from_json(&value));
         match read {
             Some(latch) => latches.push(latch),
-            // A latch that cannot be read is still a latch. The name is in
-            // the file name, so the name stays blocked until it is reset.
+            // A latch that cannot be read is still a latch.
             None => {
                 let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
                     continue;
                 };
-                latches.push(Latch {
-                    name: format!("anl://{}", stem.replace('+', "/")),
-                    state: NameState::Killed,
-                    order: "unknown".to_string(),
-                    reason: "the latch file is unreadable; treated as latched".to_string(),
-                    at: String::new(),
-                });
+                latches.push(unreadable(&format!("anl://{}", stem.replace('+', "/"))));
             }
         }
     }
@@ -151,12 +144,56 @@ pub fn list(paths: &Paths) -> io::Result<Vec<Latch>> {
     Ok(latches)
 }
 
+/// The latches set on `name` itself or on a prefix above it, the one
+/// nearest the root first. Only their files are read: the name and each
+/// prefix above it map to one file each, so the directory is not listed and
+/// no other name's latch is opened (D-260). A file that is there but cannot
+/// be read is a latch, as in `list`.
+pub fn covering(paths: &Paths, name: &str) -> io::Result<Vec<Latch>> {
+    let mut found = Vec::new();
+    let Some(rest) = name.strip_prefix("anl://") else {
+        return Ok(found);
+    };
+    if !killhook_proto::is_anl_prefix(name) {
+        return Ok(found);
+    }
+    let mut above = String::from("anl://");
+    for (i, segment) in rest.split('/').enumerate() {
+        if i > 0 {
+            above.push('/');
+        }
+        above.push_str(segment);
+        let latch = match fs::read(file_for(paths, &above)) {
+            Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|value| from_json(&value))
+                .unwrap_or_else(|| unreadable(&above)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => unreadable(&above),
+        };
+        if covers(&latch.name, name) {
+            found.push(latch);
+        }
+    }
+    Ok(found)
+}
+
+/// A latch whose file is there but cannot be read: still a latch. The name
+/// is in the file name, so the name stays blocked until it is reset.
+fn unreadable(name: &str) -> Latch {
+    Latch {
+        name: name.to_string(),
+        state: NameState::Killed,
+        order: "unknown".to_string(),
+        reason: "the latch file is unreadable; treated as latched".to_string(),
+        at: String::new(),
+    }
+}
+
 /// The latch that blocks `name`, if any: one set on the name itself or on a
-/// prefix above it.
+/// prefix above it, the one nearest the root.
 pub fn blocking(paths: &Paths, name: &str) -> io::Result<Option<Latch>> {
-    Ok(list(paths)?
-        .into_iter()
-        .find(|latch| covers(&latch.name, name)))
+    Ok(covering(paths, name)?.into_iter().next())
 }
 
 /// Removes every latch that `target` covers. Returns the names unlatched.
@@ -339,6 +376,108 @@ mod tests {
         let left: Vec<_> = list(&paths).unwrap().into_iter().map(|l| l.name).collect();
         assert_eq!(left, ["anl://alex/other"]);
         fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// Makes a FIFO at `path`: whoever opens it to read waits for a writer.
+    fn fifo(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path is a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    /// D-260: the latches that block a name are read from the files of the
+    /// name and of each prefix above it, and no others. A latch file of
+    /// another name that blocks whoever opens it, a FIFO, is never opened:
+    /// the answer comes at once, and is the latch above.
+    #[test]
+    fn blocking_reads_only_the_latches_of_the_name_and_the_prefixes_above_it() {
+        let paths = temp_paths("ancestors");
+        set(&paths, &latch("anl://alex/coder", NameState::Held)).unwrap();
+        let other = file_for(&paths, "anl://alex/other");
+        fifo(&other);
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader = {
+            let paths = paths.clone();
+            std::thread::spawn(move || {
+                let found = blocking(&paths, "anl://alex/coder/r-1")
+                    .map(|found| found.map(|latch| (latch.name, latch.state)));
+                let _ = send.send(found);
+            })
+        };
+        let found = receive.recv_timeout(std::time::Duration::from_secs(5));
+        if found.is_err() {
+            // The reader is waiting in the FIFO: open its other end and
+            // close it, so that the reader ends.
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&other);
+        }
+        let _ = reader.join();
+        let found = found
+            .expect("blocking() opened the latch file of another name, a FIFO, and waited in it")
+            .unwrap();
+        assert_eq!(
+            found,
+            Some(("anl://alex/coder".to_string(), NameState::Held))
+        );
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-260: the latch nearest the root is the one that blocks, as before,
+    /// and a damaged file above the name still latches it.
+    #[test]
+    fn the_latch_nearest_the_root_blocks_and_a_damaged_one_above_still_latches() {
+        let paths = temp_paths("nearest");
+        set(&paths, &latch("anl://alex/coder", NameState::Held)).unwrap();
+        set(&paths, &latch("anl://alex", NameState::Killed)).unwrap();
+        let found = blocking(&paths, "anl://alex/coder/r-1").unwrap().unwrap();
+        assert_eq!(
+            (found.name.as_str(), found.state),
+            ("anl://alex", NameState::Killed)
+        );
+        fs::write(file_for(&paths, "anl://alex"), b"{").unwrap();
+        let found = blocking(&paths, "anl://alex/coder/r-1").unwrap().unwrap();
+        assert_eq!(found.name, "anl://alex");
+        assert!(found.state.is_latched() && found.reason.contains("unreadable"));
+        assert!(blocking(&paths, "anl://al/coder").unwrap().is_none());
+        assert!(blocking(&paths, "not a name").unwrap().is_none());
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-260: what `blocking`, which the gate calls for every call it
+    /// releases, costs with 0, 1,000 and 10,000 latch files of other names
+    /// present. By hand: `cargo test -p killhookd --lib measure_ -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure_blocking_with_many_latches_present() {
+        for count in [0usize, 1_000, 10_000] {
+            let paths = temp_paths(&format!("measure{count}"));
+            for i in 0..count {
+                set(
+                    &paths,
+                    &latch(&format!("anl://other/agent-{i}"), NameState::Held),
+                )
+                .unwrap();
+            }
+            set(&paths, &latch("anl://alex/coder", NameState::Held)).unwrap();
+            let mut times: Vec<f64> = (0..200)
+                .map(|_| {
+                    let began = std::time::Instant::now();
+                    assert!(blocking(&paths, "anl://alex/coder/r-1").unwrap().is_some());
+                    began.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            println!(
+                "D-260 measure: blocking() with {count} other latch files: median {:.3} ms, p90 {:.3} ms, slowest {:.3} ms (200 calls)",
+                times[100], times[180], times[199]
+            );
+            fs::remove_dir_all(&paths.state).unwrap();
+        }
     }
 
     #[test]

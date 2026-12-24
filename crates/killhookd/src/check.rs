@@ -243,49 +243,70 @@ impl Service {
         let Some(expires) = token["expires_at"].as_str().and_then(parse_rfc3339) else {
             return error("400 Bad Request", "the token's `expires_at` is not a time");
         };
-        let latches = match latch::list(&self.paths) {
+        // Only the latches of the call's name and the prefixes above it
+        // (D-260).
+        let latches = match latch::covering(&self.paths, &release.name) {
             Ok(latches) => latches,
             Err(e) => return error("500 Internal Server Error", format!("the latches: {e}")),
         };
         let now = now_ms();
-        let covering = |states: &[NameState]| {
-            latches
-                .iter()
-                .any(|l| covers(&l.name, &release.name) && states.contains(&l.state))
-        };
+        // How far the index had read when it decided (D-261).
+        let read_to = index.read_to();
         // A halt's deadline, by its order id: unknown counts as passed,
         // which `vf` never leaves, since it logs a halt's order before its
         // latch (D-177). Holds and kills are latched first (D-258).
         let halt_running = |order: &str| index.halt_deadline(order).is_some_and(|d| now < d);
-        // Killed: by a kill, by a halt past its deadline whether or not
-        // anyone escalated, or by a halt that completed once its deadline has
-        // passed. Before the deadline a halt's calls go (Table 12).
-        let killed = latches.iter().any(|l| {
-            covers(&l.name, &release.name)
-                && match l.state {
-                    NameState::Killed | NameState::Severed | NameState::Halting => {
-                        !halt_running(&l.order)
+        // Each kind of order that can decide a verdict, as the ids of the
+        // orders of that kind that apply (D-261). Killed: by a kill, by a
+        // halt past its deadline whether or not anyone escalated, or by a
+        // halt that completed once its deadline has passed, from a latch
+        // over the name or from the log after the call was released. Before
+        // the deadline a halt's calls go (Table 12).
+        let killing: Vec<&str> = latches
+            .iter()
+            .filter(|l| {
+                covers(&l.name, &release.name)
+                    && match l.state {
+                        NameState::Killed | NameState::Severed | NameState::Halting => {
+                            !halt_running(&l.order)
+                        }
+                        _ => false,
                     }
-                    _ => false,
-                }
-        });
+            })
+            .map(|l| l.order.as_str())
+            .collect();
+        let killed_after = index.kills_after(&release.name, release.position);
+        let halted_after = index.halts_after(&release.name, release.position, now);
+        let holding: Vec<&str> = latches
+            .iter()
+            .filter(|l| covers(&l.name, &release.name) && l.state == NameState::Held)
+            .map(|l| l.order.as_str())
+            .collect();
         // The order the owner set (D-86): killed, then a first check after
         // expiry, then held, then go. A throttle has no rule of its own:
         // Table 12 gives go. It writes no latch, and its order in the log is
         // not read as a kill, so a throttled name gets go, wait if it is
-        // also held, abort if killed (D-184).
-        let (verdict, reason) = if killed
-            || index.killed_after(&release.name, release.position)
-            || index.halted_after(&release.name, release.position, now)
-        {
-            (2, Some(20))
-        } else if release.last_verdict.is_none() && now > expires {
-            (2, Some(21))
-        } else if covering(&[NameState::Held]) {
-            (1, None)
-        } else {
-            (0, None)
-        };
+        // also held, abort if killed (D-184). Each verdict's entry says what
+        // decided it: the orders it applied, the token's expiry, or no order
+        // (D-261).
+        let (verdict, reason, applied, decided_by) =
+            if !killing.is_empty() || !killed_after.is_empty() || !halted_after.is_empty() {
+                let applied = [killing, killed_after, halted_after].concat();
+                (2, Some(20), applied, "orders")
+            } else if release.last_verdict.is_none() && now > expires {
+                (2, Some(21), Vec::new(), "expiry")
+            } else if !holding.is_empty() {
+                (1, None, holding, "orders")
+            } else {
+                (0, None, Vec::new(), "no order")
+            };
+        // Each id once, in the order found; none empty.
+        let mut ids: Vec<&str> = Vec::new();
+        for id in applied {
+            if !id.is_empty() && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
         let issued_at = now_rfc3339();
         let mut payload = json!({
             "type": "verdict",
@@ -295,9 +316,12 @@ impl Service {
             "verdict": verdict,
             "ext": { BINDING: { "check_sha256": b64_sha256(body), "issued_at": issued_at } },
         });
+        // Only the log's entry says what decided the verdict: the signed
+        // verdict is the draft's, as before.
         let mut entry = json!({
             "type": "call_checked", "call_id": release.call_id, "step": step,
             "verdict": verdict, "at": issued_at,
+            "applied": ids, "decided_by": decided_by, "read_to": read_to,
         });
         if let Some(reason) = reason {
             payload["reason"] = json!(reason);
@@ -372,7 +396,7 @@ impl Service {
         Answer {
             status: "200 OK",
             kind: "application/json",
-            body: index.listing(name).to_string(),
+            body: index.listing_with_positions(name).to_string(),
         }
     }
 }
