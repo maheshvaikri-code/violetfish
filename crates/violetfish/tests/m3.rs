@@ -1089,7 +1089,7 @@ fn the_pause_switch_is_not_in_a_contained_agents_environment() {
 /// tracking switch, for a run that ends at once.
 #[test]
 fn every_switch_for_tests_warns_when_it_is_set() {
-    for (switch, value, what) in [
+    for (case, (switch, value, what)) in [
         (
             "KILLHOOK_TEST_START_DELAY_MS",
             "1",
@@ -1100,8 +1100,13 @@ fn every_switch_for_tests_warns_when_it_is_set() {
             "observed",
             "the supervisor tracks processes by watching the process table",
         ),
-    ] {
-        let env = Env::new(&format!("warns-{}", switch.to_lowercase()));
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // A short name: the run's control socket is under it, and macOS
+        // allows a socket path of at most 103 bytes.
+        let env = Env::new(&format!("warns-{case}"));
         let output = env
             .run_command("warns", &["--observed", "--env", switch])
             .env(switch, value)
