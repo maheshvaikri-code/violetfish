@@ -17,6 +17,7 @@ pub mod latch;
 pub mod mcp;
 pub mod names;
 pub mod paths;
+pub mod pause;
 pub mod procs;
 pub mod proxy;
 #[cfg(target_os = "linux")]

@@ -167,6 +167,8 @@ vf killhook hold <name or prefix> --reason <text>
 
 Freezes every run beneath the target, or the child agent the target names. The name is latched as `held`. The order is signed with the operator key; the first use creates that key. If a running agent's supervisor refuses the order, the command says the order was NOT applied, with the supervisor's reason, and exits with status 7; the latch is still set. A `hold` on a name latched `killed` or `severed` is refused at once with status 3, and the latch is left as it is (D-96).
 
+The latch is written before the order goes to the audit log, and both before the order is sent (D-258), so the gate and the check service treat the name as held from the moment the order is on record. If the order cannot be written to the audit log, the command exits with status 1 and says so: the latch stays, the order was not sent to any run, and a reset removes the latch. The same holds for `kill`. A `halt` writes its order first (D-177). The latch carries the signed order, so `repair` can write it to the log later (D-259).
+
 **When a supervisor does not answer** (D-93, D-97). A supervisor says it has received an order as soon as it reads it. If it does not say so within 2 seconds, or does not reply within 15, the command stops the run's processes itself, found as the anchor finds them, and leaves the supervisor alone. It writes a report of its own, result `severed`, with an item for each process it stopped and the supervisor listed as residual with `why` `unreachable`. It latches the name as `severed`, and exits with status 6 if every process it found is stopped, 5 if not. On Linux the supervisor may still apply the order later, until it expires; `report <order id>` shows it. On macOS a record whose sender gave up before the supervisor accepted it is dropped by the system, and never applied. A hold is never turned into a kill. When the target is a child, the whole run is stopped, since only the supervisor knows which processes are the child's, and the run's name is latched `severed` too: reset the run to let it continue.
 
 ## halt
@@ -209,6 +211,16 @@ A reset whose target covers a throttled run ends its throttle, whether or not it
 
 A run held by a breaker resumes, but its next model call is checked again. A run held for its budget is held again at once. A run held by the decoy rule is held again as soon as it sends the decoy again, which an agent does at its next model call, because its conversation still holds it. This is intended: no reset can take the decoy out of the agent's context. Between the reset and that call the run's processes run again, so a tool the agent had already started can act in that window. Reset such a run only to let it write out its state, and only if you accept that; to go on with the work, kill it and start a new run.
 
+## repair
+
+```
+vf killhook repair <name or prefix>
+```
+
+Writes to the audit log the order of each latch at or beneath the target whose order is not in the log, from the order the latch carries (D-259), and marks each with an `order_repaired` entry: the order, the latch's name, state and time, whether the order was signed, and the time of the repair. `status` names such a latch: `<name> is latched as <state> by order <id>, which is not in the audit log: vf killhook repair <name> writes it there from the latch`. It changes no latch and starts nothing.
+
+A signed order must verify under a key enrolled for `stop`; a record without a signature, which a rule wrote, must say it was issued by a rule. Either must be the latch's order, fit the latch's name, and have a level that fits its state. A latch that fails, or carries no order, is refused with the reason, nothing is written for it, and the command exits with status 1; a reset removes such a latch. With nothing to repair it says so and exits 0.
+
 ## keys
 
 ```
@@ -240,8 +252,10 @@ A supervisor acts on an order or reset only if it has the members the draft defi
 | --- | --- |
 | `KILLHOOK_STATE_DIR` | Where state, sockets, keys and the audit log are kept |
 | `KILLHOOK_HOMES_DIR` | Where the private homes of contained agents are kept |
-| `KILLHOOK_TRACKING` | `observed` makes the supervisor track processes by watching the process table, as it must on macOS. For testing that path on Linux |
+| `KILLHOOK_TRACKING` | For tests only, and only in a debug build: `observed` makes the supervisor track processes by watching the process table, as it must on macOS, for testing that path on Linux. A warning is printed whenever it is set; a release build ignores it (D-262) |
 | `KILLHOOK_SYSTEMD` | `1` runs the supervisor as a systemd user service of its own, on Linux, so that a contained run is stopped even if `vf` and the supervisor are killed together (D-60). Without a reachable user manager the run uses the default anchor and says so |
+| `KILLHOOK_TEST_PAUSE_BETWEEN_WRITES` | For tests only, and only in a debug build: a file name. `hold`, `kill` and `reset`, and a supervisor's own rule hold, stop between their two writes until the file is removed, for at most a minute (D-257). A warning is printed whenever it is set; a release build ignores it |
+| `KILLHOOK_TEST_START_DELAY_MS` | For tests only, and only in a debug build: the supervisor waits this long, at most 10 seconds, before it checks the latches at start (D-56). A warning is printed whenever it is set; a release build ignores it (D-262) |
 | `KILLHOOKD_BIN` | The supervisor binary to use. `self` selects the one built into `violetfish`. Unset, a `killhookd` beside `violetfish` is used if present, else the built-in one. A separate `killhookd` must report the same build as `violetfish --version`, or the run is refused naming both builds (D-55) |
 
 ## report
