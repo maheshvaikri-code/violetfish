@@ -430,7 +430,21 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
     // confirm the stop. `vf kill` on the other route latches the same name
     // severed (D-92), so whichever of the two writes last, the state is the
     // same (D-99).
-    let _ = latch::set(
+    let order = json!({
+        "type": "order",
+        "v": PROTOCOL_VERSION,
+        "id": id,
+        "target": run.name,
+        "level": "kill",
+        "reason": reason,
+        "issued_by": { "type": "rule", "id": RULE },
+        "issued_at": rfc3339(issued_ms),
+        "expires_at": rfc3339(issued_ms + 300_000),
+        "epoch": issued_ms,
+        "require": "confirmed",
+    });
+    // Carrying its order, unsigned, as a rule's are (D-259).
+    let _ = latch::set_carrying(
         run.paths,
         &Latch {
             name: run.name.to_string(),
@@ -439,23 +453,9 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
             reason: reason.clone(),
             at: rfc3339(issued_ms),
         },
+        &latch::Carried::Record(order.clone()),
     );
-    let _ = audit::append(
-        run.paths,
-        &json!({
-            "type": "order",
-            "v": PROTOCOL_VERSION,
-            "id": id,
-            "target": run.name,
-            "level": "kill",
-            "reason": reason,
-            "issued_by": { "type": "rule", "id": RULE },
-            "issued_at": rfc3339(issued_ms),
-            "expires_at": rfc3339(issued_ms + 300_000),
-            "epoch": issued_ms,
-            "require": "confirmed",
-        }),
-    );
+    let _ = audit::append(run.paths, &order);
     let mut stopped: Vec<i32> = Vec::new();
     let deadline = Instant::now() + KILL_WINDOW;
     let left = loop {

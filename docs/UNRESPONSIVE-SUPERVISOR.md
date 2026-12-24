@@ -130,7 +130,7 @@ All on Linux in each tracking mode, and in systemd mode where it says so. Superv
 | A request whose sender closes the connection before the supervisor reads it (sent by the test straight to the socket) | A reset is refused as late; a kill is applied and reported |
 | The supervisor's pid replaced by another process before the command acts (start time differs) | That process is not signalled; the command reports `severed` without the other route and says why |
 
-On macOS, in observed tracking, the same tests run in CI. Without a subreaper, the other route finds processes by the run marker alone.
+On macOS, in observed tracking, the same tests run in CI. Without a subreaper, the other route finds processes by the run marker alone. On a Mac with SIP on it therefore misses a process that left the tree unseen and runs one of Apple's own programs, whose environment the system hides; GitHub's macOS runners have SIP off (D-71, corrected 22 December 2026).
 
 ## f. Exit statuses of `hold`, `kill` and `reset`
 

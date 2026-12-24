@@ -1266,25 +1266,26 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
     let issued_ms = now_ms();
     let id = names::new_record_id("o");
     let run_name = shared.spec.name.as_str();
-    let _ = audit::append(
-        &shared.paths,
-        &json!({
-            "type": "order",
-            "v": PROTOCOL_VERSION,
-            "id": id,
-            "target": run_name,
-            "level": "hold",
-            "reason": trip.reason,
-            "issued_by": { "type": "rule", "id": trip.rule },
-            "issued_at": rfc3339(issued_ms),
-            "expires_at": rfc3339(issued_ms + 300_000),
-            "epoch": issued_ms,
-            "require": "confirmed",
-        }),
-    );
     shared.last_stop.fetch_max(issued_ms, Ordering::SeqCst);
-    // Latched first, so the name stays held even if this process is lost.
-    let _ = latch::set(
+    let order = json!({
+        "type": "order",
+        "v": PROTOCOL_VERSION,
+        "id": id,
+        "target": run_name,
+        "level": "hold",
+        "reason": trip.reason,
+        "issued_by": { "type": "rule", "id": trip.rule },
+        "issued_at": rfc3339(issued_ms),
+        "expires_at": rfc3339(issued_ms + 300_000),
+        "epoch": issued_ms,
+        "require": "confirmed",
+    });
+    // Latched first, so the name stays held even if this process is lost,
+    // and so that the gate and the check service, which read the latch,
+    // already treat the name as held once the order is in the audit log
+    // (D-258). The latch carries the order, unsigned, as a rule's are
+    // (D-259).
+    let _ = latch::set_carrying(
         &shared.paths,
         &Latch {
             name: run_name.to_string(),
@@ -1293,7 +1294,10 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
             reason: trip.reason.clone(),
             at: rfc3339(issued_ms),
         },
+        &latch::Carried::Record(order.clone()),
     );
+    crate::pause::between_writes();
+    let _ = audit::append(&shared.paths, &order);
     // The proxy already refuses new calls; this closes those in flight
     // (D-146).
     if let Some(proxy) = &shared.proxy {
@@ -1916,6 +1920,13 @@ fn reap_children(window: Duration) {
 /// service's stop command tells a lost supervisor from a finished run.
 pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     crate::anchor::attach();
+    // For tests only, and read before anything else (D-257).
+    crate::pause::read_at_start("killhookd");
+    let _ = crate::pause::test_switch(
+        "killhookd",
+        "KILLHOOK_TEST_START_DELAY_MS",
+        "the supervisor waits before it checks the latches at start, at most 10 seconds (D-56)",
+    );
     let live = crate::anchor::live_marker(&paths, &spec.run_id);
     let marked = !crate::anchor::in_service()
         || paths
@@ -2073,6 +2084,8 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
     // Held keys and decoys stay with the proxy: the agent has only the
     // keys' placeholders, and nothing of the decoys.
     command.env_remove(crate::decoy::VARIABLE);
+    // The supervisor's own switch, not the agent's (D-257).
+    command.env_remove(crate::pause::SWITCH);
     for (name, _) in std::env::vars_os() {
         if name
             .to_str()

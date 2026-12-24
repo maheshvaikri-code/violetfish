@@ -253,7 +253,8 @@ impl Service {
         // How far the index had read when it decided (D-261).
         let read_to = index.read_to();
         // A halt's deadline, by its order id: unknown counts as passed,
-        // which `vf` never leaves, since it logs the order first (D-177).
+        // which `vf` never leaves, since it logs a halt's order before its
+        // latch (D-177). Holds and kills are latched first (D-258).
         let halt_running = |order: &str| index.halt_deadline(order).is_some_and(|d| now < d);
         // Each kind of order that can decide a verdict, as the ids of the
         // orders of that kind that apply (D-261). Killed: by a kill, by a
