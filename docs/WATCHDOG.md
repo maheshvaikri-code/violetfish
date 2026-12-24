@@ -190,7 +190,7 @@ The order:
 - **The latch** on the run's name is `severed`, with this order's id. That is the state both of item U's routes and the anchor write (D-93, D-99).
 
 **2. The level.**
-- **`hold`:** item U's hold route (D-93, `unanswered::hold`). The anchor finds the run's processes as the anchor does: beneath the supervisor and beneath itself, and by the run marker in observed tracking. It stops them with SIGSTOP, repeating until every process it finds is stopped, within the hold window (2 s). It leaves the supervisor alone.
+- **`hold`:** item U's hold route (D-93, `unanswered::hold`). The anchor finds the run's processes as the anchor does: beneath the supervisor and beneath itself, and by the run marker in observed tracking, where the system lets it be read (on a Mac with SIP on, not for Apple's own programs, D-71). It stops them with SIGSTOP, repeating until every process it finds is stopped, within the hold window (2 s). It leaves the supervisor alone.
 - **`kill`:** item U's kill route (D-92). The anchor SIGKILLs the supervisor. In default mode the supervisor is the anchor's own child, so its pid cannot be reused before the anchor reaps it. In systemd mode the anchor kills the unit, as in part 10. Then the anchor's fail-closed loop kills whatever is left, for the kill window (5 s). **One order and one report:** when the supervisor the anchor killed dies, the anchor does not write a second order by rule `supervisor-lost`.
 
 **3. The report,** by the anchor (`reported_by` `anchor@pid:N`, as today), for the watchdog's order:
