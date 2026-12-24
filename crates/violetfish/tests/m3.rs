@@ -2343,3 +2343,77 @@ fn the_release_pause_switch_is_not_in_a_contained_agents_environment() {
     assert!(!names.contains(&RELEASE_PAUSE), "{names:?}");
     assert_eq!(env.run_status().unwrap()["containment"], "contained");
 }
+
+// ---- D-266: individual refusals up to a cap, then summaries ----
+
+/// The `calls_refused` summaries, in the order they were logged.
+fn summaries(env: &Env) -> Vec<Value> {
+    env.audit()
+        .into_iter()
+        .filter(|entry| entry["type"] == "calls_refused")
+        .collect()
+}
+
+/// D-266, the owner's decision of 2026-12-24: a run's gate logs its first
+/// 1,000 refusals one by one, then sums the rest every 10 seconds, and once
+/// more at the run's end, before `run_ended`; the last summary's total is
+/// every refusal of the run.
+#[test]
+fn refusals_past_a_thousand_are_summed_every_ten_seconds_and_at_the_end() {
+    let env = Env::new("capped");
+    let stub = Stub::start();
+    let (proxy, name) = proxied(&env, "capped", &["--upstream", &upstream(&stub)]);
+    assert!(env
+        .killhook(&["hold", &name, "--reason", "cap"])
+        .status
+        .success());
+    env.wait_for_state("held");
+    let hold = env
+        .audit()
+        .into_iter()
+        .find(|r| r["type"] == "order")
+        .expect("the hold");
+    let body = r#"{"model":"big-1","messages":"turn 1"}"#;
+    for _ in 0..1_003 {
+        assert_eq!(model_call(&proxy, body), 403);
+    }
+    assert_eq!(refusals(&env).len(), 1_000);
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while summaries(&env).is_empty() {
+        assert!(Instant::now() < deadline, "no summary within 25 seconds");
+        sleep(Duration::from_millis(100));
+    }
+    let first = summaries(&env);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0]["name"], name.as_str(), "{}", first[0]);
+    assert_eq!(first[0]["count"], 3, "{}", first[0]);
+    assert_eq!(first[0]["reasons"], json!({"held": 3}));
+    assert_eq!(first[0]["orders"], json!([hold["id"]]));
+    assert_eq!(first[0]["total"], 1_003, "{}", first[0]);
+    assert!(first[0]["mono_ns"].is_u64(), "{}", first[0]);
+
+    for _ in 0..2 {
+        assert_eq!(model_call(&proxy, body), 403);
+    }
+    assert!(env
+        .killhook(&["kill", &name, "--reason", "cap"])
+        .status
+        .success());
+    let log = wait_until("the run to end", || {
+        let log = env.audit();
+        log.iter().any(|r| r["type"] == "run_ended").then_some(log)
+    });
+    let ended = log.iter().position(|r| r["type"] == "run_ended").unwrap();
+    let last = log
+        .iter()
+        .rposition(|r| r["type"] == "calls_refused")
+        .unwrap();
+    assert!(last < ended, "the last summary is logged before run_ended");
+    let all = summaries(&env);
+    let counted: u64 = all.iter().map(|s| s["count"].as_u64().unwrap()).sum();
+    assert_eq!(counted, 5, "{all:?}");
+    assert_eq!(log[last]["total"], 1_005, "{}", log[last]);
+    assert_eq!(refusals(&env).len(), 1_000);
+    assert_eq!(stub.seen().len(), 0, "no call left");
+}

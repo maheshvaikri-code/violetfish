@@ -566,6 +566,12 @@ pub struct Config {
     /// How long a released MCP call's connection to the server is kept,
     /// whatever happens on the agent's side (D-196).
     pub mcp_drain_ms: u64,
+    /// How many refusals are logged one by one as `call_refused`; `None` is
+    /// 1,000 (D-266).
+    pub refusal_cap: Option<u64>,
+    /// How often, in milliseconds, the refusals past the cap are summed in
+    /// a `calls_refused` entry; `None` is 10 seconds (D-266).
+    pub refusal_summary_ms: Option<u64>,
 }
 
 impl Config {
@@ -1229,6 +1235,10 @@ impl Proxy {
         meter.throttle = None;
         self.state.turns.notify_all();
     }
+
+    /// Logs, as one `calls_refused` entry, the refusals past the cap not yet
+    /// summed: at the run's end, before `run_ended` (D-266).
+    pub fn flush_refusals(&self) {}
 
     /// Lets calls through again after a reset. The counters stay, so a run
     /// held for its budget is held again on its next call. A throttle in
@@ -4105,6 +4115,187 @@ mod tests {
             reasons(&gate),
             [(json!("mcp_unchecked"), Value::Null, json!(403))]
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // ---- D-266: individual refusals up to a cap, then summaries ----
+
+    /// A gate on an MCP route, held by order `o-1`, with a cap of `cap`
+    /// individual refusals and summaries every `every_ms`.
+    fn capped(tag: &str, cap: u64, every_ms: u64) -> (Gate, std::path::PathBuf, Proxy) {
+        let (gate, root) = mcp_gate(tag);
+        let (port, _seen, _) = mcp_upstream(Arc::new(|_: &Seen, writer: &mut TcpStream| {
+            json_answer(writer, r#"{"jsonrpc":"2.0","id":7,"result":{}}"#)
+        }));
+        let proxy = mcp_proxy(&gate, port, |config| {
+            config.refusal_cap = Some(cap);
+            config.refusal_summary_ms = Some(every_ms);
+        });
+        proxy.halt_for(Some("o-1"), "held by order o-1");
+        (gate, root, proxy)
+    }
+
+    fn refuse(proxy: &Proxy, times: usize) {
+        let list = mcp_post(&mcp_body("tools/list", "{}"), "");
+        for _ in 0..times {
+            assert!(answer(proxy.port(), &list).starts_with("HTTP/1.1 403"));
+        }
+    }
+
+    /// One summary: its count, reasons, orders and total, VioletFish's own
+    /// entry, with D-261's time, and nothing from the requests.
+    fn assert_summary(entry: &Value, count: u64, reasons: Value, orders: Value, total: u64) {
+        assert_eq!(entry["name"], RUN, "{entry}");
+        assert_eq!(entry["count"], count, "{entry}");
+        assert_eq!(entry["reasons"], reasons, "{entry}");
+        assert_eq!(entry["orders"], orders, "{entry}");
+        assert_eq!(entry["total"], total, "{entry}");
+        assert!(entry["at"].is_string(), "{entry}");
+        assert!(entry["mono_ns"].is_u64(), "{entry}");
+        for request in ["tools/list", "tools/call", "append", "progressToken"] {
+            assert!(!entry.to_string().contains(request), "{entry}");
+        }
+    }
+
+    /// D-266, the owner's decision of 2026-12-24: refusals are logged one by
+    /// one up to the cap, then counted in summary entries, the total always
+    /// exact. The summary at the end gives each reason and order past the
+    /// cap, and a second gives only those since the first.
+    #[test]
+    fn refusals_past_the_cap_are_counted_in_summaries_with_an_exact_total() {
+        let (gate, root, proxy) = capped("cap", 3, 60_000);
+        refuse(&proxy, 5);
+        assert_eq!(entries(&gate, "call_refused").len(), 3);
+        assert!(entries(&gate, "calls_refused").is_empty());
+        proxy.flush_refusals();
+        let summaries = entries(&gate, "calls_refused");
+        assert_eq!(summaries.len(), 1, "{summaries:?}");
+        assert_summary(&summaries[0], 2, json!({"held": 2}), json!(["o-1"]), 5);
+        proxy.flush_refusals();
+        assert_eq!(entries(&gate, "calls_refused").len(), 1, "nothing to sum");
+
+        proxy.clear();
+        crate::latch::set(
+            &gate.paths,
+            &crate::latch::Latch {
+                name: RUN.to_string(),
+                state: killhook_proto::NameState::Held,
+                order: "o-9".into(),
+                reason: "test".into(),
+                at: crate::util::now_rfc3339(),
+            },
+        )
+        .unwrap();
+        assert!(answer(proxy.port(), &mcp_post(&tools_call(), "")).starts_with("HTTP/1.1 403"));
+        crate::latch::clear_covered(&gate.paths, RUN).unwrap();
+        proxy.halt_for(Some("o-2"), "held by order o-2");
+        refuse(&proxy, 1);
+        proxy.flush_refusals();
+        let summaries = entries(&gate, "calls_refused");
+        assert_eq!(summaries.len(), 2, "{summaries:?}");
+        assert_summary(
+            &summaries[1],
+            2,
+            json!({"held": 1, "latched": 1}),
+            json!(["o-2", "o-9"]),
+            7,
+        );
+        assert_eq!(entries(&gate, "call_refused").len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D-266: a summary is written each interval in which a refusal went
+    /// unlogged, and none in an interval without one.
+    #[test]
+    fn a_summary_is_written_each_interval_with_unlogged_refusals() {
+        let (gate, root, proxy) = capped("cap-interval", 1, 300);
+        refuse(&proxy, 3);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entries(&gate, "calls_refused").is_empty() {
+            assert!(Instant::now() < deadline, "no summary within 5 seconds");
+            thread::sleep(Duration::from_millis(50));
+        }
+        thread::sleep(Duration::from_millis(1_000));
+        let summaries = entries(&gate, "calls_refused");
+        assert_eq!(summaries.len(), 1, "none without a refusal: {summaries:?}");
+        assert_summary(&summaries[0], 2, json!({"held": 2}), json!(["o-1"]), 3);
+
+        refuse(&proxy, 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entries(&gate, "calls_refused").len() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "no second summary within 5 seconds"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        let summaries = entries(&gate, "calls_refused");
+        assert_summary(&summaries[1], 1, json!({"held": 1}), json!(["o-1"]), 4);
+        assert_eq!(entries(&gate, "call_refused").len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D-266: a refusal naming a released call is always logged on its own,
+    /// past the cap too, since only its entry takes the call out of the
+    /// check service's index and a report (D-265). It counts in the total.
+    #[test]
+    fn a_refusal_naming_a_released_call_is_logged_past_the_cap() {
+        let (gate, root, proxy) = capped("cap-released", 1, 60_000);
+        refuse(&proxy, 2);
+        log_refused(
+            &proxy.state,
+            Some("tools"),
+            Some(Class::Final),
+            Refused::LatchedAfterRelease,
+            Some("o-1"),
+            403,
+            Some("c-1"),
+        );
+        let refused = entries(&gate, "call_refused");
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        assert_eq!(refused[1]["call_id"], "c-1", "{}", refused[1]);
+        assert_eq!(refused[1]["reason"], "latched_after_release");
+        proxy.flush_refusals();
+        let summaries = entries(&gate, "calls_refused");
+        assert_eq!(summaries.len(), 1, "{summaries:?}");
+        assert_summary(&summaries[0], 1, json!({"held": 1}), json!(["o-1"]), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D-266: a refusal whose own entry cannot be written is counted in the
+    /// next summary, so that the total stays exact.
+    #[test]
+    fn a_refusal_whose_entry_cannot_be_written_is_counted_in_the_next_summary() {
+        let (gate, root, proxy) = capped("cap-unwritten", 10, 60_000);
+        let log = gate.paths.audit();
+        let _ = std::fs::remove_file(&log);
+        std::fs::create_dir(&log).unwrap();
+        refuse(&proxy, 1);
+        std::fs::remove_dir(&log).unwrap();
+        refuse(&proxy, 1);
+        assert_eq!(entries(&gate, "call_refused").len(), 1);
+        proxy.flush_refusals();
+        let summaries = entries(&gate, "calls_refused");
+        assert_eq!(summaries.len(), 1, "{summaries:?}");
+        assert_summary(&summaries[0], 1, json!({"held": 1}), json!(["o-1"]), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D-266: without a cap given, the first 1,000 refusals are each logged.
+    #[test]
+    fn the_default_cap_is_a_thousand_refusals() {
+        let (gate, root) = mcp_gate("cap-default");
+        let (port, _seen, _) = mcp_upstream(Arc::new(|_: &Seen, writer: &mut TcpStream| {
+            json_answer(writer, r#"{"jsonrpc":"2.0","id":7,"result":{}}"#)
+        }));
+        let proxy = mcp_proxy(&gate, port, |_| {});
+        proxy.halt_for(Some("o-1"), "held by order o-1");
+        refuse(&proxy, 1_001);
+        assert_eq!(entries(&gate, "call_refused").len(), 1_000);
+        proxy.flush_refusals();
+        let summaries = entries(&gate, "calls_refused");
+        assert_eq!(summaries.len(), 1, "{summaries:?}");
+        assert_summary(&summaries[0], 1, json!({"held": 1}), json!(["o-1"]), 1_001);
         let _ = std::fs::remove_dir_all(root);
     }
 }
