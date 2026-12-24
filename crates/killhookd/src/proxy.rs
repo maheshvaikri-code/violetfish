@@ -1104,6 +1104,35 @@ struct State {
     /// shuts it down: a released call's connection to the server is kept
     /// until the server's answer ends or `--mcp-drain` runs out (D-196).
     mcp_agent: ureq::Agent,
+    /// The refusals logged and counted so far (D-266). Held while an
+    /// entry is written, so that each summary's total counts every
+    /// refusal logged before it.
+    refusals: Mutex<Refusals>,
+}
+
+/// How many refusals a run's gate logs one by one (D-266).
+const REFUSAL_CAP: u64 = 1_000;
+
+/// How often the refusals past the cap are summed, in milliseconds (D-266).
+const REFUSAL_SUMMARY_MS: u64 = 10_000;
+
+/// A run's refusals, for D-266: the first ones are each logged as
+/// `call_refused`; the rest are counted, and summed in a `calls_refused`
+/// entry every interval and at the run's end.
+#[derive(Default)]
+struct Refusals {
+    /// The `call_refused` entries written under the cap. One naming a call
+    /// is written past the cap too, and is not counted here.
+    logged: u64,
+    /// Every refusal of the run so far, logged or counted.
+    total: u64,
+    /// The refusals not logged on their own since the last summary: past
+    /// the cap, or their entry could not be written.
+    count: u64,
+    /// `count`, by reason.
+    reasons: std::collections::BTreeMap<&'static str, u64>,
+    /// The orders those refusals named.
+    orders: std::collections::BTreeSet<String>,
 }
 
 /// An HTTP client that passes requests on as the agent wrote them: no
@@ -1142,7 +1171,25 @@ impl Proxy {
             trips: Mutex::new(sender),
             agent: Mutex::new(new_agent()),
             mcp_agent: new_agent(),
+            refusals: Mutex::new(Refusals::default()),
         });
+        if log_target(&state).is_some() {
+            let every = Duration::from_millis(
+                state
+                    .config
+                    .refusal_summary_ms
+                    .unwrap_or(REFUSAL_SUMMARY_MS)
+                    .max(1),
+            );
+            let for_summaries = Arc::downgrade(&state);
+            thread::spawn(move || loop {
+                thread::sleep(every);
+                match for_summaries.upgrade() {
+                    Some(state) => summarize_refusals(&state),
+                    None => return,
+                }
+            });
+        }
         let for_listener = Arc::clone(&state);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -1238,7 +1285,9 @@ impl Proxy {
 
     /// Logs, as one `calls_refused` entry, the refusals past the cap not yet
     /// summed: at the run's end, before `run_ended` (D-266).
-    pub fn flush_refusals(&self) {}
+    pub fn flush_refusals(&self) {
+        summarize_refusals(&self.state);
+    }
 
     /// Lets calls through again after a reset. The counters stay, so a run
     /// held for its budget is held again on its next call. A throttle in
@@ -1711,12 +1760,14 @@ fn log_refused(
     status: u16,
     call_id: Option<&str>,
 ) {
-    let (paths, name) = match (&state.config.log, &state.config.gate) {
-        (Some(log), _) => (&log.paths, log.name.as_str()),
-        (None, Some(gate)) => (&gate.paths, gate.name.as_str()),
-        (None, None) => return,
+    let Some((paths, name)) = log_target(state) else {
+        return;
     };
-    let mut entry = json!({
+    let mut refusals = state.refusals.lock().unwrap();
+    refusals.total += 1;
+    let cap = state.config.refusal_cap.unwrap_or(REFUSAL_CAP);
+    if call_id.is_some() || refusals.logged < cap {
+        let mut entry = json!({
         "type": "call_refused",
         "name": name,
         "route": route,
@@ -1725,11 +1776,58 @@ fn log_refused(
         "order": order,
         "status": status,
         "at": crate::util::now_rfc3339(),
-    });
-    if let Some(call_id) = call_id {
-        entry["call_id"] = json!(call_id);
+        });
+        if let Some(call_id) = call_id {
+            entry["call_id"] = json!(call_id);
+        }
+        if crate::audit::append(paths, &entry).is_ok() {
+            if call_id.is_none() {
+                refusals.logged += 1;
+            }
+            return;
+        }
     }
-    let _ = crate::audit::append(paths, &entry);
+    refusals.count += 1;
+    *refusals.reasons.entry(reason.as_str()).or_insert(0) += 1;
+    if let Some(order) = order {
+        refusals.orders.insert(order.to_string());
+    }
+}
+
+/// Where the gate logs: the run's log, or the gate's own (D-263).
+fn log_target(state: &State) -> Option<(&Paths, &str)> {
+    match (&state.config.log, &state.config.gate) {
+        (Some(log), _) => Some((&log.paths, log.name.as_str())),
+        (None, Some(gate)) => Some((&gate.paths, gate.name.as_str())),
+        (None, None) => None,
+    }
+}
+
+/// Writes one `calls_refused` entry for the refusals not logged on their
+/// own since the last, if there are any (D-266). If it cannot be written,
+/// they stay counted for the next.
+fn summarize_refusals(state: &State) {
+    let Some((paths, name)) = log_target(state) else {
+        return;
+    };
+    let mut refusals = state.refusals.lock().unwrap();
+    if refusals.count == 0 {
+        return;
+    }
+    let entry = json!({
+        "type": "calls_refused",
+        "name": name,
+        "count": refusals.count,
+        "reasons": refusals.reasons,
+        "orders": refusals.orders,
+        "total": refusals.total,
+        "at": crate::util::now_rfc3339(),
+    });
+    if crate::audit::append(paths, &entry).is_ok() {
+        refusals.count = 0;
+        refusals.reasons.clear();
+        refusals.orders.clear();
+    }
 }
 
 const HOP_BY_HOP: [&str; 9] = [
