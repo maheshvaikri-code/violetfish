@@ -141,6 +141,8 @@ vf killhook status [<name or prefix>] [--json]
 
 Lists runs with name, state (`halting until <deadline>` during a halt), containment, start time, and model calls, tokens and budget when the proxy is on, with each run's child agents beneath it. With a name or prefix, lists only what is beneath it.
 
+Each latch is listed as `latched: <name>  <state>  order <id>  reason: <text>`, and with `--json` in `latches`. A latch is a claim; its order's final report, a report with result `killed` or `severed`, is the proof. A `killed` or `severed` latch whose order has no final report in the audit log shows as its own state, `killed, no report` or `severed, no report`, with a line `the latch says <state>, and no final report of order <id> is in the audit log: the latch claims the stop, and nothing proves it`; with `--json` its entry has `"reported": false`, and `state` keeps its value (D-267). For a moment it is how any stop looks, since the latch is written first; it stays so only when whatever was to write the report is gone, as when the machine itself was lost. A latch whose order is not in the audit log at all is shown with `"order_logged": false` (D-258, D-259).
+
 A throttled run shows state `throttled` and a line `throttled: <n> calls a minute (order <id>), <k> calls waiting, at most <q>`; with `--json`, the run's `model.throttle` is `{"rate_per_minute", "order", "waiting", "queue"}`, `null` when no throttle is in force. Each throttle order that a run starting beneath its target would still be applied is listed as `throttle: <target>  order <id>  new runs beneath it start throttled until <expires_at>`, and with `--json` in a top-level `throttles` array beside `latches`: `{"target", "order", "reason", "issued_at", "expires_at"}`.
 
 ## throttle
