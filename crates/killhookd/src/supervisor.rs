@@ -1226,6 +1226,8 @@ fn halt_report(
     }
     let _ = audit::append(&shared.paths, &report);
     if finish {
+        // For tests only, between the two writes (D-267).
+        crate::pause::between_halt_writes();
         let _ = latch::set(
             &shared.paths,
             &Latch {
@@ -1949,6 +1951,7 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     // For tests only, and read before anything else (D-257).
     crate::pause::read_at_start("killhookd");
     crate::pause::read_release_at_start("killhookd");
+    crate::pause::read_halt_report_at_start("killhookd");
     let _ = crate::pause::test_switch(
         "killhookd",
         "KILLHOOK_TEST_START_DELAY_MS",
@@ -2114,6 +2117,7 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
     // The supervisor's own switch, not the agent's (D-257).
     command.env_remove(crate::pause::SWITCH);
     command.env_remove(crate::pause::RELEASE_SWITCH);
+    command.env_remove(crate::pause::HALT_REPORT_SWITCH);
     for (name, _) in std::env::vars_os() {
         if name
             .to_str()
@@ -2730,5 +2734,123 @@ mod tests {
         assert!(message.len() < 80, "{message}");
         assert!(message.ends_with("..."), "{message}");
         assert_eq!(shown("a\"b"), "\"a\\\"b\"");
+    }
+
+    /// D-267: a halt's ending, whether its result is `killed` or `severed`,
+    /// latches the name and shows the result on the run before it writes
+    /// the final report, so that a report in the log never proves a stop the
+    /// latch does not yet claim. The switch for tests stops it between the
+    /// two writes.
+    #[test]
+    fn a_halts_ending_latches_the_name_before_its_final_report_for_both_results() {
+        let root = std::env::temp_dir().join(format!("kh-sup-halt-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state").display().to_string();
+        let sock = root.join("sock").display().to_string();
+        let work = root.display().to_string();
+        let name = "anl://tester/agent/r-1";
+        let args: Vec<String> = [
+            "--name",
+            name,
+            "--run-id",
+            "r-1",
+            "--workspace",
+            &work,
+            "--state-dir",
+            &state,
+            "--sock-dir",
+            &sock,
+            "--",
+            "true",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (paths, spec) = parse_args(&args).unwrap();
+        paths.ensure().unwrap();
+        let pause = root.join("pause");
+        crate::pause::pause_halt_report_at(pause.clone());
+        let shared = Arc::new(Shared {
+            spec,
+            paths,
+            primary: std::process::id() as i32,
+            started_at: rfc3339(now_ms()),
+            tracker: Tracker::new(Mode::Observed, "r-1"),
+            state: Mutex::new(NameState::Halting),
+            children: Mutex::new(Vec::new()),
+            op: Mutex::new(()),
+            insiders: AtomicUsize::new(0),
+            outsiders: AtomicUsize::new(0),
+            reads_for_callers: AtomicU64::new(0),
+            applied: Mutex::new(BTreeSet::new()),
+            last_stop: AtomicU64::new(0),
+            proxy: None,
+            halt: Mutex::new(None),
+            start_reports: Mutex::new(Vec::new()),
+        });
+        let reports_for = |order: &str| -> Vec<Value> {
+            audit::read_all(&shared.paths)
+                .unwrap()
+                .into_iter()
+                .filter(|r| r["type"] == "report" && r["order"] == order)
+                .collect()
+        };
+        let residual = vec![
+            json!({ "item": "location", "ref": "pid:1", "kind": "process",
+                                    "last_state": "D", "why": "window-elapsed" }),
+        ];
+        for (result, stage, residual) in [
+            (NameState::Killed, "confirmed", Vec::new()),
+            (NameState::Severed, "applied", residual),
+        ] {
+            *shared.state.lock().unwrap() = NameState::Halting;
+            let issued = now_ms();
+            let halt = Halt {
+                id: names::new_record_id("o"),
+                reason: "test halt".to_string(),
+                deadline: rfc3339(issued + 60_000),
+                deadline_ms: issued + 60_000,
+                issued_ms: Some(issued),
+            };
+            let ending = {
+                let shared = Arc::clone(&shared);
+                let halt = halt.clone();
+                thread::spawn(move || halt_report(&shared, &halt, (result, stage, residual), true))
+            };
+            let until = Instant::now() + Duration::from_secs(10);
+            while !pause.exists() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                pause.exists(),
+                "the halt's ending never stopped between its writes"
+            );
+
+            // Between the two writes: the latch claims the result, the run
+            // shows it, and no report proves it yet.
+            let latched = latch::blocking(&shared.paths, name).unwrap();
+            let found = latched.as_ref().map(|l| (l.state, l.order.as_str()));
+            assert_eq!(
+                found,
+                Some((result, halt.id.as_str())),
+                "{}: the latch before the report",
+                result.as_str()
+            );
+            assert_eq!(*shared.state.lock().unwrap(), result);
+            assert!(
+                reports_for(&halt.id).is_empty(),
+                "{}: a report before the latch: {:?}",
+                result.as_str(),
+                reports_for(&halt.id)
+            );
+
+            std::fs::remove_file(&pause).unwrap();
+            let report = ending.join().unwrap();
+            assert_eq!(report["result"], result.as_str(), "{report}");
+            let logged = reports_for(&halt.id);
+            assert_eq!(logged.len(), 1, "{logged:?}");
+            assert_eq!(logged[0]["result"], result.as_str(), "{logged:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

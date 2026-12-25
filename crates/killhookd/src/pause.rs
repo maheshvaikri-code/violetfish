@@ -9,6 +9,11 @@
 //! call's release, so that a test can latch the run in between. Only a
 //! run's supervisor reads it.
 //!
+//! A third, `KILLHOOK_TEST_PAUSE_BEFORE_HALT_REPORT` (D-267), stops a
+//! halt's ending between its latch and its final report, so that a test can
+//! look at both in between, or lose the supervisor there. Only a run's
+//! supervisor reads it.
+//!
 //! Debug builds only, as every switch for tests is: a release build ignores
 //! it, and says so. Either way a warning is printed whenever it is set
 //! (`test_switch`).
@@ -21,12 +26,15 @@ use std::time::{Duration, Instant};
 pub const SWITCH: &str = "KILLHOOK_TEST_PAUSE_BETWEEN_WRITES";
 /// The gate's switch (D-265).
 pub const RELEASE_SWITCH: &str = "KILLHOOK_TEST_PAUSE_BEFORE_RELEASE";
+/// The halt's ending's switch (D-267).
+pub const HALT_REPORT_SWITCH: &str = "KILLHOOK_TEST_PAUSE_BEFORE_HALT_REPORT";
 /// How long a stop lasts at most, so that a test that fails cannot leave an
 /// order unfinished for good.
 const LONGEST: Duration = Duration::from_secs(60);
 
 static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
 static RELEASE_FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+static HALT_REPORT_FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// The owner's rule for every switch for tests (23 December 2026): when
 /// `name` is set, `who` warns that it is, saying what it does here, or, in a
@@ -70,6 +78,26 @@ pub fn read_release_at_start(who: &str) {
     });
 }
 
+/// Reads the halt's ending's switch from this process's environment, once
+/// (D-267).
+pub fn read_halt_report_at_start(who: &str) {
+    HALT_REPORT_FILE.get_or_init(|| {
+        test_switch(
+            who,
+            HALT_REPORT_SWITCH,
+            "a halt's ending stops between its two writes, its latch and its final report, until the file it names is removed (D-267)",
+        )
+        .map(PathBuf::from)
+    });
+}
+
+/// For this crate's unit tests: the halt's ending stops at `file`, as the
+/// switch would make it. The first call in the process decides.
+#[cfg(test)]
+pub(crate) fn pause_halt_report_at(file: PathBuf) {
+    let _ = HALT_REPORT_FILE.set(Some(file));
+}
+
 /// With the switch read and set: creates its file, then waits until the
 /// file is removed, for at most a minute. Otherwise returns at once.
 pub fn between_writes() {
@@ -82,6 +110,17 @@ pub fn between_writes() {
 pub fn before_release() {
     if let Some(Some(file)) = RELEASE_FILE.get() {
         stop(file, b"paused before the release is logged\n");
+    }
+}
+
+/// With the halt's ending's switch read and set: stops as `between_writes`
+/// does (D-267).
+pub fn between_halt_writes() {
+    if let Some(Some(file)) = HALT_REPORT_FILE.get() {
+        stop(
+            file,
+            b"paused between a halt's latch and its final report\n",
+        );
     }
 }
 
