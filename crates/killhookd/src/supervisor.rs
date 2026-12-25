@@ -2284,6 +2284,11 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
             halt_report(&shared, &halt, outcome, true);
         }
     }
+    // The refusals past the cap not yet summed, before the run's end
+    // (D-266).
+    if let Some(proxy) = &shared.proxy {
+        proxy.flush_refusals();
+    }
     let final_state = *shared.state.lock().unwrap();
     let _ = audit::append(
         &shared.paths,

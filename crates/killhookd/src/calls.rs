@@ -680,4 +680,27 @@ mod tests {
         assert_eq!(report_calls(&paths, "anl://a/b/r-1", None), None);
         fs::remove_dir_all(&paths.state).unwrap();
     }
+
+    /// D-266: a summary of the refusals past the cap names no call, so it
+    /// takes none out of the index, its listing or a report's calls.
+    #[test]
+    fn a_summary_of_refusals_changes_no_call() {
+        let paths = temp_paths("refused-summary");
+        for entry in [
+            released("c-1", "anl://a/b/r-1", "final"),
+            json!({ "type": "calls_refused", "name": "anl://a/b/r-1", "count": 4,
+                    "reasons": { "held": 4 }, "orders": ["o-2"], "total": 1004,
+                    "at": "2026-12-24T10:00:00.000Z" }),
+        ] {
+            audit::append(&paths, &entry).unwrap();
+        }
+        let index = Index::build(&paths).unwrap();
+        assert!(index.call("c-1").is_some());
+        let reported = report_calls(&paths, "anl://a/b/r-1", None).unwrap();
+        assert_eq!(
+            reported,
+            json!([{ "call_id": "c-1", "class": "final", "outcome": "unknown" }])
+        );
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
 }

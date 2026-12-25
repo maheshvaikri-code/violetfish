@@ -225,6 +225,13 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | RF5 | Observed runs, calls sent to the run's proxy by the test: past a call budget, while the rule's hold is in force, under an operator's hold; past the loop limit; an unpriced model under a dollar budget (`m3.rs`) | `call_refused` with `budget`, then `held` naming the rule's hold, then `held` naming the operator's; `loop`; `unpriced`; no part of the request |
 | RF6 | An observed run held, reset, throttled, halted in the background, then killed; a rule's hold (`m3.rs`) | One `order_applied` for each, naming the order, the run and the level, with D-261's time, after the order and before its report |
 | RF7 | `KILLHOOK_TEST_PAUSE_BEFORE_RELEASE` set for an observed run, and for a contained run with `--env` (`m3.rs`) | The supervisor warns; the contained agent's environment does not hold it |
+| RC1 | A held gate with a cap of 3: five refusals, a summary, another with nothing to sum; then a refusal under a latch and one under another hold, and a summary (`proxy.rs`, D-266) | Three `call_refused`; one `calls_refused` with count 2, `held`, `o-1`, total 5; none for nothing; then count 2, one `held` and one `latched`, `o-2` and `o-9`, total 7; nothing from the requests |
+| RC2 | A cap of 1 and summaries every 300 ms: three refusals, a second without any, then one more (`proxy.rs`) | A summary of 2, total 3, within 5 seconds; none in the quiet second; then a summary of 1, total 4 |
+| RC3 | A cap of 1: two refusals, then one naming a released call (`proxy.rs`) | The released call's refusal is logged on its own with its `call_id`; the summary counts 1, total 3 |
+| RC4 | The audit log replaced by a directory for one refusal, then restored for another (`proxy.rs`) | Both answered 403; one `call_refused`; the summary counts the unwritten one, total 2 |
+| RC5 | The default cap: 1,001 refusals (`proxy.rs`) | 1,000 `call_refused`; a summary of 1, total 1,001 |
+| RC6 | A log holding a release and a summary (`calls.rs`) | The call stays indexed and in the report |
+| RC7 | An observed run held by `vf`, 1,003 calls sent to its proxy, then 2 more and a kill (`m3.rs`) | 1,000 `call_refused`; a summary on the 10-second timer of 3, `held`, the hold's order, total 1,003; at the end the summaries count 5, the last before `run_ended`, total 1,005 |
 
 ## Incident-replay suite (T1)
 
