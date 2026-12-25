@@ -78,6 +78,20 @@ fn port_0_is_refused_because_the_system_takes_it_from_the_range() {
     }
 }
 
+/// A listener this test holds, on a loopback port below the ephemeral
+/// range. `free_port` tries a port with a bind and lets it go, and another
+/// test running in parallel in this process can hold that port for a
+/// moment before this test binds it again (issue #112), so a port that
+/// cannot be bound is given up and another is drawn.
+fn hold_port_below_range() -> TcpListener {
+    for _ in 0..100 {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", free_port())) {
+            return listener;
+        }
+    }
+    panic!("no port below the ephemeral range could be held");
+}
+
 #[test]
 fn an_also_listen_address_in_the_range_is_refused_before_anything_listens() {
     let decoy = Decoy::new();
@@ -85,7 +99,7 @@ fn an_also_listen_address_in_the_range_is_refused_before_anything_listens() {
     // The test holds the `--listen` port itself. A receiver that bound its
     // addresses before checking them would fail there, with "cannot listen
     // on", instead of refusing the `--also-listen` address.
-    let held = TcpListener::bind(("127.0.0.1", free_port())).unwrap();
+    let held = hold_port_below_range();
     let listen = held.local_addr().unwrap().to_string();
     for also in [
         format!("127.0.0.1:{}", port_in_range()),
