@@ -1195,6 +1195,14 @@ fn escalate_halt(shared: &Shared, halt: Halt) -> Value {
 /// The final report of a halt (D-175). With `finish`, the run's name is
 /// latched with the result, by the halt's order, and the run shows it; a
 /// kill that overtook the halt has done that already.
+///
+/// The latch comes first, then the report (D-267), as for a hold or a kill
+/// (D-257): a report in the log never proves a stop that the latch does not
+/// claim yet. A supervisor lost in between leaves the latch without its
+/// report: the anchor (D-59), or under systemd the service's stop command
+/// (D-60), then latches the name severed by an order of its own and reports
+/// that; with neither, `vf killhook status` shows the latch as claimed and
+/// not reported.
 fn halt_report(
     shared: &Shared,
     halt: &Halt,
@@ -1202,6 +1210,25 @@ fn halt_report(
     finish: bool,
 ) -> Value {
     let run_name = shared.spec.name.as_str();
+    if finish {
+        let _ = latch::set(
+            &shared.paths,
+            &Latch {
+                name: run_name.to_string(),
+                state: result,
+                order: halt.id.clone(),
+                reason: halt.reason.clone(),
+                at: now_rfc3339(),
+            },
+        );
+        *shared.state.lock().unwrap() = result;
+        for child in shared.children.lock().unwrap().iter_mut() {
+            if child.state != NameState::Killed {
+                child.state = result;
+            }
+        }
+        write_run_record(shared);
+    }
     let mut report = json!({
         "type": "report",
         "v": PROTOCOL_VERSION,
@@ -1224,28 +1251,11 @@ fn halt_report(
         report["calls"] = calls;
         report["reported_at"] = json!(now_rfc3339());
     }
-    let _ = audit::append(&shared.paths, &report);
     if finish {
         // For tests only, between the two writes (D-267).
         crate::pause::between_halt_writes();
-        let _ = latch::set(
-            &shared.paths,
-            &Latch {
-                name: run_name.to_string(),
-                state: result,
-                order: halt.id.clone(),
-                reason: halt.reason.clone(),
-                at: now_rfc3339(),
-            },
-        );
-        *shared.state.lock().unwrap() = result;
-        for child in shared.children.lock().unwrap().iter_mut() {
-            if child.state != NameState::Killed {
-                child.state = result;
-            }
-        }
-        write_run_record(shared);
     }
+    let _ = audit::append(&shared.paths, &report);
     report
 }
 

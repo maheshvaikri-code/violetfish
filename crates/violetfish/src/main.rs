@@ -2116,12 +2116,19 @@ fn status(args: &[String]) -> Result<u8, Failure> {
             .flatten()
     };
     // A latch whose order never reached the audit log (D-258, D-259).
-    let logged = if latches.is_empty() {
-        std::collections::HashSet::new()
+    let (logged, ended) = if latches.is_empty() {
+        Default::default()
     } else {
-        logged_orders(&paths)?
+        logged_and_ended(&paths)?
     };
     let unlogged = |l: &Latch| l.order != "unknown" && !logged.contains(&l.order);
+    // A killed or severed latch is a claim, and its order's final report
+    // the proof: one with no such report shows as its own state (D-267).
+    let unreported = |l: &Latch| {
+        matches!(l.state, NameState::Killed | NameState::Severed)
+            && l.order != "unknown"
+            && !ended.contains(&l.order)
+    };
 
     if as_json {
         let latches: Vec<Value> = latches
@@ -2134,6 +2141,9 @@ fn status(args: &[String]) -> Result<u8, Failure> {
                 }
                 if unlogged(l) {
                     entry["order_logged"] = json!(false);
+                }
+                if unreported(l) {
+                    entry["reported"] = json!(false);
                 }
                 entry
             })
@@ -2207,12 +2217,20 @@ fn status(args: &[String]) -> Result<u8, Failure> {
                 format!("halting until {deadline}")
             }
             Some(deadline) => format!("halting until {deadline}, passed: killed"),
+            None if unreported(latch) => format!("{}, no report", latch.state.as_str()),
             None => latch.state.as_str().to_string(),
         };
         println!(
             "latched: {}  {state}  order {}  reason: {}",
             latch.name, latch.order, latch.reason
         );
+        if unreported(latch) {
+            println!(
+                "  the latch says {}, and no final report of order {} is in the audit log: the latch claims the stop, and nothing proves it",
+                latch.state.as_str(),
+                latch.order
+            );
+        }
         if unlogged(latch) {
             let missing = format!(
                 "{} is latched as {} by order {}, which is not in the audit log",
@@ -2242,11 +2260,34 @@ fn status(args: &[String]) -> Result<u8, Failure> {
 
 /// The ids of the orders in the audit log.
 fn logged_orders(paths: &Paths) -> Result<std::collections::HashSet<String>, Failure> {
-    Ok(audit::read_all(paths)?
-        .into_iter()
-        .filter(|record| record["type"] == "order")
-        .filter_map(|record| record["id"].as_str().map(str::to_string))
-        .collect())
+    Ok(logged_and_ended(paths)?.0)
+}
+
+/// Order ids, as `logged_and_ended` gives them.
+type OrderIds = std::collections::HashSet<String>;
+
+/// The ids of the orders in the audit log, and of the orders a final
+/// report in it ends: one whose result is `killed` or `severed` (D-267).
+/// A halt's `halting` report, written when it is accepted, ends nothing.
+fn logged_and_ended(paths: &Paths) -> Result<(OrderIds, OrderIds), Failure> {
+    let mut logged = OrderIds::new();
+    let mut ended = OrderIds::new();
+    for record in audit::read_all(paths)? {
+        match record["type"].as_str() {
+            Some("order") => {
+                if let Some(id) = record["id"].as_str() {
+                    logged.insert(id.to_string());
+                }
+            }
+            Some("report") if record["result"] == "killed" || record["result"] == "severed" => {
+                if let Some(id) = record["order"].as_str() {
+                    ended.insert(id.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((logged, ended))
 }
 
 /// The levels of order that can have left a latch in each state (D-259):
