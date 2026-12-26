@@ -108,6 +108,10 @@ Not on `main`: `KILLHOOK_TEST_ENV_UNREADABLE` (D-245), on the branch `macos-inco
 
 Until the audit log holds a halt's order, the check service, `status` and `reset` read the halt's deadline from the signed order its `halting` latch carries (D-268). Before the deadline a released call gets go, so a later deadline in a latch would let calls go longer. Only a halt order whose signature verifies under a key enrolled for the `stop` role, with the latch's own id and name, gives a deadline; a changed payload, an unenrolled key, another order, or a rule's unsigned record gives none, and the halt counts as past its deadline, which aborts. Whoever can write the latch file without the operator key can remove the latch, which already lets every call go, but cannot lengthen a halt. The window is short in normal use, between two writes of one command, and lasts until the deadline only when the log cannot take the order.
 
+## What vouches for a latch shown with the reset that left it
+
+`vf killhook status` shows a latch with a reset its runs accepted that did not remove it (D-269), read from the audit log: the reset's record and a supervisor's `resumed` entry naming it. The `resumed` entry is not signed. A forged one, or a changed time, can add that line to a latch's status or take it away, and nothing else: the line changes no state, removes no latch, releases no call and is not read by the gate or the check service. Only another reset, signed and asked of each supervisor (D-95), removes the latch. Whoever can write the audit log can already write anything `status` reads from it.
+
 ## Assumptions
 
 - The backend's isolation holds.
