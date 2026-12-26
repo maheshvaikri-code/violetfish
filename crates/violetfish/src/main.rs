@@ -1338,7 +1338,7 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
     // Signed, latched, then logged (D-258): from the moment the order is
     // in the audit log, the latch already says what it does, so the gate
     // and the check service, which read the latch, never act as if it had
-    // not been issued. A halt stays the other way round (D-177).
+    // not been issued. A halt is written in the same order (D-268).
     let jws = identity.sign(&record);
     // The latch carries the order, so that it can be repaired if the log
     // does not take it (D-259).
@@ -1498,13 +1498,22 @@ fn halts_index(paths: &Paths, latches: &[Latch]) -> Result<Index, Failure> {
     }
 }
 
+/// A halt's deadline: from its order in the log, or, until the log holds
+/// it, from the signed order its latch carries (D-268).
+fn halt_deadline(paths: &Paths, index: &Index, latch: &Latch) -> Option<u64> {
+    (latch.state == NameState::Halting)
+        .then(|| {
+            index
+                .halt_deadline(&latch.order)
+                .or_else(|| latch::carried_halt_deadline(paths, latch))
+        })
+        .flatten()
+}
+
 /// Whether `latch` is a halt whose deadline has not passed. A halt whose
-/// order is not in the log counts as passed (D-177).
-fn halt_in_force(index: &Index, latch: &Latch, now: u64) -> bool {
-    latch.state == NameState::Halting
-        && index
-            .halt_deadline(&latch.order)
-            .is_some_and(|deadline| now < deadline)
+/// deadline cannot be found counts as passed (D-177).
+fn halt_in_force(paths: &Paths, index: &Index, latch: &Latch, now: u64) -> bool {
+    halt_deadline(paths, index, latch).is_some_and(|deadline| now < deadline)
 }
 
 /// A latch's state as it stands: a halt past its deadline reads as killed
@@ -1514,7 +1523,7 @@ fn effective_state(paths: &Paths, latch: &Latch, now: u64) -> Result<NameState, 
         return Ok(latch.state);
     }
     let index = halts_index(paths, std::slice::from_ref(latch))?;
-    Ok(if halt_in_force(&index, latch, now) {
+    Ok(if halt_in_force(paths, &index, latch, now) {
         NameState::Halting
     } else {
         NameState::Killed
@@ -1665,7 +1674,11 @@ fn halt(args: &[String]) -> Result<u8, Failure> {
     // Never earlier than the deadline, which would leave the escalation
     // open (D-172).
     record["expires_at"] = json!(rfc3339(deadline_ms.max(issued_ms + ORDER_LIFETIME_MS)));
-    let jws = sign_and_log(&paths, &identity, &record)?;
+    // Signed, latched, then logged, as a hold or a kill (D-258, D-268): from
+    // the moment the order is in the audit log, nothing new begins beneath
+    // the target. The latch carries the signed order, from which the check
+    // service and `status` read the deadline until the log holds it.
+    let jws = identity.sign(&record);
     latch::set_carrying(
         &paths,
         &Latch {
@@ -1677,6 +1690,12 @@ fn halt(args: &[String]) -> Result<u8, Failure> {
         },
         &latch::Carried::Signed(jws.clone()),
     )?;
+    killhookd::pause::between_writes();
+    log_signed(&paths, &identity, &record, &jws).map_err(|e| {
+        failed(format!(
+            "{target} is halting, but the order {id} could not be written to the audit log ({e}), so it was not sent to any run. The latch stays and carries the order: nothing new starts beneath {target} and the gate releases no new call; the check service answers go to calls released before it until {deadline}, and abort after it, when the name reads as killed. `vf killhook repair {target}` writes the order to the log from the latch"
+        ))
+    })?;
 
     let request = json!({ "op": "order", "jws": jws });
     let mut status = 0;
@@ -1977,7 +1996,7 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
         let index = halts_index(&paths, &covered)?;
         covered
             .into_iter()
-            .partition(|l| halt_in_force(&index, l, now))
+            .partition(|l| halt_in_force(&paths, &index, l, now))
     };
     // A reset removes latched states only, and `halting` is not one
     // (Section 9, D-176): the halt goes on until it ends.
@@ -2108,13 +2127,10 @@ fn status(args: &[String]) -> Result<u8, Failure> {
         .into_iter()
         .filter(|t| in_scope(&t.target))
         .collect();
-    // A halt's deadline is read from its order in the audit log (D-176).
+    // A halt's deadline is read from its order in the audit log (D-176),
+    // or from its latch until the log holds the order (D-268).
     let index = halts_index(&paths, &latches)?;
-    let deadline = |l: &Latch| {
-        (l.state == NameState::Halting)
-            .then(|| index.halt_deadline(&l.order).map(rfc3339))
-            .flatten()
-    };
+    let deadline = |l: &Latch| halt_deadline(&paths, &index, l).map(rfc3339);
     // A latch whose order never reached the audit log (D-258, D-259).
     let (logged, ended) = if latches.is_empty() {
         Default::default()
@@ -2213,7 +2229,7 @@ fn status(args: &[String]) -> Result<u8, Failure> {
     }
     for latch in &latches {
         let state = match deadline(latch) {
-            Some(deadline) if halt_in_force(&index, latch, now_ms()) => {
+            Some(deadline) if halt_in_force(&paths, &index, latch, now_ms()) => {
                 format!("halting until {deadline}")
             }
             Some(deadline) => format!("halting until {deadline}, passed: killed"),

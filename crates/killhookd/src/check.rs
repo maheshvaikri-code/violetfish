@@ -252,10 +252,16 @@ impl Service {
         let now = now_ms();
         // How far the index had read when it decided (D-261).
         let read_to = index.read_to();
-        // A halt's deadline, by its order id: unknown counts as passed,
-        // which `vf` never leaves, since it logs a halt's order before its
-        // latch (D-177). Holds and kills are latched first (D-258).
-        let halt_running = |order: &str| index.halt_deadline(order).is_some_and(|d| now < d);
+        // A halt's deadline, from its order in the log, or, until the log
+        // holds it, from the signed order its latch carries, since a halt
+        // is latched first, as holds and kills are (D-258, D-268). Unknown
+        // counts as passed (D-177).
+        let halt_running = |l: &latch::Latch| {
+            index
+                .halt_deadline(&l.order)
+                .or_else(|| latch::carried_halt_deadline(&self.paths, l))
+                .is_some_and(|d| now < d)
+        };
         // Each kind of order that can decide a verdict, as the ids of the
         // orders of that kind that apply (D-261). Killed: by a kill, by a
         // halt past its deadline whether or not anyone escalated, or by a
@@ -268,7 +274,7 @@ impl Service {
                 covers(&l.name, &release.name)
                     && match l.state {
                         NameState::Killed | NameState::Severed | NameState::Halting => {
-                            !halt_running(&l.order)
+                            !halt_running(l)
                         }
                         _ => false,
                     }

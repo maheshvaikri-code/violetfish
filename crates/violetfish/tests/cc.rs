@@ -2502,6 +2502,46 @@ mod late_release {
         refused_after_release(&env, &service, &name, order["id"].as_str().unwrap());
         env.end_runs();
     }
+
+    /// #106, the gate's side: a call whose release comes between a halt's
+    /// two writes is refused by the gate's second reading of the latches
+    /// (D-265), as for a hold or a kill, since a halt is latched first now
+    /// (D-268). The halt is stopped between its writes while the gate is
+    /// stopped before the release entry; the gate goes on first.
+    #[test]
+    fn a_call_whose_release_comes_between_a_halts_two_writes_is_refused() {
+        let env = Env::new("halt-gap-release");
+        let service = env.check_service();
+        let receiver = Receiver::start();
+        let (name, pause) = stopped_before_release(&env, "halt-gap", &receiver);
+        let halt = env.paused(&["halt", &name, "--reason", "test", "--deadline", "30s"]);
+        fs::remove_file(&pause).unwrap();
+        wait_until("the agent's call", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        assert_eq!(
+            env.agent_log(),
+            ["403"],
+            "the call released between the halt's two writes"
+        );
+        assert!(receiver.seen().is_empty(), "{:?}", receiver.seen());
+
+        // The halt goes on, and is delivered; the kill below ends it.
+        fs::remove_file(&halt.file).unwrap();
+        let order = wait_until("the halt order", || {
+            env.entries("order")
+                .into_iter()
+                .find(|o| o["level"] == "halt" && o["target"] == name.as_str())
+        });
+        refused_after_release(&env, &service, &name, order["id"].as_str().unwrap());
+        let output = halt.vf.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        env.end_runs();
+    }
 }
 
 // ---- `calls` in reports (D-120) ----

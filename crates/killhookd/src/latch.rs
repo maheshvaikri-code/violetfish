@@ -4,7 +4,10 @@
 //! beneath it until a reset removes it.
 //!
 //! A halt is kept here too, as a file of state `halting` (D-176). It blocks
-//! the same way, but a reset leaves it until its deadline has passed.
+//! the same way, but a reset leaves it until its deadline has passed. It is
+//! written before the halt's order is logged, and carries the signed order,
+//! so that its deadline can be read from it until the log holds the order
+//! (D-268).
 
 use crate::paths::Paths;
 use killhook_proto::{covers, NameState};
@@ -81,6 +84,30 @@ pub fn carried(paths: &Paths, name: &str) -> Option<Carried> {
         .get("record")
         .filter(|record| record.is_object())
         .map(|record| Carried::Record(record.clone()))
+}
+
+/// The deadline, in milliseconds, of the halt that the `halting` latch on
+/// its name carries (D-268), for a halt whose order the audit log does not
+/// hold: between the halt's two writes, or when the log did not take it.
+/// Only a signed halt order with the latch's own id and name, whose
+/// signature verifies under a key enrolled to stop, gives one. Anything
+/// else gives none, and a halt with no deadline counts as past it (D-177).
+pub fn carried_halt_deadline(paths: &Paths, latch: &Latch) -> Option<u64> {
+    if latch.state != NameState::Halting {
+        return None;
+    }
+    let Some(Carried::Signed(jws)) = carried(paths, &latch.name) else {
+        return None;
+    };
+    let order = crate::sign::verify(paths, &jws, crate::sign::Role::Stop)
+        .ok()?
+        .payload;
+    let fits = order["type"] == "order"
+        && order["level"] == "halt"
+        && order["id"] == latch.order.as_str()
+        && order["target"] == latch.name.as_str();
+    fits.then_some(())?;
+    crate::util::parse_rfc3339(order["deadline"].as_str()?)
 }
 
 fn write(paths: &Paths, latch: &Latch, carried: Option<&Carried>) -> io::Result<()> {
