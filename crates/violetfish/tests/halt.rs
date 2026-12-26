@@ -1130,11 +1130,16 @@ fn h12_a_killed_or_severed_latch_with_no_final_report_shows_as_its_own_state() {
         ("anl://tester/k/r-1", NameState::Killed, "o-unreported-k"),
         ("anl://tester/s/r-1", NameState::Severed, "o-unreported-s"),
     ];
+    // Records as the draft has them, since every test's log is checked
+    // against the upstream schema where it is given (`KILLHOOK_SCHEMA`).
     for (name, state, id) in latched {
-        env.append(&[
-            json!({ "type": "order", "v": "0.1", "id": id, "target": name,
-                             "level": "kill", "reason": "test", "at": rfc3339(now_ms()) }),
-        ]);
+        let now = now_ms();
+        env.append(&[json!({
+            "type": "order", "v": "0.1", "id": id, "target": name, "level": "kill",
+            "reason": "test", "issued_by": { "type": "rule", "id": "test" },
+            "issued_at": rfc3339(now), "expires_at": rfc3339(now + 300_000),
+            "epoch": now, "require": "confirmed",
+        })]);
         env.latch(name, state, id);
     }
     // A latch is a claim, and the report is the proof: with no report the
@@ -1156,12 +1161,16 @@ fn h12_a_killed_or_severed_latch_with_no_final_report_shows_as_its_own_state() {
 
     // A report of the order, of either result, is the proof.
     for (name, state, id) in latched {
-        env.append(&[
-            json!({ "type": "report", "v": "0.1", "id": format!("r-{id}"),
-                             "order": id, "name": name, "items": [], "residual": [],
-                             "result": state.as_str(), "reported_by": "test",
-                             "reported_at": rfc3339(now_ms()) }),
-        ]);
+        let now = rfc3339(now_ms());
+        env.append(&[json!({
+            "type": "report", "v": "0.1", "id": killhookd::names::new_report_id(),
+            "order": id, "name": name,
+            "items": [{ "item": "location", "ref": "pid:1", "kind": "process",
+                        "stage": "confirmed", "at": now, "basis": "direct",
+                        "window_ms": 5000 }],
+            "residual": [], "result": state.as_str(), "reported_by": "test",
+            "reported_at": now,
+        })]);
     }
     let shown = text(&env.killhook(&["status"]));
     for (name, _, _) in latched {
