@@ -1465,3 +1465,89 @@ fn h17_a_halting_latch_whose_carried_order_does_not_verify_counts_as_past_its_de
         prefix.trim_start_matches("anl://").replace('/', "+")
     )));
 }
+
+/// #105, without a run (D-269): `status` shows a latch with the last reset
+/// that covers it, was issued after the latch was written, and that a run
+/// accepted, as its `resumed` entry says. A reset no run accepted, a latch
+/// written after the reset, and a reset that does not cover the latch show
+/// nothing.
+#[test]
+fn u14_status_shows_a_latch_with_a_reset_its_runs_accepted_only_when_the_reset_should_have_removed_it(
+) {
+    let env = Env::new("unfinished-reset");
+    // Records as the draft has them, since every test's log is checked
+    // against the upstream schema where it is given (`KILLHOOK_SCHEMA`).
+    let hold = |name: &str, id: &str| {
+        let now = now_ms();
+        env.append(&[json!({
+            "type": "order", "v": "0.1", "id": id, "target": name, "level": "hold",
+            "reason": "test", "issued_by": { "type": "rule", "id": "test" },
+            "issued_at": rfc3339(now), "expires_at": rfc3339(now + 300_000),
+            "epoch": now, "require": "confirmed",
+        })]);
+        env.latch(name, NameState::Held, id);
+    };
+    let reset = |target: &str, id: &str, resumed: Option<&[&str]>| {
+        sleep(Duration::from_millis(5));
+        let now = now_ms();
+        env.append(&[json!({
+            "type": "reset", "v": "0.1", "id": id, "target": target, "reason": "test",
+            "issued_by": { "type": "operator", "id": "test" },
+            "issued_at": rfc3339(now), "expires_at": rfc3339(now + 300_000), "epoch": now,
+        })]);
+        if let Some(names) = resumed {
+            env.append(&[json!({
+                "type": "resumed", "reset": id, "names": names, "unthrottled": [],
+                "at": rfc3339(now_ms()),
+            })]);
+        }
+        sleep(Duration::from_millis(5));
+    };
+    let (a, b, c, d) = (
+        "anl://tester/a/r-1",
+        "anl://tester/b/r-1",
+        "anl://tester/c/r-1",
+        "anl://tester/d/r-1",
+    );
+    // Accepted, and its run resumed; the latch is older.
+    hold(a, "o-a");
+    reset("anl://tester/a", "x-a-first", Some(&[]));
+    reset("anl://tester/a", "x-a", Some(&[a]));
+    // No run accepted it.
+    hold(b, "o-b");
+    reset("anl://tester/b", "x-b", None);
+    // The latch is newer than the reset.
+    reset("anl://tester/c", "x-c", Some(&[c]));
+    hold(c, "o-c");
+    // The reset does not cover the latch.
+    hold(d, "o-d");
+    reset(
+        "anl://tester/other",
+        "x-d",
+        Some(&["anl://tester/other/r-1"]),
+    );
+
+    let entry = status_latch(&env, a);
+    assert_eq!(entry["state"], "held", "{entry}");
+    assert_eq!(
+        entry["unfinished_reset"],
+        json!({ "id": "x-a", "resumed": [a] }),
+        "{entry}"
+    );
+    for name in [b, c, d] {
+        let entry = status_latch(&env, name);
+        assert!(entry.get("unfinished_reset").is_none(), "{entry}");
+    }
+    let shown = text(&env.killhook(&["status"]));
+    assert_eq!(
+        shown.matches("covers this latch and was accepted").count(),
+        1,
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "reset x-a covers this latch and was accepted, but the latch stays: {a} resumed"
+        )) && shown.contains(&format!("`vf killhook reset {a}` removes the latch")),
+        "{shown}"
+    );
+}
