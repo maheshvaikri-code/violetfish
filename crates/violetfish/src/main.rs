@@ -2013,9 +2013,12 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
     // unchanged.
     let mut refused = 0;
     let mut unknown = 0;
+    // Runs whose supervisor accepted the reset: they run again (#105).
+    let mut accepted = 0;
     for run in runs_for(&paths, &target)? {
         match client::deliver(&run, &request, RECEIVED_TIMEOUT, REPLY_TIMEOUT) {
             client::Delivery::Answered(reply) if reply["ok"] == json!(true) => {
+                accepted += 1;
                 for name in reply["resumed"].as_array().into_iter().flatten() {
                     println!("{} resumed", name.as_str().unwrap_or("?"));
                 }
@@ -2057,7 +2060,22 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
             EXIT_UNKNOWN
         });
     }
-    let cleared = latch::clear_unchanged(&paths, &seen)?;
+    // Every supervisor asked has accepted, and the runs it resumed run. A
+    // latch that cannot be removed now still refuses their calls, and
+    // `status` shows it with this reset until another removes it (D-269).
+    let cleared = latch::clear_unchanged(&paths, &seen).map_err(|e| {
+        let names: Vec<&str> = seen.iter().map(|l| l.name.as_str()).collect();
+        let id = record["id"].as_str().unwrap_or_default();
+        let accepted = if accepted > 0 {
+            format!("every running agent accepted the reset {id}, but ")
+        } else {
+            format!("the reset {id} was logged, but ")
+        };
+        failed(format!(
+            "{accepted}the latch on {} could not be removed ({e}). Until it is, a run the reset resumed runs, but the gate refuses its calls on checked routes, and nothing new starts beneath the latch; `vf killhook status` shows the latch with this reset. `vf killhook reset {target}` again removes it",
+            names.join(", ")
+        ))
+    })?;
     if seen.is_empty() && halting.is_empty() {
         println!("nothing was latched at or beneath {target}");
     }
@@ -2145,6 +2163,16 @@ fn status(args: &[String]) -> Result<u8, Failure> {
             && l.order != "unknown"
             && !ended.contains(&l.order)
     };
+    // A latch a reset its runs accepted did not remove (#105, D-269). A
+    // halt in force is left out: a reset does not end it (D-176).
+    let unfinished = {
+        let now = now_ms();
+        let removable: Vec<&Latch> = latches
+            .iter()
+            .filter(|l| !halt_in_force(&paths, &index, l, now))
+            .collect();
+        unfinished_resets(&paths, &removable)?
+    };
 
     if as_json {
         let latches: Vec<Value> = latches
@@ -2160,6 +2188,9 @@ fn status(args: &[String]) -> Result<u8, Failure> {
                 }
                 if unreported(l) {
                     entry["reported"] = json!(false);
+                }
+                if let Some((id, resumed)) = unfinished.get(&l.name) {
+                    entry["unfinished_reset"] = json!({ "id": id, "resumed": resumed });
                 }
                 entry
             })
@@ -2247,6 +2278,17 @@ fn status(args: &[String]) -> Result<u8, Failure> {
                 latch.order
             );
         }
+        if let Some((id, resumed)) = unfinished.get(&latch.name) {
+            let resumed = if resumed.is_empty() {
+                "no run resumed".to_string()
+            } else {
+                format!("{} resumed", resumed.join(", "))
+            };
+            println!(
+                "  reset {id} covers this latch and was accepted, but the latch stays: {resumed}, and the gate refuses its calls on checked routes, and nothing new starts beneath it. The reset did not finish, or a run refused it. `vf killhook reset {}` removes the latch",
+                latch.name
+            );
+        }
         if unlogged(latch) {
             let missing = format!(
                 "{} is latched as {} by order {}, which is not in the audit log",
@@ -2304,6 +2346,87 @@ fn logged_and_ended(paths: &Paths) -> Result<(OrderIds, OrderIds), Failure> {
         }
     }
     Ok((logged, ended))
+}
+
+/// A reset in the audit log, and what the runs that accepted it resumed
+/// (#105, D-269).
+struct LoggedReset {
+    id: String,
+    target: String,
+    issued: Option<u64>,
+    /// Whether a run accepted it: its supervisor wrote a `resumed` entry.
+    accepted: bool,
+    /// The names those runs resumed.
+    resumed: Vec<String>,
+}
+
+/// For each latch a reset should have removed after a run accepted it, that
+/// reset's id and the names its runs resumed (D-269). The supervisor that
+/// accepts a reset writes a `resumed` entry naming it; `vf` removes the
+/// latches only after every supervisor asked has accepted (D-95). So a
+/// latch the reset covers, written before the reset was issued, that is
+/// still there was left by a reset that did not finish, or that another
+/// run refused. A latch written after is a new one, such as a rule's hold
+/// on a run the reset resumed (D-95), and is not shown with it. Of several
+/// such resets, the last in the log is given.
+fn unfinished_resets(
+    paths: &Paths,
+    latches: &[&Latch],
+) -> Result<BTreeMap<String, (String, Vec<String>)>, Failure> {
+    let mut found = BTreeMap::new();
+    if latches.is_empty() {
+        return Ok(found);
+    }
+    let mut resets: Vec<LoggedReset> = Vec::new();
+    for record in audit::read_all(paths)? {
+        let text = |key: &str| record[key].as_str().map(str::to_string);
+        match record["type"].as_str() {
+            Some("reset") => {
+                if let (Some(id), Some(target)) = (text("id"), text("target")) {
+                    resets.push(LoggedReset {
+                        id,
+                        target,
+                        issued: record["issued_at"].as_str().and_then(parse_rfc3339),
+                        accepted: false,
+                        resumed: Vec::new(),
+                    });
+                }
+            }
+            Some("resumed") => {
+                let Some(id) = text("reset") else { continue };
+                let Some(reset) = resets.iter_mut().rev().find(|r| r.id == id) else {
+                    continue;
+                };
+                reset.accepted = true;
+                reset.resumed.extend(
+                    record["names"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string),
+                );
+            }
+            _ => {}
+        }
+    }
+    for latch in latches {
+        let Some(set) = parse_rfc3339(&latch.at) else {
+            continue;
+        };
+        let Some(reset) = resets.iter().rev().find(|r| {
+            r.accepted
+                && covers(&r.target, &latch.name)
+                && r.issued.is_some_and(|issued| set <= issued)
+        }) else {
+            continue;
+        };
+        let mut resumed = reset.resumed.clone();
+        resumed.sort();
+        resumed.dedup();
+        found.insert(latch.name.clone(), (reset.id.clone(), resumed));
+    }
+    Ok(found)
 }
 
 /// The levels of order that can have left a latch in each state (D-259):
