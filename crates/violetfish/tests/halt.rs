@@ -971,3 +971,258 @@ fn h9_halt_needs_a_deadline_and_a_reason() {
     }
     assert!(latch::list(&env.paths()).unwrap().is_empty());
 }
+
+// ---- H10 to H14: a halt's ending, latch first (D-267) ----
+
+/// The switch for tests that stops a halt's ending between its latch and
+/// its final report. A contained run is given it with `--env`.
+const HALT_PAUSE: &str = "KILLHOOK_TEST_PAUSE_BEFORE_HALT_REPORT";
+
+/// Starts a fake agent as `Env::start` does, with the switch for tests that
+/// stops a halt's ending between its latch and its final report (D-267).
+fn start_paused(env: &Env, label: &str, pause: &Path, script: &str, args: &[&str]) -> String {
+    let child = env
+        .run_command(label, &["--env", HALT_PAUSE], script, args)
+        .env(HALT_PAUSE, pause)
+        .spawn()
+        .unwrap();
+    env.started.borrow_mut().push(child);
+    wait_until(&format!("run {label} to start"), || {
+        let run = env.run(label)?;
+        let started = run["pids"].as_array().is_some_and(|p| !p.is_empty());
+        started.then(|| run["name"].as_str().unwrap().to_string())
+    })
+}
+
+/// The reports for `order` that end it: `killed` or `severed`, not the
+/// `halting` one a halt is accepted with.
+fn final_reports(env: &Env, order: &Value) -> Vec<Value> {
+    env.reports_for(order)
+        .into_iter()
+        .filter(|r| r["result"] == "killed" || r["result"] == "severed")
+        .collect()
+}
+
+/// The latch entry `vf killhook status --json` gives for `name`.
+fn status_latch(env: &Env, name: &str) -> Value {
+    env.status()["latches"]
+        .as_array()
+        .and_then(|latches| latches.iter().find(|l| l["name"] == name).cloned())
+        .unwrap_or_else(|| panic!("no latch for {name}: {}", env.status()))
+}
+
+#[test]
+fn h10_a_completed_halt_latches_killed_before_its_final_report() {
+    let env = Env::new("latch-first");
+    let pause = env.root.join("pause");
+    let name = start_paused(&env, "latchfirst", &pause, "finish_soon.sh", &["3"]);
+    let halt = env.halt_in_background(&name, "30s");
+    wait_until("the halt's ending to stop between its writes", || {
+        pause.exists().then_some(())
+    });
+    let order = env.halt_order(&name);
+    let id = order["id"].as_str().unwrap();
+
+    // Between the two writes the latch claims the stop and nothing proves
+    // it yet; the status says so, as a state of its own.
+    let latched = latch::blocking(&env.paths(), &name).unwrap();
+    assert_eq!(
+        latched.as_ref().map(|l| (l.state, l.order.as_str())),
+        Some((NameState::Killed, id)),
+        "the latch before the final report"
+    );
+    assert!(
+        final_reports(&env, &order).is_empty(),
+        "a final report before the latch: {:?}",
+        final_reports(&env, &order)
+    );
+    let entry = status_latch(&env, &name);
+    assert_eq!(entry["state"], "killed", "{entry}");
+    assert_eq!(entry["reported"], false, "{entry}");
+    let shown = text(&env.killhook(&["status"]));
+    assert!(shown.contains("killed, no report"), "{shown}");
+
+    // Then the report, and the halt ends as before.
+    fs::remove_file(&pause).unwrap();
+    let output = halt.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let last = assert_final_report(&env, &order, "killed");
+    assert_eq!(last["order"], id, "{last}");
+    let entry = status_latch(&env, &name);
+    assert_eq!(entry["state"], "killed", "{entry}");
+    assert!(entry.get("reported").is_none(), "{entry}");
+    let shown = text(&env.killhook(&["status"]));
+    assert!(!shown.contains("no report"), "{shown}");
+}
+
+#[test]
+fn h11_a_supervisor_lost_between_a_halts_latch_and_its_report_is_failed_closed_as_severed() {
+    let env = Env::new("lost-ending");
+    let pause = env.root.join("pause");
+    let name = start_paused(&env, "lostending", &pause, "finish_soon.sh", &["3"]);
+    let supervisor = client::list_runs(&env.paths())
+        .unwrap()
+        .into_iter()
+        .find(|run| run.name == name)
+        .and_then(|run| run.record["supervisor_pid"].as_i64())
+        .expect("the run records its supervisor");
+    let halt = env.halt_in_background(&name, "30s");
+    wait_until("the halt's ending to stop between its writes", || {
+        pause.exists().then_some(())
+    });
+    let order = env.halt_order(&name);
+
+    // The supervisor dies after the latch and before the report. Its agent
+    // has already ended: the halt was ending because it had.
+    let killed = Command::new("kill")
+        .args(["-KILL", &supervisor.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success(), "could not kill the supervisor");
+    let _ = fs::remove_file(&pause);
+
+    // `vf` says the run ended without a final report for its halt.
+    let output = halt.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output));
+    assert!(
+        text(&output).contains("without a final report for the halt"),
+        "{}",
+        text(&output)
+    );
+
+    // The anchor (D-59), or under systemd the service's stop command (D-60),
+    // fails the run closed: it latches the name severed by an order of its
+    // own, issued by rule, and reports that order. The halt's order keeps
+    // no final report: nothing proves how its stop ended.
+    let latched = wait_until("the name to be latched severed", || {
+        latch::blocking(&env.paths(), &name)
+            .unwrap()
+            .filter(|l| l.state == NameState::Severed)
+    });
+    assert_ne!(latched.order, order["id"].as_str().unwrap());
+    let lost = wait_until("the lost supervisor's report", || {
+        env.entries("report")
+            .into_iter()
+            .find(|r| r["order"] == latched.order.as_str() && r["result"] == "severed")
+    });
+    let by_rule = env
+        .entries("order")
+        .into_iter()
+        .find(|o| o["id"] == latched.order.as_str())
+        .expect("the lost supervisor's order in the log");
+    assert_eq!(by_rule["issued_by"]["type"], "rule", "{by_rule}");
+    assert_eq!(by_rule["issued_by"]["id"], "supervisor-lost", "{by_rule}");
+    assert_eq!(lost["name"], name.as_str(), "{lost}");
+    assert!(
+        final_reports(&env, &order).is_empty(),
+        "the halt was reported as ended: {:?}",
+        final_reports(&env, &order)
+    );
+    let entry = status_latch(&env, &name);
+    assert_eq!(entry["state"], "severed", "{entry}");
+    assert!(entry.get("reported").is_none(), "{entry}");
+}
+
+#[test]
+fn h12_a_killed_or_severed_latch_with_no_final_report_shows_as_its_own_state() {
+    let env = Env::new("unreported");
+    let latched = [
+        ("anl://tester/k/r-1", NameState::Killed, "o-unreported-k"),
+        ("anl://tester/s/r-1", NameState::Severed, "o-unreported-s"),
+    ];
+    // Records as the draft has them, since every test's log is checked
+    // against the upstream schema where it is given (`KILLHOOK_SCHEMA`).
+    for (name, state, id) in latched {
+        let now = now_ms();
+        env.append(&[json!({
+            "type": "order", "v": "0.1", "id": id, "target": name, "level": "kill",
+            "reason": "test", "issued_by": { "type": "rule", "id": "test" },
+            "issued_at": rfc3339(now), "expires_at": rfc3339(now + 300_000),
+            "epoch": now, "require": "confirmed",
+        })]);
+        env.latch(name, state, id);
+    }
+    // A latch is a claim, and the report is the proof: with no report the
+    // status shows the claim alone.
+    let shown = text(&env.killhook(&["status"]));
+    for (name, state, id) in latched {
+        let entry = status_latch(&env, name);
+        assert_eq!(entry["state"], state.as_str(), "{entry}");
+        assert_eq!(entry["reported"], false, "{entry}");
+        assert!(
+            shown.contains(&format!(
+                "latched: {name}  {}, no report  order {id}",
+                state.as_str()
+            )),
+            "{shown}"
+        );
+    }
+    assert!(shown.contains("nothing proves it"), "{shown}");
+
+    // A report of the order, of either result, is the proof.
+    for (name, state, id) in latched {
+        let now = rfc3339(now_ms());
+        env.append(&[json!({
+            "type": "report", "v": "0.1", "id": killhookd::names::new_report_id(),
+            "order": id, "name": name,
+            "items": [{ "item": "location", "ref": "pid:1", "kind": "process",
+                        "stage": "confirmed", "at": now, "basis": "direct",
+                        "window_ms": 5000 }],
+            "residual": [], "result": state.as_str(), "reported_by": "test",
+            "reported_at": now,
+        })]);
+    }
+    let shown = text(&env.killhook(&["status"]));
+    for (name, _, _) in latched {
+        let entry = status_latch(&env, name);
+        assert!(entry.get("reported").is_none(), "{entry}");
+    }
+    assert!(!shown.contains("no report"), "{shown}");
+}
+
+#[test]
+fn h13_the_halt_report_switch_warns_that_it_is_for_tests_only() {
+    let env = Env::new("warns");
+    let output = env
+        .run_command("warns", &["--env", HALT_PAUSE], "finish_soon.sh", &["0"])
+        .env(HALT_PAUSE, env.root.join("pause"))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "killhookd: warning: KILLHOOK_TEST_PAUSE_BEFORE_HALT_REPORT is set, which is for tests only: a halt's ending stops between its two writes"
+        ),
+        "{stderr}"
+    );
+}
+
+/// D-267: the switch, passed to a contained run with `--env`, reaches the
+/// supervisor and never the agent, as the gate's does (D-265).
+#[test]
+fn h14_the_halt_report_switch_is_not_in_a_contained_agents_environment() {
+    let env = Env::new("haltenv");
+    let out = env.work().join("names");
+    let mut command = env.vf();
+    command
+        .args(["killhook", "run", "--name", "haltenv", "--workspace"])
+        .arg(env.work())
+        .args(["--env", HALT_PAUSE, "--"])
+        .args(["sh", "-c", "env | cut -d= -f1 > names"])
+        .env(HALT_PAUSE, env.root.join("never"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("contained: file and signal scope enforced"),
+        "{stderr}"
+    );
+    let names = fs::read_to_string(&out).unwrap();
+    assert!(!names.lines().any(|name| name == HALT_PAUSE), "{names}");
+    assert!(names.lines().any(|name| name == "PATH"), "{names}");
+}
