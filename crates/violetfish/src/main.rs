@@ -1666,6 +1666,7 @@ fn halt(args: &[String]) -> Result<u8, Failure> {
     // open (D-172).
     record["expires_at"] = json!(rfc3339(deadline_ms.max(issued_ms + ORDER_LIFETIME_MS)));
     let jws = sign_and_log(&paths, &identity, &record)?;
+    killhookd::pause::between_writes();
     latch::set_carrying(
         &paths,
         &Latch {

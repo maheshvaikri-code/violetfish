@@ -1226,3 +1226,242 @@ fn h14_the_halt_report_switch_is_not_in_a_contained_agents_environment() {
     assert!(!names.lines().any(|name| name == HALT_PAUSE), "{names}");
     assert!(names.lines().any(|name| name == "PATH"), "{names}");
 }
+
+// ---- H15 to H17: a halt's two writes, latch first (D-268) ----
+
+/// D-257's switch: `vf` stops an order between its two writes.
+const WRITES_PAUSE: &str = "KILLHOOK_TEST_PAUSE_BETWEEN_WRITES";
+
+/// `vf killhook halt <target> --deadline <deadline>` in the background,
+/// stopped between its two writes, the halt's latch and its order in the
+/// audit log, until `pause` is removed.
+fn halt_paused(env: &Env, target: &str, deadline: &str, pause: &Path) -> Child {
+    let child = env
+        .vf()
+        .args(["killhook", "halt", target, "--reason", "test halt"])
+        .args(["--deadline", deadline])
+        .env(WRITES_PAUSE, pause)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until("the halt to stop between its two writes", || {
+        pause.exists().then_some(())
+    });
+    child
+}
+
+/// The payload of a compact JWS, unchecked.
+fn jws_payload(jws: &str) -> Value {
+    let payload = jws.split('.').nth(1).expect("a compact JWS");
+    serde_json::from_slice(&sign::b64url_decode(payload).unwrap()).unwrap()
+}
+
+/// The halt order the latch on exactly `name` carries (D-259), signed.
+fn carried_halt(env: &Env, name: &str) -> Value {
+    match latch::carried(&env.paths(), name) {
+        Some(latch::Carried::Signed(jws)) => jws_payload(&jws),
+        other => panic!("the latch on {name} does not carry a signed order: {other:?}"),
+    }
+}
+
+fn halt_logged(env: &Env, id: &str) -> bool {
+    env.entries("order").iter().any(|o| o["id"] == id)
+}
+
+/// Sets the audit log's mode: 0o400 makes it unwritable to its owner.
+fn log_mode(env: &Env, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(
+        env.state().join("audit.jsonl"),
+        fs::Permissions::from_mode(mode),
+    )
+    .unwrap();
+}
+
+/// #106: between a halt's two writes the name is already halting, as it is
+/// once both are written. The latch is written first and carries the signed
+/// order, so nothing new begins beneath the name before the order is in the
+/// log; the check service and `status` read the deadline from the latch
+/// until the log holds the order, and a call released before the halt goes.
+#[test]
+fn h15_between_a_halts_two_writes_the_name_is_halting_until_its_deadline() {
+    let env = Env::new("halt-gap");
+    let service = env.check_service();
+    let prefix = format!("anl://{OWNER}/gap");
+    let token = env.release("c-before", &format!("{prefix}/r-1"));
+    let pause = env.root.join("paused");
+    let halt = halt_paused(&env, &prefix, "30s", &pause);
+
+    let latched = latch::blocking(&env.paths(), &prefix).unwrap();
+    let latched = latched.expect("no latch between the halt's two writes");
+    assert_eq!(latched.state, NameState::Halting, "{latched:?}");
+    let order = carried_halt(&env, &prefix);
+    assert_eq!(order["id"], latched.order.as_str(), "{order}");
+    assert_eq!(
+        (order["level"].as_str(), order["target"].as_str()),
+        (Some("halt"), Some(prefix.as_str())),
+        "{order}"
+    );
+    assert!(
+        !halt_logged(&env, &latched.order),
+        "the halt order is in the log before its latch"
+    );
+
+    // No new use begins: a new run beneath the name does not start.
+    let refused = env
+        .run_command("gap", &[], "ignore_stop.sh", &[])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(3), "{}", text(&refused));
+    // The name shows as halting until the order's deadline.
+    let entry = status_latch(&env, &prefix);
+    assert_eq!(entry["state"], "halting", "{entry}");
+    assert_eq!(entry["deadline"], order["deadline"], "{entry}");
+    let shown = text(&env.killhook(&["status"]));
+    assert!(shown.contains("halting until"), "{shown}");
+    // A call released before the halt goes until the deadline (Table 12).
+    assert_eq!(verdict_of(&service.check(&env, &token, 1)), go());
+
+    fs::remove_file(&pause).unwrap();
+    let output = halt.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(
+        text(&output).contains(
+            "violetfish: warning: KILLHOOK_TEST_PAUSE_BETWEEN_WRITES is set, which is for tests only"
+        ),
+        "{}",
+        text(&output)
+    );
+    let logged = env.halt_order(&prefix);
+    assert_eq!(logged["id"], order["id"], "{logged}");
+    assert_eq!(verdict_of(&service.check(&env, &token, 2)), go());
+    let entry = status_latch(&env, &prefix);
+    assert_eq!(entry["state"], "halting", "{entry}");
+    assert_eq!(entry["deadline"], logged["deadline"], "{entry}");
+}
+
+/// #106 with D-258's failure: a halt whose order the audit log cannot take
+/// is still halting, from its latch, as a hold or a kill is still latched.
+/// `vf` says so and exits 1; a call released before it goes until the
+/// deadline and is aborted after it; `status` says the order is not in the
+/// log, and `repair` writes it there.
+#[test]
+fn h16_a_halt_the_log_could_not_take_is_halting_from_its_latch_until_its_deadline() {
+    let env = Env::new("halt-unlogged");
+    let service = env.check_service();
+    // The operator key and the log exist before the log is made unwritable.
+    let warm = env.killhook(&["hold", &format!("anl://{OWNER}/warm"), "--reason", "warm"]);
+    assert!(warm.status.success(), "{}", text(&warm));
+    let prefix = format!("anl://{OWNER}/unlogged");
+    let token = env.release("c-unlogged", &format!("{prefix}/r-1"));
+    log_mode(&env, 0o400);
+    let halted = env.killhook(&["halt", &prefix, "--reason", "test", "--deadline", "3s"]);
+    log_mode(&env, 0o600);
+    assert_eq!(halted.status.code(), Some(1), "{}", text(&halted));
+    assert!(
+        text(&halted).contains(&format!("{prefix} is halting, but the order"))
+            && text(&halted).contains("could not be written to the audit log"),
+        "{}",
+        text(&halted)
+    );
+    let latched = latch::blocking(&env.paths(), &prefix).unwrap();
+    let latched = latched.expect("the halt's latch stays");
+    assert_eq!(latched.state, NameState::Halting, "{latched:?}");
+    let order = carried_halt(&env, &prefix);
+    assert_eq!(order["id"], latched.order.as_str(), "{order}");
+    assert!(
+        !halt_logged(&env, &latched.order),
+        "the order is in the log"
+    );
+
+    // Before the deadline: go, and the name is halting until it.
+    assert_eq!(verdict_of(&service.check(&env, &token, 1)), go());
+    let entry = status_latch(&env, &prefix);
+    assert_eq!(entry["state"], "halting", "{entry}");
+    assert_eq!(entry["deadline"], order["deadline"], "{entry}");
+    let shown = text(&env.killhook(&["status"]));
+    assert!(
+        shown.contains(&format!(
+            "{prefix} is latched as halting by order {}, which is not in the audit log",
+            latched.order
+        )),
+        "{shown}"
+    );
+
+    // After the deadline: the halt reads as killed, and the call is
+    // aborted, whether or not anyone escalated.
+    let deadline = deadline_ms(&order);
+    wait_until("the halt's deadline", || {
+        (now_ms() > deadline + 50).then_some(())
+    });
+    assert_eq!(verdict_of(&service.check(&env, &token, 2)), abort_20());
+
+    let repaired = env.killhook(&["repair", &prefix]);
+    assert!(repaired.status.success(), "{}", text(&repaired));
+    assert!(halt_logged(&env, &latched.order), "repair wrote the order");
+}
+
+/// #106: the halt's latch carries an order that is not its own, or one
+/// whose signature does not verify: the check service and `status` do not
+/// read a deadline from it, and the halt counts as past its deadline, as a
+/// halt whose order cannot be found always has (D-177).
+#[test]
+fn h17_a_halting_latch_whose_carried_order_does_not_verify_counts_as_past_its_deadline() {
+    let env = Env::new("halt-forged");
+    let service = env.check_service();
+    let identity = env.identity();
+    let prefix = format!("anl://{OWNER}/forged");
+    let token = env.release("c-forged", &format!("{prefix}/r-1"));
+    let now = now_ms();
+    let deadline = json!(rfc3339(now + 60_000));
+    let signed = identity.sign(&halt_record(
+        "o-forged",
+        &prefix,
+        &identity.kid,
+        now,
+        deadline.clone(),
+    ));
+    // A signature that does not verify: the last character changed.
+    let mut forged = signed.clone();
+    let last = forged.pop().unwrap();
+    forged.push(if last == 'A' { 'B' } else { 'A' });
+    // Another halt's order, signed and valid, under this latch's id.
+    let other = identity.sign(&halt_record(
+        "o-other",
+        &prefix,
+        &identity.kid,
+        now,
+        deadline,
+    ));
+    let cases = [
+        (forged, "a signature that does not verify"),
+        (other, "another order"),
+    ];
+    for (step, (carried, why)) in (1..).zip(cases) {
+        latch::set_carrying(
+            &env.paths(),
+            &Latch {
+                name: prefix.clone(),
+                state: NameState::Halting,
+                order: "o-forged".to_string(),
+                reason: "test".to_string(),
+                at: rfc3339(now),
+            },
+            &latch::Carried::Signed(carried),
+        )
+        .unwrap();
+        assert_eq!(
+            verdict_of(&service.check(&env, &token, step)),
+            abort_20(),
+            "a halting latch carrying {why}"
+        );
+        let entry = status_latch(&env, &prefix);
+        assert!(entry["deadline"].is_null(), "{why}: {entry}");
+    }
+    let _ = fs::remove_file(env.state().join(format!(
+        "latches/{}.json",
+        prefix.trim_start_matches("anl://").replace('/', "+")
+    )));
+}
