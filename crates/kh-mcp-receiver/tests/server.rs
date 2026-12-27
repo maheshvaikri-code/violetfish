@@ -169,6 +169,38 @@ fn an_unknown_option_or_answer_form_is_a_usage_error() {
     }
 }
 
+/// `kh-receiver`'s options for leased and compensable calls and their undo
+/// (X4: `--warden-credential-env`, `--lease-term`, `--lease-renew`,
+/// `--lease-duration`) are not honoured here, so they are refused at start
+/// as a usage error naming the option, not taken in silence.
+#[test]
+fn kh_receivers_lease_and_undo_options_are_refused_at_start() {
+    let decoy = Decoy::new();
+    let address_file = std::env::temp_dir().join(unique_id("kh-mcp-receiver-addr"));
+    let warden_env = "KHM_TEST_WARDEN_CREDENTIAL";
+    let warden = random_string();
+    for (option, value) in [
+        ("--warden-credential-env", warden_env),
+        ("--lease-term", "45000"),
+        ("--lease-renew", "5000"),
+        ("--lease-duration", "90000"),
+    ] {
+        let mut args = common::base_args(&decoy.dir, &closed_check_address(), &address_file);
+        args.extend([option, value].map(String::from));
+        let output = run_to_exit(&args, Some(&random_string()), &[(warden_env, &warden)]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{option}: {stderr}");
+        assert!(stderr.contains(option), "{option}: {stderr}");
+        assert!(
+            !stderr.contains("unknown argument"),
+            "{option}: refused as unknown rather than as not honoured: {stderr}"
+        );
+        assert!(!stderr.contains(&warden), "a credential printed");
+        assert!(!address_file.exists(), "{option}: it must not listen");
+    }
+    assert!(decoy.nothing_appended());
+}
+
 // ------------------------------------------------------------ §8.7
 
 #[test]
