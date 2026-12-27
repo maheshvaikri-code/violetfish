@@ -14,6 +14,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 /// The Warden's directory under the state directory.
+/// The owner segment reserved for the Warden's own calls: an undo's call
+/// token names `anl://killhook-warden/undo`, and no run may have this owner
+/// (D-207).
+pub const UNDO_OWNER: &str = "killhook-warden";
+
+/// The name an undo's call token carries (D-207).
+pub const UNDO_NAME: &str = "anl://killhook-warden/undo";
+
 pub fn dir(paths: &Paths) -> PathBuf {
     paths.state.join("warden")
 }

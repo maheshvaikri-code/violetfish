@@ -77,7 +77,8 @@ Usage:
                           [--prices <file>] [--loop-limit <n>|off]
                           [--upstream <name>=<url>]...
                           [--upstream-key <route>=<place>[,<place>]]...
-                          [--check <route>=pending|final]...
+                          [--check <route>=pending|final|leased|compensable]...
+                          [--undo <route>=POST|DELETE <path with {call_id}>]...
                           [--final-hold <ms>] [--token-expiry <ms>]
                           [--throttle-rate <n>] [--throttle-queue <n>]
                           [--mcp <route>]... [--mcp-drain <ms>]
@@ -95,6 +96,8 @@ Usage:
   violetfish killhook calls  <name or prefix> [--json]
   violetfish killhook log    [--json]
   violetfish killhook check-service --listen 127.0.0.1:<port>
+                          [--undo-credential-env <NAME>@<host>:<port>]...
+                          [--undo-poll <ms>] [--undo-wait <ms>]
   violetfish keys init | show [--warden] | list
   violetfish keys enrol <file> --role stop|reset [--role ...]
   violetfish keys revoke <kid>
@@ -159,6 +162,9 @@ struct RunArgs {
     /// Checked routes' upstream ports, for the check against the scope
     /// once the check service's port is known (D-85).
     checked: bool,
+    /// Each compensable route and its upstream's origin, `host:port`, which
+    /// the check service must hold an undo credential for (D-206).
+    compensable_origins: Vec<(String, String)>,
     command: Vec<String>,
 }
 
@@ -174,6 +180,7 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     let mut upstream_keys: Vec<(String, Vec<killhookd::proxy::Place>, String)> = Vec::new();
     let mut key_specs: Vec<(String, Vec<String>)> = Vec::new();
     let mut checks: Vec<(String, killhookd::proxy::Class)> = Vec::new();
+    let mut undos: Vec<(String, killhookd::proxy::Undo)> = Vec::new();
     let mut final_hold: Option<String> = None;
     let mut token_expiry: Option<String> = None;
     let mut throttle_rate: Option<String> = None;
@@ -295,6 +302,14 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                 }
                 checks.push(check);
                 proxy = true;
+            }
+            // A compensable route's undo action (D-204).
+            "--undo" => {
+                let undo = killhookd::proxy::parse_undo(&value)?;
+                if undos.iter().any(|(route, _)| *route == undo.0) {
+                    return Err(format!("--undo {}: given twice", undo.0));
+                }
+                undos.push(undo);
             }
             "--final-hold" => {
                 value
@@ -420,6 +435,26 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     if mcp_drain.is_some() && mcp.is_empty() {
         return Err("--mcp-drain needs --mcp".to_string());
     }
+    // An undo action belongs to a compensable route, and a compensable
+    // route has one (D-204).
+    let compensable =
+        |route: &str| checks.contains(&(route.to_string(), killhookd::proxy::Class::Compensable));
+    for (route, _) in &undos {
+        if !compensable(route) {
+            return Err(format!(
+                "--undo {route}: route `{route}` is not checked as compensable: give --check {route}=compensable (D-204)"
+            ));
+        }
+    }
+    for (route, class) in &checks {
+        if *class == killhookd::proxy::Class::Compensable
+            && !undos.iter().any(|(undone, _)| undone == route)
+        {
+            return Err(format!(
+                "--check {route}=compensable needs --undo {route}=<METHOD> <path with {{call_id}}>: the undo action the Warden runs on a kill (D-204)"
+            ));
+        }
+    }
     if checks.is_empty() {
         for (option, given) in [
             ("--final-hold", &final_hold),
@@ -432,6 +467,15 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     } else {
         check_gate(&parsed, &checks, &upstreams, &upstream_keys, &key_specs)?;
         parsed.checked = true;
+        for (route, _) in &undos {
+            let origin = upstreams
+                .iter()
+                .filter_map(|text| killhookd::proxy::parse_upstream(text).ok())
+                .find(|(name, _)| name == route)
+                .and_then(|(_, url)| url_origin(&url))
+                .ok_or_else(|| format!("--undo {route}: route `{route}` has no host and port"))?;
+            parsed.compensable_origins.push((route.clone(), origin));
+        }
     }
     // A held key on a route to this machine that is not checked, whose port
     // is in the ephemeral range: not refused, but said (D-224).
@@ -495,6 +539,12 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             parsed
                 .proxy_args
                 .extend(["--check".to_string(), format!("{route}={}", class.as_str())]);
+        }
+        for (route, undo) in &undos {
+            parsed.proxy_args.extend([
+                "--undo".to_string(),
+                format!("{route}={} {}", undo.method, undo.path),
+            ]);
         }
         if let Some(ms) = final_hold {
             parsed.proxy_args.extend(["--final-hold".to_string(), ms]);
@@ -659,6 +709,19 @@ fn url_is_loopback(url: &str) -> Option<bool> {
 }
 
 /// The port of an `http://` or `https://` URL, or the scheme's default.
+/// The origin of an upstream URL as the check service names its undo
+/// credentials: `host:port`, the port given or the scheme's (D-206).
+fn url_origin(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    let port = url_port(url)?;
+    let host = match authority.rsplit_once(':') {
+        Some((host, given)) if !authority.ends_with(']') && given.parse::<u16>().is_ok() => host,
+        _ => authority,
+    };
+    (!host.is_empty()).then(|| format!("{host}:{port}"))
+}
+
 fn url_port(url: &str) -> Option<u16> {
     let (scheme, rest) = url.split_once("://")?;
     let authority = rest.split('/').next()?;
@@ -875,6 +938,15 @@ fn command_label(command: &str) -> String {
 
 fn run(args: &[String]) -> Result<u8, Failure> {
     let parsed = parse_run(args).map_err(usage)?;
+    // The owner segment of the Warden's own calls is reserved, so that no
+    // agent shares the name its undos carry (D-207).
+    if owner() == killhookd::warden::UNDO_OWNER {
+        return Err(usage(format!(
+            "the owner `{}` is reserved for the Warden's own calls (anl://{}/undo): run as another user (D-207)",
+            killhookd::warden::UNDO_OWNER,
+            killhookd::warden::UNDO_OWNER
+        )));
+    }
     let paths = Paths::resolve()?;
     paths.ensure()?;
     // The agent may not bind the check service's port, whether or not the
@@ -906,6 +978,16 @@ fn run(args: &[String]) -> Result<u8, Failure> {
             return Err(failed(format!(
                 "--check: the check service's port {port} is in this system's ephemeral port range ({low}-{high}); while the check service is stopped a contained agent can take that port and read every call token checked there: start the check service on a port below {low} (D-222)"
             )));
+        }
+        // Without an undo credential for its origin, a compensable call
+        // could not be undone: found now, not at the kill (D-206).
+        let held = killhookd::check::undo_origins(&paths);
+        for (route, origin) in &parsed.compensable_origins {
+            if !held.contains(origin) {
+                return Err(failed(format!(
+                    "--check {route}=compensable: the check service holds no undo credential for {origin}: start it with --undo-credential-env <NAME>@{origin} (D-206)"
+                )));
+            }
         }
     }
     for warning in &parsed.warnings {
@@ -2604,8 +2686,23 @@ fn calls(args: &[String]) -> Result<u8, Failure> {
         let outcome = call
             .outcome
             .map_or("unknown", killhookd::calls::outcome_name);
+        // A leased call's renewals are its checks after step 1 (D-201,
+        // D-84); an abort ended it.
+        let lease = match (&call.last_verdict, call.class.as_str()) {
+            (Some(v), "leased") if v.verdict == 2 => format!(
+                "  ended: abort, reason {} at step {}",
+                v.reason.map_or("none".to_string(), |r| r.to_string()),
+                v.step
+            ),
+            (Some(v), "leased") => format!(
+                "  renewed {} times, last at {}",
+                v.step.saturating_sub(1),
+                v.at
+            ),
+            _ => String::new(),
+        };
         println!(
-            "{}  {}  {}  released {}  last verdict: {verdict}  outcome: {outcome}",
+            "{}  {}  {}  released {}  last verdict: {verdict}  outcome: {outcome}{lease}",
             call.call_id, call.name, call.class, call.released_at
         );
     }
@@ -2671,11 +2768,77 @@ fn log_line(position: u64, entry: &Value) -> String {
 }
 
 /// Runs the commit check's check address until stopped (D-78, D-110).
+/// Parses `--undo-credential-env NAME@<host>:<port>` (D-206): a variable
+/// name, then the receiving system's origin.
+fn parse_undo_credential(spec: &str) -> Result<(String, String), String> {
+    let refused =
+        || format!("--undo-credential-env {spec}: expected <NAME>@<host>:<port>, NAME a variable");
+    let (name, origin) = spec.split_once('@').ok_or_else(refused)?;
+    let valid_name = name
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let (host, port) = origin.rsplit_once(':').ok_or_else(refused)?;
+    let port_ok = port.parse::<u16>().is_ok_and(|port| port > 0);
+    if !valid_name || host.is_empty() || !port_ok {
+        return Err(refused());
+    }
+    Ok((name.to_string(), origin.to_string()))
+}
+
 fn check_service(args: &[String]) -> Result<u8, Failure> {
-    let listen = match args {
-        [option, address] if option == "--listen" => address,
-        _ => return Err(usage("`check-service` takes --listen 127.0.0.1:<port>")),
+    let mut listen: Option<&String> = None;
+    let mut credentials: Vec<(String, String)> = Vec::new();
+    let mut poll_ms = killhookd::check::DEFAULT_UNDO_POLL_MS;
+    let mut wait_ms = killhookd::check::DEFAULT_UNDO_WAIT_MS;
+    let milliseconds = |option: &str, value: &str| {
+        value
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| *ms >= 1)
+            .ok_or_else(|| {
+                usage(format!(
+                    "{option} needs a number of milliseconds, at least 1"
+                ))
+            })
     };
+    let mut rest = args.iter();
+    while let Some(option) = rest.next() {
+        let value = rest
+            .next()
+            .ok_or_else(|| usage(format!("{option} needs a value")))?;
+        match option.as_str() {
+            "--listen" if listen.is_none() => listen = Some(value),
+            "--undo-credential-env" => {
+                let (name, origin) = parse_undo_credential(value).map_err(usage)?;
+                if credentials.iter().any(|(given, _)| *given == origin) {
+                    return Err(usage(format!(
+                        "--undo-credential-env: {origin} given twice"
+                    )));
+                }
+                // Read from the environment, never from the command line,
+                // and never printed (D-206).
+                let credential = std::env::var(&name)
+                    .ok()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "--undo-credential-env: the variable {name} is not set, or is empty"
+                        ))
+                    })?;
+                credentials.push((origin, credential));
+            }
+            "--undo-poll" => poll_ms = milliseconds(option, value)?,
+            "--undo-wait" => wait_ms = milliseconds(option, value)?,
+            _ => {
+                return Err(usage(
+                    "`check-service` takes --listen 127.0.0.1:<port>, and --undo-credential-env <NAME>@<host>:<port>, --undo-poll <ms>, --undo-wait <ms>",
+                ))
+            }
+        }
+    }
+    let listen = listen.ok_or_else(|| usage("`check-service` takes --listen 127.0.0.1:<port>"))?;
     let listen: std::net::SocketAddr = listen
         .parse()
         .map_err(|_| usage(format!("`{listen}` is not an address and port")))?;
@@ -2701,7 +2864,15 @@ fn check_service(args: &[String]) -> Result<u8, Failure> {
     }
     let paths = Paths::resolve()?;
     paths.ensure()?;
-    killhookd::check::serve(&paths, listen)?;
+    killhookd::check::serve(
+        &paths,
+        listen,
+        killhookd::check::UndoConfig {
+            credentials,
+            poll_ms,
+            wait_ms,
+        },
+    )?;
     Ok(0)
 }
 

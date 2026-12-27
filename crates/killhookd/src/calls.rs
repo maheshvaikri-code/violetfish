@@ -11,6 +11,12 @@
 //! (D-265), so it never left. So does a `call_closed` entry whose stage is
 //! `before_sending`: a hold or kill shut the gate's client down after the
 //! release and before the call was sent (D-270).
+//!
+//! A compensable call's release record names its undo action (D-204). An
+//! undo's own release record, written by the check service, names the call
+//! it undoes (`undoes`, D-207). From these, the kills and the runs' ends,
+//! the index says which undos are due (D-205) and what a report shows for
+//! an undone call (D-208).
 
 use crate::paths::Paths;
 use killhook_proto::covers;
@@ -41,6 +47,11 @@ pub struct Released {
     pub last_verdict: Option<Verdict>,
     /// The outcome number of §8.6, once one was received.
     pub outcome: Option<u8>,
+    /// A compensable call's undo action, method and URL, as its release
+    /// record names it (D-204).
+    pub undo: Option<(String, String)>,
+    /// For an undo, the call it undoes (D-207).
+    pub undoes: Option<String>,
 }
 
 /// What a call to `refresh` did.
@@ -66,6 +77,11 @@ pub struct Index {
     /// Each halt, by order id: its target, its deadline in milliseconds,
     /// and where it first appears in the log (D-177).
     halts: HashMap<String, Halt>,
+    /// Each call's undo, by the call's identifier: the first undo released
+    /// for it (D-205, D-207).
+    undone_by: HashMap<String, String>,
+    /// Each run's end: its name and where its `run_ended` is in the log.
+    ended: Vec<(String, u64)>,
 }
 
 /// A kill order, as the index keeps it.
@@ -75,6 +91,8 @@ pub struct Kill {
     pub position: u64,
     /// The order's id; empty if the entry had none.
     pub order: String,
+    /// When it was issued, in milliseconds, if the entry says.
+    pub at_ms: Option<u64>,
 }
 
 /// A halt order, as the index keeps it.
@@ -145,6 +163,16 @@ impl Index {
                 if call_id.is_empty() || self.calls.contains_key(call_id) {
                     return;
                 }
+                let undo = record.get("undo").and_then(|undo| {
+                    let part = |key: &str| undo.get(key).and_then(Value::as_str);
+                    Some((part("method")?.to_string(), part("url")?.to_string()))
+                });
+                let undoes = text("undoes").map(str::to_string);
+                if let Some(undone) = &undoes {
+                    self.undone_by
+                        .entry(undone.clone())
+                        .or_insert_with(|| call_id.to_string());
+                }
                 self.order.push(call_id.to_string());
                 self.calls.insert(
                     call_id.to_string(),
@@ -157,6 +185,8 @@ impl Index {
                         position,
                         last_verdict: None,
                         outcome: None,
+                        undo,
+                        undoes,
                     },
                 );
             }
@@ -205,6 +235,7 @@ impl Index {
                         target: target.to_string(),
                         position,
                         order: text("id").unwrap_or_default().to_string(),
+                        at_ms: text("issued_at").and_then(crate::util::parse_rfc3339),
                     });
                 }
             }
@@ -236,7 +267,13 @@ impl Index {
                         target: name.to_string(),
                         position,
                         order: text("order").unwrap_or_default().to_string(),
+                        at_ms: text("at").and_then(crate::util::parse_rfc3339),
                     });
+                }
+            }
+            Some("run_ended") => {
+                if let Some(name) = text("name") {
+                    self.ended.push((name.to_string(), position));
                 }
             }
             _ => {}
@@ -322,14 +359,22 @@ impl Index {
                     }
                     verdict
                 });
-                json!({
+                let mut entry = json!({
                     "call_id": call.call_id,
                     "name": call.name,
                     "class": call.class,
                     "released_at": call.released_at,
                     "last_verdict": last_verdict,
                     "outcome": call.outcome.map_or(json!("unknown"), |o| json!(o)),
-                })
+                });
+                // VioletFish's own members (D-208): an undo names the call
+                // it undoes, a compensable call its undo, or null.
+                if let Some(undone) = &call.undoes {
+                    entry["undoes"] = json!(undone);
+                } else if call.class == "compensable" {
+                    entry["undone_by"] = json!(self.undone_by.get(&call.call_id));
+                }
+                entry
             })
             .collect();
         json!({ "calls": calls })
@@ -361,16 +406,17 @@ pub fn report_calls(paths: &Paths, name: &str, until: Option<u64>) -> Option<Val
         if released.is_empty() {
             return None;
         }
-        let waiting = released.iter().any(|call| call.outcome.is_none());
+        let waiting = released.iter().any(|call| index.outstanding(call));
         if !waiting || until.is_none_or(|until| crate::util::now_ms() >= until) {
             return Some(Value::Array(
                 released
                     .iter()
                     .map(|call| {
+                        let outcome = index.reported_outcome(call);
                         json!({
                             "call_id": call.call_id,
                             "class": call.class,
-                            "outcome": call.outcome.map_or(json!("unknown"), |o| json!(o)),
+                            "outcome": outcome.map_or(json!("unknown"), |o| json!(o)),
                         })
                     })
                     .collect(),
@@ -393,11 +439,80 @@ pub struct Due {
 }
 
 impl Index {
+    /// The kill that makes `call` to be undone (D-205): the first kill in
+    /// the log written after its release that covers its name, of a run
+    /// still live then, for a compensable call with an undo action that is
+    /// not itself an undo. None for any other call.
+    fn undo_trigger(&self, call: &Released) -> Option<&Kill> {
+        if call.class != "compensable" || call.undo.is_none() || call.undoes.is_some() {
+            return None;
+        }
+        self.kills.iter().find(|kill| {
+            kill.position > call.position
+                && covers(&kill.target, &call.name)
+                && !self.ended.iter().any(|(run, at)| {
+                    *at > call.position && *at < kill.position && covers(run, &call.name)
+                })
+        })
+    }
+
     /// The compensable calls whose undo is due at `now_ms`, oldest first,
     /// with `wait_ms` the wait limit after a kill for a call whose outcome
-    /// is not yet heard (D-205). Not built yet.
-    pub fn undos_due(&self, _now_ms: u64, _wait_ms: u64) -> Vec<Due> {
-        Vec::new()
+    /// is not yet heard (D-205). An outcome of 0, 2 or 5 makes it due at
+    /// once; 1, never. A call whose undo was released is not due again.
+    pub fn undos_due(&self, now_ms: u64, wait_ms: u64) -> Vec<Due> {
+        self.order
+            .iter()
+            .filter_map(|id| self.calls.get(id))
+            .filter(|call| !self.undone_by.contains_key(&call.call_id))
+            .filter_map(|call| {
+                let kill = self.undo_trigger(call)?;
+                let due = match call.outcome {
+                    Some(0 | 2 | 5) => true,
+                    Some(_) => false,
+                    // Unknown: at the wait limit, since it may hide an
+                    // effect. A kill with no time is taken as long past.
+                    None => kill
+                        .at_ms
+                        .is_none_or(|at| now_ms >= at.saturating_add(wait_ms)),
+                };
+                let (method, url) = call.undo.clone()?;
+                due.then(|| Due {
+                    call_id: call.call_id.clone(),
+                    method,
+                    url,
+                })
+            })
+            .collect()
+    }
+
+    /// The outcome a report shows for `call` (D-208): for a compensable
+    /// call whose undo reported 3, 4 or 5, the undo's; otherwise its own.
+    fn reported_outcome(&self, call: &Released) -> Option<u8> {
+        let undo = self
+            .undone_by
+            .get(&call.call_id)
+            .and_then(|undo| self.calls.get(undo))
+            .and_then(|undo| undo.outcome)
+            .filter(|outcome| matches!(outcome, 3..=5));
+        undo.or(call.outcome)
+    }
+
+    /// Whether a report should still wait for `call`: its own outcome is
+    /// not heard, or a kill calls for its undo (its outcome is not 1) and
+    /// the undo's outcome is not heard, whether the undo was issued or is
+    /// still to be.
+    fn outstanding(&self, call: &Released) -> bool {
+        if call.outcome.is_none() {
+            return true;
+        }
+        call.outcome != Some(1)
+            && self.undo_trigger(call).is_some()
+            && self
+                .undone_by
+                .get(&call.call_id)
+                .and_then(|undo| self.calls.get(undo))
+                .is_none_or(|undo| undo.outcome.is_none())
     }
 }
 

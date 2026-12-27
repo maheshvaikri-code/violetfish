@@ -2448,6 +2448,12 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
                 .get_or_insert_with(proxy::Config::default)
                 .checks
                 .push(proxy::parse_check(&value)?),
+            // A compensable route's undo action (D-204), which `vf` has
+            // checked against the route's class.
+            "--undo" => proxy
+                .get_or_insert_with(proxy::Config::default)
+                .undos
+                .push(proxy::parse_undo(&value)?),
             "--final-hold" => final_hold_ms = Some(parse_ms("--final-hold", &value, 0)?),
             "--token-expiry" => token_expiry_ms = Some(parse_ms("--token-expiry", &value, 1)?),
             // The rate a throttle slows the run to, set in advance (D-180),
