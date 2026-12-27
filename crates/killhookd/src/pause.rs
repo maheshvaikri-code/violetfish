@@ -14,6 +14,11 @@
 //! look at both in between, or lose the supervisor there. Only a run's
 //! supervisor reads it.
 //!
+//! A fourth, `KILLHOOK_TEST_PAUSE_BEFORE_UNLATCH` (D-269), stops a reset
+//! once every supervisor asked has accepted it, before its latches are
+//! removed, so that a test can look at the state in between, or lose `vf`
+//! there. Only `vf` reads it.
+//!
 //! Debug builds only, as every switch for tests is: a release build ignores
 //! it, and says so. Either way a warning is printed whenever it is set
 //! (`test_switch`).
@@ -28,6 +33,8 @@ pub const SWITCH: &str = "KILLHOOK_TEST_PAUSE_BETWEEN_WRITES";
 pub const RELEASE_SWITCH: &str = "KILLHOOK_TEST_PAUSE_BEFORE_RELEASE";
 /// The halt's ending's switch (D-267).
 pub const HALT_REPORT_SWITCH: &str = "KILLHOOK_TEST_PAUSE_BEFORE_HALT_REPORT";
+/// The reset's switch (D-269).
+pub const UNLATCH_SWITCH: &str = "KILLHOOK_TEST_PAUSE_BEFORE_UNLATCH";
 /// How long a stop lasts at most, so that a test that fails cannot leave an
 /// order unfinished for good.
 const LONGEST: Duration = Duration::from_secs(60);
@@ -35,6 +42,7 @@ const LONGEST: Duration = Duration::from_secs(60);
 static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
 static RELEASE_FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
 static HALT_REPORT_FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+static UNLATCH_FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// The owner's rule for every switch for tests (23 December 2026): when
 /// `name` is set, `who` warns that it is, saying what it does here, or, in a
@@ -91,6 +99,18 @@ pub fn read_halt_report_at_start(who: &str) {
     });
 }
 
+/// Reads the reset's switch from this process's environment, once (D-269).
+pub fn read_unlatch_at_start(who: &str) {
+    UNLATCH_FILE.get_or_init(|| {
+        test_switch(
+            who,
+            UNLATCH_SWITCH,
+            "a reset stops once every supervisor asked has accepted it, before it removes the latches, until the file it names is removed (D-269)",
+        )
+        .map(PathBuf::from)
+    });
+}
+
 /// For this crate's unit tests: the halt's ending stops at `file`, as the
 /// switch would make it. The first call in the process decides.
 #[cfg(test)]
@@ -121,6 +141,14 @@ pub fn between_halt_writes() {
             file,
             b"paused between a halt's latch and its final report\n",
         );
+    }
+}
+
+/// With the reset's switch read and set: stops as `between_writes` does
+/// (D-269).
+pub fn before_unlatch() {
+    if let Some(Some(file)) = UNLATCH_FILE.get() {
+        stop(file, b"paused before the reset removes the latches\n");
     }
 }
 

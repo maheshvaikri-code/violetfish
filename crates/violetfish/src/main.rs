@@ -2060,6 +2060,8 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
             EXIT_UNKNOWN
         });
     }
+    // For tests only: a test looks at the state here, or loses `vf` (D-269).
+    killhookd::pause::before_unlatch();
     // Every supervisor asked has accepted, and the runs it resumed run. A
     // latch that cannot be removed now still refuses their calls, and
     // `status` shows it with this reset until another removes it (D-269).
@@ -2966,6 +2968,7 @@ fn main() -> ExitCode {
             // the run's environment may come from the anchor (D-60), and the
             // supervisor reads the switch once it has it.
             killhookd::pause::read_at_start("violetfish");
+            killhookd::pause::read_unlatch_at_start("violetfish");
             killhook(&args[1..])
         }
         Some("keys") => keys(&args[1..]),
