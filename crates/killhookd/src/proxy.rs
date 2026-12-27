@@ -572,6 +572,20 @@ pub struct Config {
     /// How often, in milliseconds, the refusals past the cap are summed in
     /// a `calls_refused` entry; `None` is 10 seconds (D-266).
     pub refusal_summary_ms: Option<u64>,
+    /// For unit tests only: called once a call on a checked route is
+    /// released, before it is sent, so that a test can hold the run in
+    /// between. `None` everywhere else.
+    pub before_send: Option<Hook>,
+}
+
+/// A function a unit test gives `Config::before_send`.
+#[derive(Clone)]
+pub struct Hook(pub Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
 }
 
 impl Config {
@@ -2125,6 +2139,11 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
             );
         }
         _ => {}
+    }
+    if token.is_some() || released.is_some() {
+        if let Some(hook) = &state.config.before_send {
+            (hook.0)();
+        }
     }
 
     // The key goes into the URL last, after the loop hash, the model and
@@ -4395,5 +4414,190 @@ mod tests {
         assert_eq!(summaries.len(), 1, "{summaries:?}");
         assert_summary(&summaries[0], 1, json!({"held": 1}), json!(["o-1"]), 1_001);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // ---- A released call a hold or kill closes ----
+
+    /// What the stub receiver does with each request it reads.
+    #[derive(Clone, Copy)]
+    enum Receiving {
+        /// Answers at once.
+        Answers,
+        /// Says nothing, and keeps the connection.
+        Waits,
+        /// Sends the head and one event, then waits.
+        Starts,
+    }
+
+    /// A receiving system on loopback: each request's target is sent on the
+    /// channel as soon as it is read.
+    fn receiver(receiving: Receiving) -> (u16, Receiver<String>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, seen) = mpsc::channel();
+        thread::spawn(move || {
+            for connection in listener.incoming().flatten() {
+                let seen_tx = seen_tx.clone();
+                thread::spawn(move || {
+                    let mut writer = connection.try_clone().unwrap();
+                    let Ok(request) = read_request(&mut BufReader::new(connection)) else {
+                        return;
+                    };
+                    let _ = seen_tx.send(request.target);
+                    match receiving {
+                        Receiving::Answers => {
+                            let _ = json_answer(&mut writer, r#"{"ok":true}"#);
+                        }
+                        Receiving::Waits => thread::sleep(Duration::from_secs(10)),
+                        Receiving::Starts => {
+                            let _ = write!(
+                                writer,
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+                            );
+                            let event = "data: {\"step\":1}\n\n";
+                            let _ = write!(writer, "{:x}\r\n{event}\r\n", event.len());
+                            let _ = writer.flush();
+                            thread::sleep(Duration::from_secs(10));
+                        }
+                    }
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// A gate whose route `recv` is checked, final, and not MCP.
+    fn checked_proxy(gate: &Gate, port: u16, before_send: Option<Hook>) -> Proxy {
+        Proxy::start(Config {
+            upstreams: vec![("recv".into(), format!("http://127.0.0.1:{port}"))],
+            checks: vec![("recv".into(), Class::Final)],
+            final_hold_ms: 0,
+            token_expiry_ms: DEFAULT_TOKEN_EXPIRY_MS,
+            gate: Some(gate.clone()),
+            before_send,
+            ..Config::default()
+        })
+        .unwrap()
+        .0
+    }
+
+    /// A hook that says it was reached, then waits to be let go.
+    fn stop_before_send() -> (Hook, Receiver<()>, mpsc::Sender<()>) {
+        let (reached_tx, reached) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel::<()>();
+        let (reached_tx, go_rx) = (Mutex::new(reached_tx), Mutex::new(go_rx));
+        let hook = Hook(Arc::new(move || {
+            let _ = reached_tx.lock().unwrap().send(());
+            let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        }));
+        (hook, reached, go)
+    }
+
+    /// AgentOutlaw's sweep on 6431b23: a call logged as released, then the
+    /// run held before the call left. The hold shut the gate's client down,
+    /// so the call was never sent; the gate answered 502 and logged nothing,
+    /// and a report listed the call as unknown. It is logged as closed
+    /// before it was sent, refused, and not a released call.
+    #[test]
+    fn a_released_call_a_hold_closes_before_it_is_sent_is_logged_as_not_sent() {
+        let (gate, root) = mcp_gate("closed-unsent");
+        let (port, seen) = receiver(Receiving::Answers);
+        let (hook, reached, go) = stop_before_send();
+        let proxy = checked_proxy(&gate, port, Some(hook));
+        let at = proxy.port();
+        let agent = thread::spawn(move || answer(at, &call("recv", "v1/act")));
+        reached
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the call was released");
+        proxy.halt_for(Some("o-hold"), "held by order o-hold");
+        go.send(()).unwrap();
+        let answered = agent.join().unwrap();
+
+        assert!(answered.starts_with("HTTP/1.1 403"), "{answered}");
+        assert!(answered.contains("was not sent"), "{answered}");
+        assert!(
+            seen.recv_timeout(Duration::from_millis(500)).is_err(),
+            "the call reached the receiver"
+        );
+        let released = entries(&gate, "call_released");
+        assert_eq!(released.len(), 1, "{released:?}");
+        let closed = entries(&gate, "call_closed");
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        assert_eq!(closed[0]["call_id"], released[0]["call_id"], "{closed:?}");
+        assert_eq!(closed[0]["name"], RUN, "{closed:?}");
+        assert_eq!(closed[0]["order"], "o-hold", "{closed:?}");
+        assert_eq!(closed[0]["stage"], "before_sending", "{closed:?}");
+        assert!(entries(&gate, "call_refused").is_empty());
+        // Not a released call: a report does not list it as unknown.
+        let index = crate::calls::Index::build(&gate.paths).unwrap();
+        assert!(index.released(RUN).is_empty());
+        assert!(crate::calls::report_calls(&gate.paths, RUN, None).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A released call already sent when a hold or kill closes it: the
+    /// receiver may have it, so it stays a released call, its outcome
+    /// unknown until heard, and the closing is logged with how far it got.
+    #[test]
+    fn a_released_call_a_kill_closes_after_it_was_sent_is_logged_and_stays_released() {
+        for (receiving, stage) in [
+            (Receiving::Waits, "before_answer"),
+            (Receiving::Starts, "during_answer"),
+        ] {
+            let (gate, root) = mcp_gate(&format!("closed-{stage}"));
+            let (port, seen) = receiver(receiving);
+            let proxy = checked_proxy(&gate, port, None);
+            let mut agent = send(proxy.port(), &call("recv", "v1/act"));
+            seen.recv_timeout(Duration::from_secs(5))
+                .expect("the call reached the receiver");
+            if matches!(receiving, Receiving::Starts) {
+                let mut first = [0u8; 16];
+                assert!(agent.read(&mut first).unwrap() > 0, "the answer started");
+            }
+            proxy.halt_for(Some("o-kill"), "killed by order o-kill");
+            let mut rest = Vec::new();
+            let _ = agent.read_to_end(&mut rest);
+
+            let released = entries(&gate, "call_released");
+            assert_eq!(released.len(), 1, "{stage}: {released:?}");
+            let closed = wait_for(|| {
+                let closed = entries(&gate, "call_closed");
+                (!closed.is_empty()).then_some(closed)
+            });
+            assert_eq!(closed.len(), 1, "{stage}: {closed:?}");
+            assert_eq!(closed[0]["call_id"], released[0]["call_id"], "{stage}");
+            assert_eq!(closed[0]["order"], "o-kill", "{stage}: {closed:?}");
+            assert_eq!(closed[0]["stage"], stage, "{closed:?}");
+            let calls = crate::calls::report_calls(&gate.paths, RUN, None).expect("listed");
+            assert_eq!(calls[0]["call_id"], released[0]["call_id"], "{stage}");
+            assert_eq!(calls[0]["outcome"], "unknown", "{stage}");
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    /// A released call that fails on its own, with no hold or kill, is not
+    /// logged as closed.
+    #[test]
+    fn a_released_call_that_fails_unheld_is_not_logged_as_closed() {
+        let (gate, root) = mcp_gate("closed-unheld");
+        let (_held, port) = closed_port();
+        let proxy = checked_proxy(&gate, port, None);
+        let answered = answer(proxy.port(), &call("recv", "v1/act"));
+        assert!(answered.starts_with("HTTP/1.1 502"), "{answered}");
+        assert_eq!(entries(&gate, "call_released").len(), 1);
+        assert!(entries(&gate, "call_closed").is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Waits up to five seconds for `check` to give a value.
+    fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(value) = check() {
+                return value;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
