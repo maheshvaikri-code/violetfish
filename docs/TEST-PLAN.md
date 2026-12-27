@@ -242,6 +242,9 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | RC5 | The default cap: 1,001 refusals (`proxy.rs`) | 1,000 `call_refused`; a summary of 1, total 1,001 |
 | RC6 | A log holding a release and a summary (`calls.rs`) | The call stays indexed and in the report |
 | RC7 | An observed run held by `vf`, 1,003 calls sent to its proxy, then 2 more and a kill (`m3.rs`) | 1,000 `call_refused`; a summary on the 10-second timer of 3, `held`, the hold's order, total 1,003; at the end the summaries count 5, the last before `run_ended`, total 1,005 |
+| CL1 | A call on a checked route, not MCP, released, then the gate's client shut down by order `o-hold` before it is sent, through `Config::before_send` (`proxy.rs`, D-270) | The agent gets 403, saying it was not sent; the receiver gets nothing; one `call_released` and one `call_closed`, naming the call, the run, `o-hold`, stage `before_sending`; no `call_refused`; the index and a report's `calls` leave the call out |
+| CL2 | The same, shut down by `o-kill` once the receiver has the call: before it answers, and after the head and one event of its answer (`proxy.rs`) | One `call_closed` each, stage `before_answer` and `during_answer`; the call stays in a report's `calls`, outcome `unknown` |
+| CL3 | A released call whose receiver closes the connection unread, no hold (`proxy.rs`) | 502, as before; no `call_closed` |
 
 ## Incident-replay suite (T1)
 
