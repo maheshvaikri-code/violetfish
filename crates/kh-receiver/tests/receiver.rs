@@ -279,14 +279,21 @@ fn only_post_append_is_an_action() {
     assert!(s.decoy.nothing_appended());
 }
 
+/// D-200, D-209: a registered call of either class, at `/append`, is
+/// checked at step 1 and carried out, its effect a file of its own; nothing
+/// is appended to the lines file. Plain calls of either class still get 501
+/// (`tests/plain.rs`).
 #[test]
-fn leased_and_compensable_calls_are_not_implemented() {
+fn leased_and_compensable_calls_are_carried_out() {
     let s = setup(Answer::Go, &[]);
-    for class in ["leased", "compensable"] {
-        let (token, _) = s.token(class, "a line\n");
-        assert_eq!(s.receiver.call(&token, "/append", "a line\n").status, 501);
+    for (class, dir) in [("leased", "leases"), ("compensable", "compensable")] {
+        let (token, id) = s.token(class, "a line\n");
+        assert_committed(&s.receiver.call(&token, "/append", "a line\n"), &id);
+        assert!(s.decoy.dir.join(dir).join(&id).exists(), "{class}");
     }
-    assert!(s.stub.checks().is_empty());
+    assert_eq!(steps(&s.stub.checks()), [1, 1]);
+    let outcomes = s.stub.wait_outcomes(2);
+    assert!(outcomes.iter().all(|o| o.value["outcome"] == 0));
     assert!(s.decoy.nothing_appended());
 }
 
