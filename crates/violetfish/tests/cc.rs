@@ -2076,8 +2076,8 @@ mod gate_support {
         env.end_runs();
     }
 
-    /// D-75, D-76, D-79, D-85, D-112: `--check` is refused before the agent
-    /// starts wherever it could not hold.
+    /// D-75, D-76, D-85, D-112, D-204: `--check` is refused before the
+    /// agent starts wherever it could not hold.
     #[test]
     fn gate_check_is_refused_where_it_could_not_hold() {
         let env = Env::new("gate-refused");
@@ -2112,13 +2112,11 @@ mod gate_support {
             .unwrap()
             .to_string();
         let receiver_port = receiver.port.to_string();
-        refused(
-            &["--upstream", &upstream, "--check", "recv=leased"],
-            "not implemented",
-        );
+        // X4 (D-200): leased is accepted, and compensable is refused only
+        // without --undo on its route (D-204).
         refused(
             &["--upstream", &upstream, "--check", "recv=compensable"],
-            "not implemented",
+            "needs --undo",
         );
         refused(
             &["--upstream", &upstream, "--check", "recv=whenever"],
