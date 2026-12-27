@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use std::collections::hash_map::RandomState;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -180,6 +180,25 @@ pub fn token(key: &TestKey, class: &str, id: &str, target: &str, body: &str) -> 
     key.sign(&json!({
         "type": "call", "v": "0.1", "id": id, "name": "anl://tester/agent/r-1",
         "digest": digest("POST", target, body.as_bytes()), "class": class,
+        "expires_at": rfc3339(now_ms() + 30_000),
+    }))
+}
+
+/// The name the Warden's own calls carry (D-207).
+pub const UNDO_NAME: &str = "anl://killhook-warden/undo";
+
+/// The undo's target for the call `call_id` (D-209).
+pub fn undo_target(call_id: &str) -> String {
+    format!("/undo/{call_id}")
+}
+
+/// An undo's call token (D-207): its own identifier `undo_id`, the Warden's
+/// reserved name, `class`, and the digest of `POST /undo/<call_id>` with an
+/// empty body (D-73), expiring 30 s on. `class` is `final` for a real undo.
+pub fn undo_token(key: &TestKey, class: &str, undo_id: &str, call_id: &str) -> String {
+    key.sign(&json!({
+        "type": "call", "v": "0.1", "id": undo_id, "name": UNDO_NAME,
+        "digest": digest("POST", &undo_target(call_id), b""), "class": class,
         "expires_at": rfc3339(now_ms() + 30_000),
     }))
 }
@@ -391,6 +410,9 @@ pub struct Seen {
 struct StubState {
     script: VecDeque<Answer>,
     default: Answer,
+    /// Answers for one call identifier, given before the script and the
+    /// default. Empty unless a test sets one with `set_for`.
+    for_call: HashMap<String, Answer>,
     checks: Vec<Seen>,
     outcomes: Vec<Seen>,
 }
@@ -410,6 +432,7 @@ impl Stub {
         let state = Arc::new(Mutex::new(StubState {
             script: VecDeque::new(),
             default,
+            for_call: HashMap::new(),
             checks: Vec::new(),
             outcomes: Vec::new(),
         }));
@@ -435,6 +458,43 @@ impl Stub {
 
     pub fn set_default(&self, answer: Answer) {
         self.state.lock().unwrap().default = answer;
+    }
+
+    /// Answers every check of the call `call_id` with `answer`, before the
+    /// script and the default, until set again.
+    pub fn set_for(&self, call_id: &str, answer: Answer) {
+        self.state
+            .lock()
+            .unwrap()
+            .for_call
+            .insert(call_id.to_string(), answer);
+    }
+
+    /// The checks of one call, in order.
+    pub fn checks_of(&self, call_id: &str) -> Vec<Seen> {
+        self.checks()
+            .into_iter()
+            .filter(|seen| jws_payload(seen.value["call"].as_str().unwrap())["id"] == call_id)
+            .collect()
+    }
+
+    /// The outcomes sent with the call token `token`, in order.
+    pub fn outcomes_for(&self, token: &str) -> Vec<Seen> {
+        self.outcomes()
+            .into_iter()
+            .filter(|seen| seen.value["call"] == token)
+            .collect()
+    }
+
+    /// Waits up to 10 s for an outcome sent with `token`, and returns its
+    /// code, or None if none came.
+    pub fn wait_outcome_for(&self, token: &str) -> Option<u64> {
+        wait_until(Duration::from_secs(10), || {
+            !self.outcomes_for(token).is_empty()
+        });
+        self.outcomes_for(token)
+            .first()
+            .map(|seen| seen.value["outcome"].as_u64().unwrap())
     }
 
     pub fn checks(&self) -> Vec<Seen> {
@@ -489,16 +549,21 @@ fn serve(mut stream: TcpStream, state: &Arc<Mutex<StubState>>) {
         return;
     }
     assert_eq!(value["type"], "check", "the stub takes checks and outcomes");
-    let answer = {
-        let mut state = state.lock().unwrap();
-        state.checks.push(seen);
-        let default = state.default;
-        state.script.pop_front().unwrap_or(default)
-    };
     let call_id = jws_payload(value["call"].as_str().unwrap())["id"]
         .as_str()
         .unwrap()
         .to_string();
+    let answer = {
+        let mut state = state.lock().unwrap();
+        state.checks.push(seen);
+        match state.for_call.get(&call_id) {
+            Some(answer) => *answer,
+            None => {
+                let default = state.default;
+                state.script.pop_front().unwrap_or(default)
+            }
+        }
+    };
     let step = value["step"].as_u64().unwrap();
     let key = TestKey::vector();
     let verdict =

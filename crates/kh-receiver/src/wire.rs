@@ -19,6 +19,10 @@ pub const BINDING_EXT: &str = "dev.violetfish.check-binding";
 pub mod outcome {
     pub const COMMITTED: u8 = 0;
     pub const ABORTED: u8 = 1;
+    /// An undo's own outcome: the effect it undoes was removed (D-208).
+    pub const UNDONE: u8 = 3;
+    /// An undo's own outcome: it tried, and the effect remains (D-208).
+    pub const UNDO_FAILED: u8 = 4;
     pub const INDETERMINATE: u8 = 5;
 }
 

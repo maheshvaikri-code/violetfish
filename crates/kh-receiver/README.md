@@ -13,10 +13,11 @@ It refuses to start when any address it would listen on has a port in the system
 ```
 kh-receiver --listen 127.0.0.1:<port> --decoy-dir <dir> --warden-key <file>
             --check-address http://127.0.0.1:<port>[/<path>] --credential-env <NAME>
-            [--plain-credential-env <NAME>] [--address-file <file>]
-            [--also-listen <IP>:<port>]... [--event-log <file>]
+            [--plain-credential-env <NAME>] [--warden-credential-env <NAME>]
+            [--address-file <file>] [--also-listen <IP>:<port>]... [--event-log <file>]
             [--go-validity <ms>] [--tries <n>] [--wait-limit <ms>]
             [--commit-delay <ms>] [--answer-timeout <ms>] [--recheck <ms>]
+            [--lease-term <ms>] [--lease-renew <ms>] [--lease-duration <ms>]
 ```
 
 For example, with the Warden's key from `vf keys show --warden > warden.json` and a check service at `127.0.0.1:7070`:
@@ -38,6 +39,7 @@ kh-receiver --listen 127.0.0.1:7171 --decoy-dir ~/decoy --warden-key warden.json
 | `--check-address` | Where checks and outcomes are sent, each as an HTTP `POST` of JSON (D-72). Loopback only |
 | `--credential-env` | The name of the environment variable holding the registered credential: calls made with it need a call token. The credential is never on the command line and never printed |
 | `--plain-credential-env` | Optional. The name of another environment variable holding a plain credential, accepted without a call token and never checked (D-150; see "The plain credential"). It must differ from the registered credential. Without this option there is no plain credential |
+| `--warden-credential-env` | Optional. The name of another environment variable holding the Warden's own credential, the only one accepted for an undo, `POST /undo/<call id>`, and for nothing else (D-209). It must name a variable of its own, and its value must differ from the registered and the plain credentials. Without this option there is no undo |
 
 Every time is an option, with the draft's default (D-112). 0 is allowed only for the commit delay; the others must be at least 1.
 
@@ -49,10 +51,13 @@ Every time is an option, with the draft's default (D-112). 0 is allowed only for
 | `--commit-delay <ms>` | 3000 | The owner's, not the draft's: how long a `pending` call's line is held after the go at step 1 (D-83) |
 | `--answer-timeout <ms>` | 1000 | Proposed (D-112): how long a try waits for an answer |
 | `--recheck <ms>` | 250 | Proposed (D-112): how long to wait after a wait before asking again |
+| `--lease-term <ms>` | 30000 | D-202: how long a go keeps a `leased` call's effect; the watchdog's default interval (draft Section 6.4) |
+| `--lease-renew <ms>` | 10000 | D-202: how often a lease is checked again to renew it. It must be shorter than the term |
+| `--lease-duration <ms>` | 60000 | D-202: the longest a lease lasts in all, from the go at step 1 |
 
 A caller has 10 seconds to send its whole request; that is not a time of the commit check.
 
-Exit status: 2 for a usage error; 1 when it cannot start (no decoy directory, no credential, a plain credential variable that is unset, empty or holds the registered credential, a bad key file, an address it cannot bind). Otherwise it runs until stopped.
+Exit status: 2 for a usage error; 1 when it cannot start (no decoy directory, no credential, a plain credential variable that is unset, empty or holds the registered credential, a Warden's credential variable that is unset, empty or holds the registered or the plain credential, a bad key file, a lease left in `leases/` that cannot be removed, an address it cannot bind). Otherwise it runs until stopped.
 
 ## The action
 
