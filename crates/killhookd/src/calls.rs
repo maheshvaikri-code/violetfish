@@ -8,7 +8,9 @@
 //! outcome received. Kill orders are read from the `order` records every
 //! issuer writes. A `call_refused` entry that names a released call takes it
 //! out: the gate logged its release, then found a latch and refused it
-//! (D-265), so it never left.
+//! (D-265), so it never left. So does a `call_closed` entry whose stage is
+//! `before_sending`: a hold or kill shut the gate's client down after the
+//! release and before the call was sent (D-270).
 
 use crate::paths::Paths;
 use killhook_proto::covers;
@@ -177,6 +179,13 @@ impl Index {
             // A call refused after its release was logged is not a released
             // call (D-265).
             Some("call_refused") => {
+                if self.calls.remove(call_id).is_some() {
+                    self.order.retain(|id| id != call_id);
+                }
+            }
+            // A call a hold or kill closed before it was sent: it never
+            // left either (D-270). One closed later stays: it was sent.
+            Some("call_closed") if text("stage") == Some("before_sending") => {
                 if self.calls.remove(call_id).is_some() {
                     self.order.retain(|id| id != call_id);
                 }

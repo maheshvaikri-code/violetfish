@@ -740,6 +740,12 @@ struct Meter {
     tripped: Option<String>,
     /// The order the run is stopped by, once the gate knows it (D-263).
     tripped_by: Option<String>,
+    /// How many times a hold or kill has shut the HTTP client down (D-146),
+    /// and the order that last did. A call compares the count it was
+    /// admitted under with the count when it fails, to tell a call the
+    /// shutdown closed from one that failed on its own (D-270).
+    closes: u64,
+    closed_by: Option<String>,
     calls: u64,
     refused: u64,
     input_tokens: u64,
@@ -1266,6 +1272,8 @@ impl Proxy {
             if meter.tripped_by.is_none() {
                 meter.tripped_by = order.map(str::to_string);
             }
+            meter.closes += 1;
+            meter.closed_by = order.map(str::to_string);
             meter.throttle = None;
             self.state.turns.notify_all();
             std::mem::replace(&mut *self.state.agent.lock().unwrap(), new_agent())
@@ -1761,6 +1769,32 @@ struct NotReleased {
     call_id: Option<String>,
 }
 
+/// Whether ureq refused a request because its agent was shut down, which it
+/// checks before it makes or takes a connection and before anything is
+/// written to one: the request was never sent (D-270).
+fn shut_before_sending(error: &ureq::Error) -> bool {
+    matches!(error, ureq::Error::Io(e)
+        if e.kind() == io::ErrorKind::NotConnected && e.to_string() == "Agent is shut down")
+}
+
+/// Logs that a hold or kill closed a released call on a route that is not
+/// MCP (D-270): `stage` is `before_sending`, `before_answer` or
+/// `during_answer`. VioletFish's own entry. One that cannot be written is
+/// lost, as a release that cannot be logged is never sent.
+fn log_closed(gate: &Gate, call_id: &str, order: Option<&str>, stage: &str) {
+    let _ = crate::audit::append(
+        &gate.paths,
+        &json!({
+            "type": "call_closed",
+            "call_id": call_id,
+            "name": gate.name,
+            "order": order,
+            "stage": stage,
+            "at": crate::util::now_rfc3339(),
+        }),
+    );
+}
+
 /// Logs a refusal by the gate (D-263): VioletFish's own entry, which
 /// `audit::append` gives D-261's time. Nothing from the request: the route
 /// only when it is one the run has, since a route that is not may be a
@@ -2058,14 +2092,20 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     // uncounted, unless the run is held (D-62). An MCP message is not a model
     // call: never counted or metered, and refused only while held (D-199).
     let model_call = request.method == "POST" && !mcp_route;
-    let (admitted, agent) = {
+    let (admitted, agent, closes) = {
         let mut meter = state.meter.lock().unwrap();
         let admitted = if model_call {
             meter.admit(&state.config, hash, model.as_deref())
         } else {
             meter.pass_other()
         };
-        (admitted, state.agent.lock().unwrap().clone())
+        (admitted, state.agent.lock().unwrap().clone(), meter.closes)
+    };
+    // The order whose hold or kill shut down the client this call was
+    // admitted with, if one has since (D-270).
+    let closed_by = || {
+        let meter = state.meter.lock().unwrap();
+        (meter.closes != closes).then(|| meter.closed_by.clone())
     };
     if let Err(refusal) = admitted {
         refused(refusal.reason, refusal.order.as_deref(), 403, None);
@@ -2086,6 +2126,8 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     let mut body = request.body;
     let mut token = None;
     let mut released = None;
+    // A released call on a route that is not MCP: its id, for `call_closed`.
+    let mut sent_call = None;
     match (class, &state.config.gate) {
         (Some(class), Some(gate)) if !mcp_route || mcp_call.is_some() => {
             let (digested, at) = match mcp_call {
@@ -2106,6 +2148,7 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
                         });
                     } else {
                         token = Some(signed);
+                        sent_call = Some((gate, call_id));
                     }
                 }
                 Err(not) => {
@@ -2178,7 +2221,7 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         None => agent,
     };
     // Neither error is repeated: it may hold the URL, and with it a key.
-    let outcome = builder.body(body).ok().and_then(|upstream_request| {
+    let outcome = builder.body(body).ok().map(|upstream_request| {
         let upstream_request = match &released {
             Some(call) => agent
                 .configure_request(upstream_request)
@@ -2186,11 +2229,56 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
                 .build(),
             None => upstream_request,
         };
-        agent.run(upstream_request).ok()
+        agent.run(upstream_request)
     });
     let mut response = match outcome {
-        Some(response) => response,
-        None => {
+        Some(Ok(response)) => response,
+        Some(Err(error)) if sent_call.is_some() && closed_by().is_some() => {
+            // A hold or kill shut the client down after this call's
+            // release was logged (D-270). Refused before any connection
+            // was made, it was never sent.
+            let order = closed_by().flatten();
+            let unsent = shut_before_sending(&error);
+            if let Some((gate, call_id)) = &sent_call {
+                log_closed(
+                    gate,
+                    call_id,
+                    order.as_deref(),
+                    if unsent {
+                        "before_sending"
+                    } else {
+                        "before_answer"
+                    },
+                );
+            }
+            if model_call {
+                state.meter.lock().unwrap().complete(
+                    &state.config,
+                    hash,
+                    false,
+                    None,
+                    model.as_deref(),
+                );
+            }
+            if unsent {
+                return refuse(
+                    &mut writer,
+                    None,
+                    &format!(
+                        "{} was stopped by order {} after this call was released and before it left, so it was not sent",
+                        state.config.gate.as_ref().map_or("the run", |g| g.name.as_str()),
+                        order.as_deref().unwrap_or("unknown"),
+                    ),
+                );
+            }
+            return respond_json(
+                &mut writer,
+                "502 Bad Gateway",
+                "upstream_unreachable",
+                &format!("could not reach the provider on route `{route}`"),
+            );
+        }
+        _ => {
             if model_call {
                 state.meter.lock().unwrap().complete(
                     &state.config,
@@ -2264,6 +2352,8 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     }
 
     let mut scanner = UsageScanner::new(&content_type);
+    // Whether the answer failed on the receiver's side, not the agent's.
+    let mut cut = false;
     // Pass the body through as it arrives, so a stream stays a stream.
     let passed = (|| -> io::Result<()> {
         writer.write_all(head.as_bytes())?;
@@ -2273,7 +2363,7 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         let mut reader = response.body_mut().as_reader();
         let mut chunk = [0u8; 16 * 1024];
         loop {
-            let n = reader.read(&mut chunk)?;
+            let n = reader.read(&mut chunk).inspect_err(|_| cut = true)?;
             if n == 0 {
                 break;
             }
@@ -2286,6 +2376,12 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         writer.write_all(b"0\r\n\r\n")?;
         writer.flush()
     })();
+    // A hold or kill closed the answer of a released call (D-270).
+    if let (true, Some((gate, call_id))) = (passed.is_err() && cut, &sent_call) {
+        if let Some(order) = closed_by() {
+            log_closed(gate, call_id, order.as_deref(), "during_answer");
+        }
+    }
     // Whatever was used is counted, even if the agent hung up half way.
     if model_call {
         let trip = state.meter.lock().unwrap().complete(
