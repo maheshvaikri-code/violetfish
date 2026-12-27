@@ -2128,6 +2128,7 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
     command.env_remove(crate::pause::SWITCH);
     command.env_remove(crate::pause::RELEASE_SWITCH);
     command.env_remove(crate::pause::HALT_REPORT_SWITCH);
+    command.env_remove(crate::pause::UNLATCH_SWITCH);
     for (name, _) in std::env::vars_os() {
         if name
             .to_str()
