@@ -3050,6 +3050,77 @@ mod tests {
         }
     }
 
+    /// X4 (D-200, D-204): `--check <route>=leased` is accepted;
+    /// `compensable` needs `--undo` on the same route, `--undo` needs a
+    /// route checked as compensable, and both go to the supervisor.
+    #[test]
+    fn leased_is_accepted_and_compensable_needs_an_undo_on_its_route() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let with = |more: &[&str]| {
+            let mut list = vec![
+                "--upstream",
+                "recv=http://127.0.0.1:7171",
+                "--key-env",
+                "K@recv",
+            ];
+            list.extend_from_slice(more);
+            list.extend_from_slice(&["--", "sh"]);
+            parse_run(&args(&list))
+        };
+        let undo = "recv=POST /undo/{call_id}";
+        let parsed = with(&["--check", "recv=leased"]).unwrap();
+        assert!(
+            parsed.proxy_args.join(" ").contains("--check recv=leased"),
+            "{:?}",
+            parsed.proxy_args
+        );
+        let error = with(&["--check", "recv=compensable"]).unwrap_err();
+        assert!(
+            error.contains("--check recv=compensable needs --undo recv="),
+            "{error}"
+        );
+        let parsed = with(&["--check", "recv=compensable", "--undo", undo]).unwrap();
+        let at = parsed
+            .proxy_args
+            .iter()
+            .position(|arg| arg == "--undo")
+            .expect("--undo goes to the supervisor");
+        assert_eq!(parsed.proxy_args[at + 1], undo);
+        assert!(parsed
+            .proxy_args
+            .join(" ")
+            .contains("--check recv=compensable"));
+        for checked in [&["--check", "recv=final"][..], &[][..]] {
+            let mut more = checked.to_vec();
+            more.extend_from_slice(&["--undo", undo]);
+            let error = with(&more).unwrap_err();
+            assert!(
+                error.contains("--undo recv: route `recv` is not checked as compensable"),
+                "{more:?}: {error}"
+            );
+        }
+        let error = with(&[
+            "--check",
+            "recv=compensable",
+            "--undo",
+            "recv=GET /undo/{call_id}",
+        ])
+        .unwrap_err();
+        assert!(error.contains("--undo"), "{error}");
+        let error = with(&[
+            "--check",
+            "recv=compensable",
+            "--undo",
+            undo,
+            "--undo",
+            undo,
+        ])
+        .unwrap_err();
+        assert!(error.contains("--undo recv: given twice"), "{error}");
+    }
+
     #[test]
     fn order_args_need_valid_target_and_reason() {
         assert!(parse_order_args(&args(&["anl://alex/coder", "--reason", "stuck"])).is_ok());
