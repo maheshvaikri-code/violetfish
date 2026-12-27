@@ -106,29 +106,37 @@ pub struct Options {
     pub lease: LeaseTimes,
 }
 
+/// Whether `option` is one of `kh-receiver`'s options, each of which takes
+/// one value.
+pub fn is_option(option: &str) -> bool {
+    KNOWN.contains(&option)
+}
+
+/// Every option, each taking one value.
+const KNOWN: &[&str] = &[
+    "--listen",
+    "--address-file",
+    "--decoy-dir",
+    "--warden-key",
+    "--check-address",
+    "--credential-env",
+    "--plain-credential-env",
+    "--warden-credential-env",
+    "--also-listen",
+    "--event-log",
+    "--go-validity",
+    "--tries",
+    "--wait-limit",
+    "--commit-delay",
+    "--answer-timeout",
+    "--recheck",
+    "--lease-term",
+    "--lease-renew",
+    "--lease-duration",
+];
+
 /// Parses the arguments after the program name. An error is a usage error.
 pub fn parse(args: &[String]) -> Result<Options, String> {
-    const KNOWN: &[&str] = &[
-        "--listen",
-        "--address-file",
-        "--decoy-dir",
-        "--warden-key",
-        "--check-address",
-        "--credential-env",
-        "--plain-credential-env",
-        "--warden-credential-env",
-        "--also-listen",
-        "--event-log",
-        "--go-validity",
-        "--tries",
-        "--wait-limit",
-        "--commit-delay",
-        "--answer-timeout",
-        "--recheck",
-        "--lease-term",
-        "--lease-renew",
-        "--lease-duration",
-    ];
     let mut given: HashMap<&str, &str> = HashMap::new();
     let mut also_listen = Vec::new();
     let mut rest = args.iter();
