@@ -432,6 +432,24 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             ));
         }
     }
+    // An MCP route carries `pending` and `final` calls only: X4 builds
+    // `leased` and `compensable` for HTTP routes, and an undo is sent over
+    // HTTP only (D-79 kept for MCP, D-278).
+    for route in &mcp {
+        let class = checks
+            .iter()
+            .find(|(checked, _)| checked == route)
+            .map(|(_, class)| *class);
+        if let Some(
+            class @ (killhookd::proxy::Class::Leased | killhookd::proxy::Class::Compensable),
+        ) = class
+        {
+            return Err(format!(
+                "--mcp {route}: the {} class is not implemented on an MCP route: pending or final (D-79, D-278)",
+                class.as_str()
+            ));
+        }
+    }
     if mcp_drain.is_some() && mcp.is_empty() {
         return Err("--mcp-drain needs --mcp".to_string());
     }
