@@ -267,6 +267,9 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | X4-17 | End to end, Aroora: a leased call, renewals every 500 ms, then a kill (`cc.rs`) | The effect stays while renewals get go; gone within 1.5 s of the kill; one outcome, 0 (D-201, D-202, D-203) |
 | X4-18 | End to end, Aroora: a leased call, term 3 s, then a hold (`cc.rs`) | Still there 1.5 s after the hold; gone within 4.5 s (D-201) |
 | X4-19 | End to end, Aroora: a leased call, then the check service stopped (`cc.rs`) | Gone within 3.5 s, after the tries (D-201) |
+| X4-20 | `kh-receiver`, `leased` (`crates/kh-receiver/tests/leased.rs`, eleven tests, listed in its README) against a stub check service | The file while renewals get go; gone at an abort, after the tries with 24, at the term under waits or a hung check, at the duration; a wait renews nothing; steps as D-84; leftovers removed at start; the options' rules; one outcome (D-201 to D-203, D-276) |
+| X4-21 | `kh-receiver`, `compensable` and the undo (`crates/kh-receiver/tests/compensable.rs`, thirteen tests) | The file on go; the undo with the Warden's credential and a `final` token removes it, outcome 3; 4 when it cannot, 1 on abort or with nothing to undo; the credential allow-list (401, 403); an undo's call id an allow-list (404); 22 and 23 for undos; an undo waits for its call still in progress; start refusals with no credential printed (D-208, D-209, D-276) |
+| X4-22 | `kh-mcp-receiver` with each of `kh-receiver`'s lease and undo options (`kh_receivers_lease_and_undo_options_are_refused_at_start`) | Exit 2, naming the option (D-277) |
 
 ## Incident-replay suite (T1)
 
