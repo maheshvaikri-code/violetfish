@@ -1777,7 +1777,6 @@ fn below_another_supervisor(shared: &Shared, pid: i32) -> bool {
 /// What a supervisor reads of a process above a caller, or of the caller
 /// itself, to tell whether it belongs to another run (D-162).
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
 struct Above {
     pid: i32,
     /// Its arguments, if they could be read.
@@ -1791,7 +1790,6 @@ struct Above {
 /// above it, a `killhook run` anchor other than `my_anchor` above it, or
 /// its own control group a `killhook-<id>.service` unit of a run other
 /// than `my_run_id` (D-162).
-#[allow(dead_code)]
 fn another_run_above(
     caller: &Above,
     above: &[Above],
@@ -1799,8 +1797,54 @@ fn another_run_above(
     my_anchor: i32,
     my_run_id: &str,
 ) -> bool {
-    let _ = (caller, above, me, my_anchor, my_run_id);
-    false
+    let program = |argv: &[String]| {
+        argv.first()
+            .map(|first| first.rsplit('/').next().unwrap_or(first).to_string())
+    };
+    // A supervisor: `<violetfish> __supervise`, or `killhookd supervise`.
+    let supervisor = |argv: &[String]| {
+        argv.get(1).is_some_and(|a| a == "__supervise")
+            || (program(argv).as_deref() == Some("killhookd")
+                && argv.get(1).is_some_and(|a| a == "supervise"))
+    };
+    // An anchor: `<vf> killhook run`, whatever the program is called.
+    let anchor = |argv: &[String]| {
+        argv.get(1).is_some_and(|a| a == "killhook") && argv.get(2).is_some_and(|a| a == "run")
+    };
+    let other_unit = caller.cgroup.as_deref().is_some_and(|cgroup| {
+        cgroup
+            .lines()
+            .flat_map(|line| line.trim().split('/'))
+            .filter_map(|part| part.strip_prefix("killhook-")?.strip_suffix(".service"))
+            .any(|id| !id.is_empty() && id != my_run_id)
+    });
+    other_unit
+        || above.iter().any(|process| {
+            (process.pid != me && supervisor(&process.argv))
+                || (process.pid != my_anchor && anchor(&process.argv))
+        })
+}
+
+/// Whether what can be read of `pid` and its parents marks it as a process
+/// of another run (D-162): on Linux only, where they can be read.
+fn another_run_by_ancestry(shared: &Shared, pid: i32) -> bool {
+    let me = std::process::id() as i32;
+    // SAFETY: getppid takes no arguments and cannot fail.
+    let my_anchor = unsafe { libc::getppid() };
+    let caller = Above {
+        pid,
+        argv: Vec::new(),
+        cgroup: procs::cgroup(pid),
+    };
+    let above: Vec<Above> = procs::ancestors(pid)
+        .into_iter()
+        .map(|pid| Above {
+            pid,
+            argv: procs::argv(pid).unwrap_or_default(),
+            cgroup: None,
+        })
+        .collect();
+    another_run_above(&caller, &above, me, my_anchor, shared.tracker.run_id())
 }
 
 /// Classifies a caller and counts the process-table readings that took.
@@ -1823,7 +1867,9 @@ fn classify(shared: &Shared, stream: &UnixStream) -> Peer {
 ///   anyway; any other marker, or this run's marker on a process that is not
 ///   beneath this supervisor in subreaper mode, is another run.
 /// * Without a marker, a registered supervisor above the caller makes it
-///   another run. Anything else is the operator.
+///   another run; so does, on Linux, any other run's supervisor or anchor
+///   above it, whatever state directory it uses, or another run's systemd
+///   unit as its control group (D-162). Anything else is the operator.
 fn classify_caller(shared: &Shared, stream: &UnixStream) -> Peer {
     let Some(pid) = peer_pid(stream) else {
         return Peer::Unknown;
@@ -1837,6 +1883,7 @@ fn classify_caller(shared: &Shared, stream: &UnixStream) -> Peer {
         }
         Some(_) => Peer::OtherRun,
         None if below_another_supervisor(shared, pid) => Peer::OtherRun,
+        None if another_run_by_ancestry(shared, pid) => Peer::OtherRun,
         None => Peer::Operator,
     }
 }
@@ -1898,7 +1945,11 @@ fn handle(shared: &Shared, stream: UnixStream) {
             let taken = shared.outsiders.fetch_add(1, Ordering::SeqCst);
             let _slot = Slot(&shared.outsiders);
             if taken >= MAX_OUTSIDERS {
-                return send(refuse("the supervisor is busy; try again"));
+                // Marked, so that `vf` takes the other route for an order,
+                // as for a supervisor that does not answer (D-280).
+                let mut busy = refuse("the supervisor is busy; try again");
+                busy["busy"] = json!(true);
+                return send(busy);
             }
             let request = match read_request(stream, Duration::from_secs(2)) {
                 Some(Ok(request)) => request,
@@ -1911,6 +1962,23 @@ fn handle(shared: &Shared, stream: UnixStream) {
             // tell a supervisor that does not answer within 2 s (D-97).
             if record {
                 send(json!({ "received": true }));
+                // The signature, the key and its role are checked before the
+                // lock is taken, so that records no enrolled key signed are
+                // refused at once and cannot queue ahead of the operator's
+                // (#62). They are checked again under the lock.
+                let role = if op == Some("reset") {
+                    Role::Reset
+                } else {
+                    Role::Stop
+                };
+                let kind = op.unwrap_or("order");
+                let signed = match request.get("jws").and_then(Value::as_str) {
+                    Some(jws) => sign::verify(&shared.paths, jws, role).map(|_| ()),
+                    None => Err(format!("unsigned: a {kind} must arrive as a signed JWS")),
+                };
+                if let Err(reason) = signed {
+                    return send(refuse(&reason));
+                }
             }
             // Orders and resets hold the lock until the reply has been sent,
             // so the supervisor cannot exit between applying and reporting.
