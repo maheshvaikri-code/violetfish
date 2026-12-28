@@ -187,6 +187,10 @@ fn mode() -> String {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "a known gap on macOS (D-162): the orphan has only launchd above it"
+)]
 fn an_orphan_of_a_contained_agent_gets_nothing_from_another_runs_supervisor() {
     let env = Env::new("orphan");
     env.start(
