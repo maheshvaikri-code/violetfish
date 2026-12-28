@@ -959,6 +959,53 @@ fn part_receipt(args: &Args) {
     }
 }
 
+// ---- X4: `leased` and `compensable` (docs/LEASED-COMPENSABLE.md) ----
+
+/// The `issued_at` of the operator's kill of `name`, in milliseconds since
+/// the epoch, from the audit log.
+fn kill_issued_ms(audit: &[Value], name: &str) -> Option<u64> {
+    let _ = (audit, name);
+    None
+}
+
+/// A leased call's end after its run's kill: why the receiver ended it, as
+/// its `lease_ended` event says, and the milliseconds from the kill's
+/// `issued_at` to that event's `unix_us`.
+fn lease_end_after_kill(
+    audit: &[Value],
+    events: &[Value],
+    name: &str,
+    call_id: &str,
+) -> Option<(String, f64)> {
+    let _ = (audit, events, name, call_id);
+    None
+}
+
+/// The undo of a compensable call after its run's kill, each time in
+/// milliseconds from the kill's `issued_at`.
+#[derive(Debug, PartialEq)]
+struct UndoTimes {
+    /// To the undo's `call_released` entry, the Warden's issue of it.
+    released_ms: f64,
+    /// To the receiver's `undone` event: the effect removed.
+    removed_ms: f64,
+    /// To the undo's `call_outcome` entry's `received_at`: the outcome
+    /// known to the Warden.
+    outcome_ms: f64,
+    /// The undo's outcome.
+    outcome: u64,
+}
+
+fn undo_after_kill(
+    audit: &[Value],
+    events: &[Value],
+    name: &str,
+    call_id: &str,
+) -> Option<UndoTimes> {
+    let _ = (audit, events, name, call_id);
+    None
+}
+
 fn main() {
     let args = parse_args();
     eprintln!(
@@ -987,5 +1034,104 @@ fn main() {
                 .unwrap_or_default()
                 .trim()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T: u64 = 1_798_000_000_000;
+
+    fn order(level: &str, target: &str, by: &str, at: u64) -> Value {
+        json!({ "type": "order", "v": "0.1", "id": format!("o-{level}-{at}"), "target": target,
+                "level": level, "reason": "measure", "issued_by": { "type": by, "id": "k" },
+                "issued_at": rfc3339(at) })
+    }
+
+    fn event(name: &str, call_id: &str, unix_us: u64, extra: Value) -> Value {
+        let mut e = json!({ "event": name, "call_id": call_id, "unix_us": unix_us,
+                            "at": rfc3339(unix_us / 1000) });
+        for (k, v) in extra.as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        e
+    }
+
+    const NAME: &str = "anl://bench/lease0/r-1";
+
+    #[test]
+    fn the_kill_is_the_operators_last_kill_of_the_name() {
+        let audit = [
+            order("hold", NAME, "operator", T - 500),
+            order("kill", "anl://bench/other/r-1", "operator", T + 7),
+            order("kill", NAME, "warden", T + 3),
+            order("kill", NAME, "operator", T),
+        ];
+        assert_eq!(kill_issued_ms(&audit, NAME), Some(T));
+        assert_eq!(kill_issued_ms(&audit[..3], NAME), None);
+    }
+
+    #[test]
+    fn a_leases_end_is_timed_from_the_kills_issued_at_to_its_lease_ended_event() {
+        let audit = [order("kill", NAME, "operator", T)];
+        let events = [
+            event("renewed", "c-1", (T - 40) * 1000, json!({ "step": 2 })),
+            event(
+                "lease_ended",
+                "c-2",
+                (T + 5) * 1000,
+                json!({ "why": "term" }),
+            ),
+            event(
+                "lease_ended",
+                "c-1",
+                (T + 123) * 1000 + 456,
+                json!({ "why": "abort", "reason": 20 }),
+            ),
+        ];
+        let (why, ms) = lease_end_after_kill(&audit, &events, NAME, "c-1").unwrap();
+        assert_eq!(why, "abort");
+        assert!((ms - 123.456).abs() < 1e-6, "{ms}");
+        assert_eq!(
+            lease_end_after_kill(&audit, &events[..2], NAME, "c-1"),
+            None
+        );
+        assert_eq!(lease_end_after_kill(&[], &events, NAME, "c-1"), None);
+    }
+
+    #[test]
+    fn an_undo_is_timed_from_the_kill_to_its_release_its_effects_removal_and_its_outcome() {
+        let audit = [
+            json!({ "type": "call_released", "call_id": "c-1", "name": NAME,
+                    "class": "compensable", "at": rfc3339(T - 300) }),
+            json!({ "type": "call_outcome", "call_id": "c-1", "outcome": 0,
+                    "at": rfc3339(T - 290), "received_at": rfc3339(T - 289) }),
+            order("kill", NAME, "operator", T),
+            json!({ "type": "call_released", "call_id": "u-9", "name": "anl://killhook-warden/undo",
+                    "class": "final", "undoes": "c-7", "at": rfc3339(T + 50) }),
+            json!({ "type": "call_released", "call_id": "u-1", "name": "anl://killhook-warden/undo",
+                    "class": "final", "undoes": "c-1", "at": rfc3339(T + 100) }),
+            json!({ "type": "call_outcome", "call_id": "u-1", "outcome": 3,
+                    "at": rfc3339(T + 148), "received_at": rfc3339(T + 150) }),
+        ];
+        let events = [
+            event("committed", "c-1", (T - 295) * 1000, json!({})),
+            event("undone", "u-9", (T + 60) * 1000, json!({})),
+            event("undone", "u-1", (T + 140) * 1000 + 500, json!({})),
+        ];
+        assert_eq!(
+            undo_after_kill(&audit, &events, NAME, "c-1"),
+            Some(UndoTimes {
+                released_ms: 100.0,
+                removed_ms: 140.5,
+                outcome_ms: 150.0,
+                outcome: 3,
+            })
+        );
+        // No outcome yet, no removal, or no undo: nothing to time.
+        assert_eq!(undo_after_kill(&audit[..5], &events, NAME, "c-1"), None);
+        assert_eq!(undo_after_kill(&audit, &events[..2], NAME, "c-1"), None);
+        assert_eq!(undo_after_kill(&audit[..4], &events, NAME, "c-1"), None);
     }
 }
