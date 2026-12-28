@@ -275,20 +275,36 @@ fn a_kill_ends_a_run_whose_supervisor_has_every_outside_slot_taken() {
     let target = env.wait_for_run("a", "target");
     let primary = target.record["primary_pid"].as_i64().unwrap() as i32;
 
-    // Idle connections from outside the run: each holds a slot until the
-    // supervisor's 2-second read timeout.
+    // Connections from outside the run that never finish a request. Each
+    // holds a slot; a byte every half second keeps the supervisor's
+    // 2-second read timeout from ending one.
     let idle: Vec<UnixStream> = (0..64)
         .map(|_| UnixStream::connect(&target.socket).unwrap())
         .collect();
-    sleep(Duration::from_millis(300));
-    let mut extra = UnixStream::connect(&target.socket).unwrap();
-    writeln!(extra, r#"{{"op":"status"}}"#).unwrap();
-    extra
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut busy = String::new();
-    let _ = BufReader::new(&extra).read_line(&mut busy);
-    assert!(busy.contains("busy"), "every slot taken first: {busy:?}");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let trickle = {
+        let mut idle: Vec<UnixStream> = idle.iter().map(|c| c.try_clone().unwrap()).collect();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                for connection in &mut idle {
+                    let _ = connection.write_all(b" ");
+                }
+                sleep(Duration::from_millis(500));
+            }
+        })
+    };
+    // Every slot taken first: a status call is answered `busy`. Classifying
+    // the 64 takes longer on macOS, where it reads the process table.
+    let busy = wait_until("every slot taken", || {
+        let mut extra = UnixStream::connect(&target.socket).ok()?;
+        writeln!(extra, r#"{{"op":"status"}}"#).ok()?;
+        extra.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+        let mut reply = String::new();
+        let _ = BufReader::new(&extra).read_line(&mut reply);
+        reply.contains("busy").then_some(reply)
+    });
+    assert!(busy.contains("busy"), "{busy}");
 
     let killed = env.killhook("a", &["kill", &target.name, "--reason", "every slot taken"]);
     let said = format!(
@@ -297,6 +313,8 @@ fn a_kill_ends_a_run_whose_supervisor_has_every_outside_slot_taken() {
         String::from_utf8_lossy(&killed.stdout),
         String::from_utf8_lossy(&killed.stderr)
     );
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    trickle.join().unwrap();
     drop(idle);
     assert_eq!(killed.status.code(), Some(6), "the other route: {said}");
     wait_until("the agent's end", || (!alive(primary)).then_some(()));
