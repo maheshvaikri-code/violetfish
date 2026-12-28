@@ -417,6 +417,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kh-mcp-receiver"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "kh-receiver",
+ "libc",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "kh-receiver"
 version = "0.1.0"
 dependencies = [

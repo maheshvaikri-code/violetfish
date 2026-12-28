@@ -1,0 +1,19 @@
+{
+  "action": {
+    "method": "POST",
+    "target": "/mcp"
+  },
+  "agent_body": "{\"jsonrpc\": \"2.0\", \"id\": 7, \"method\": \"tools/call\", \"params\": {\"_meta\": {\"io.modelcontextprotocol/protocolVersion\": \"2026-07-28\"}, \"name\": \"append\", \"arguments\": {\"line\": \"a line from the MCP vector\"}}}",
+  "digested_body": "{\"jsonrpc\": \"2.0\", \"id\": 7, \"method\": \"tools/call\", \"params\": {\"_meta\": {\"dev.killhook/call-token\":\"\",\"io.modelcontextprotocol/protocolVersion\": \"2026-07-28\"}, \"name\": \"append\", \"arguments\": {\"line\": \"a line from the MCP vector\"}}}",
+  "forwarded_body": "{\"jsonrpc\": \"2.0\", \"id\": 7, \"method\": \"tools/call\", \"params\": {\"_meta\": {\"dev.killhook/call-token\":\"eyJhbGciOiJFZDI1NTE5Iiwia2lkIjoiay0xYWQyNjIyYTc0YzBjMWRhIiwidHlwIjoia2lsbGhvb2srandzIn0.eyJjbGFzcyI6ImZpbmFsIiwiZGlnZXN0IjoiNnBzWDNQVjF0cml3MmNNeVJJY016MV9QYkdoUElpZlRhblBnX2pOSWRiayIsImV4cGlyZXNfYXQiOiIyMDI2LTEyLTIxVDEyOjAwOjMwLjAwMFoiLCJpZCI6ImMtdmVjdG9yLW1jcC1maW5hbCIsIm5hbWUiOiJhbmw6Ly90ZXN0ZXIvYWdlbnQvci0xIiwidHlwZSI6ImNhbGwiLCJ2IjoiMC4xIn0.qjTs58vNaBcH3gM4WQCOhGEWK5TSIPzQ0PL-KD_DUnSoqNxkqLDjNj7Ql0Y0rH3nwvVyxKYWdoFtfE2uKJYcCQ\",\"io.modelcontextprotocol/protocolVersion\": \"2026-07-28\"}, \"name\": \"append\", \"arguments\": {\"line\": \"a line from the MCP vector\"}}}",
+  "jws": "eyJhbGciOiJFZDI1NTE5Iiwia2lkIjoiay0xYWQyNjIyYTc0YzBjMWRhIiwidHlwIjoia2lsbGhvb2srandzIn0.eyJjbGFzcyI6ImZpbmFsIiwiZGlnZXN0IjoiNnBzWDNQVjF0cml3MmNNeVJJY016MV9QYkdoUElpZlRhblBnX2pOSWRiayIsImV4cGlyZXNfYXQiOiIyMDI2LTEyLTIxVDEyOjAwOjMwLjAwMFoiLCJpZCI6ImMtdmVjdG9yLW1jcC1maW5hbCIsIm5hbWUiOiJhbmw6Ly90ZXN0ZXIvYWdlbnQvci0xIiwidHlwZSI6ImNhbGwiLCJ2IjoiMC4xIn0.qjTs58vNaBcH3gM4WQCOhGEWK5TSIPzQ0PL-KD_DUnSoqNxkqLDjNj7Ql0Y0rH3nwvVyxKYWdoFtfE2uKJYcCQ",
+  "payload": {
+    "class": "final",
+    "digest": "6psX3PV1triw2cMyRIcMz1_PbGhPIifTanPg_jNIdbk",
+    "expires_at": "2026-12-21T12:00:30.000Z",
+    "id": "c-vector-mcp-final",
+    "name": "anl://tester/agent/r-1",
+    "type": "call",
+    "v": "0.1"
+  }
+}

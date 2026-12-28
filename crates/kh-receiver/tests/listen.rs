@@ -7,7 +7,7 @@ mod common;
 use std::net::{IpAddr, TcpStream, UdpSocket};
 use std::time::Duration;
 
-use common::{random_string, run_to_exit, send, Answer, Decoy, Running, Stub};
+use common::{free_port, random_string, run_to_exit, send, Answer, Decoy, Running, Stub};
 
 const PLAIN_ENV: &str = "KHR_TEST_PLAIN_CREDENTIAL";
 
@@ -35,11 +35,12 @@ fn it_also_listens_on_a_named_address_and_still_on_loopback() {
     let stub = Stub::start(Answer::Go);
     let plain = random_string();
     let host = host_address();
+    // A port below the ephemeral range: port 0 is refused (D-222).
     let receiver = plain_receiver(
         &decoy,
         &stub,
         &plain,
-        &["--also-listen", &format!("{host}:0")],
+        &["--also-listen", &format!("{host}:{}", free_port())],
     );
     let addresses = receiver.addresses();
     assert_eq!(addresses.len(), 2, "{addresses:?}");
@@ -78,11 +79,15 @@ fn an_address_it_cannot_bind_stops_it_at_start() {
     let address_file = std::env::temp_dir().join(common::unique_id("kh-receiver-addr"));
     let mut args = common::base_args(&decoy.dir, "http://127.0.0.1:9/check", &address_file);
     // An address of the documentation range, which this machine does not
-    // hold.
-    args.extend(["--also-listen".to_string(), "192.0.2.1:0".to_string()]);
+    // hold, on a port below the ephemeral range (D-222).
+    let unheld = format!("192.0.2.1:{}", free_port());
+    args.extend(["--also-listen".to_string(), unheld.clone()]);
     let output = run_to_exit(&args, Some(&random_string()));
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let said = String::from_utf8_lossy(&output.stderr);
-    assert!(said.contains("cannot listen on 192.0.2.1:0"), "{said}");
+    assert!(
+        said.contains(&format!("cannot listen on {unheld}")),
+        "{said}"
+    );
     assert!(!address_file.exists(), "the address file was written");
 }

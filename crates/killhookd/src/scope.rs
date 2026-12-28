@@ -8,7 +8,12 @@
 //! - signals: processes outside the run cannot be signalled from inside it,
 //!   so the agent cannot kill or resume against its supervisor;
 //! - abstract Unix sockets created outside the run cannot be reached;
-//! - TCP connections only to the allowed ports.
+//! - TCP connections only to the allowed ports;
+//! - TCP binds only to port 0 and the ports on the bind list (D-220,
+//!   D-221), so that the agent cannot take a stopped receiving system's or
+//!   check service's port. `listen()` on an unbound socket is not a bind,
+//!   and gets a free port from the ephemeral range whatever the rule says;
+//!   `run --check` refuses guarded ports in that range (D-222).
 //!
 //! A system-call filter adds what Landlock cannot express: which kinds of
 //! socket may be made at all. UDP is not restricted.
@@ -33,8 +38,12 @@ pub struct FileScope {
     /// sandbox.
     pub allow_unix_sockets: bool,
     /// The TCP ports the agent may connect to, on any address. `None` means
-    /// any port. Binding is not restricted: agents start local servers.
+    /// any port.
     pub tcp_ports: Option<Vec<u16>>,
+    /// The TCP ports the agent may bind, on any address, besides port 0,
+    /// which is always allowed (D-221). `None` means binding is not
+    /// restricted; every contained run restricts it (D-220).
+    pub bind_ports: Option<Vec<u16>>,
 }
 
 /// TCP ports a contained agent may connect to unless the operator allows
@@ -78,6 +87,7 @@ impl FileScope {
             protected: Vec::new(),
             allow_unix_sockets: false,
             tcp_ports: Some(DEFAULT_TCP_PORTS.to_vec()),
+            bind_ports: Some(Vec::new()),
         }
     }
 
@@ -265,12 +275,25 @@ mod imp {
                 .set_compatibility(CompatLevel::HardRequirement)
                 .handle_access(AccessFs::from_all(REQUIRED))?;
             if scope.tcp_ports.is_some() {
-                // Connecting only. Binding stays free: agents start servers.
                 ruleset = ruleset.handle_access(AccessNet::ConnectTcp)?;
             }
-            let ports = scope.tcp_ports.iter().flatten().map(|port| {
-                Ok::<_, landlock::RulesetError>(NetPort::new(*port, AccessNet::ConnectTcp))
-            });
+            let binds = super::bind_rule_ports(scope);
+            if binds.is_some() {
+                // Binding only to port 0 and the listed ports (D-220).
+                ruleset = ruleset.handle_access(AccessNet::BindTcp)?;
+            }
+            let ports = scope
+                .tcp_ports
+                .iter()
+                .flatten()
+                .map(|port| NetPort::new(*port, AccessNet::ConnectTcp))
+                .chain(
+                    binds
+                        .into_iter()
+                        .flatten()
+                        .map(|port| NetPort::new(port, AccessNet::BindTcp)),
+                )
+                .map(Ok::<_, landlock::RulesetError>);
             ruleset
                 .scope(Scope::Signal | Scope::AbstractUnixSocket)?
                 .create()?
@@ -359,6 +382,45 @@ pub use imp::Prepared;
 /// all of it; nothing is ever enforced partially.
 pub fn prepare(scope: &FileScope) -> Result<Prepared, String> {
     imp::prepare(scope)
+}
+
+/// The ports the Landlock bind rule allows for a scope: port 0, then each
+/// listed port. `None` when binding is not restricted.
+pub fn bind_rule_ports(scope: &FileScope) -> Option<Vec<u16>> {
+    scope.bind_ports.as_ref().map(|listed| {
+        let mut ports = vec![0];
+        for port in listed {
+            if !ports.contains(port) {
+                ports.push(*port);
+            }
+        }
+        ports
+    })
+}
+
+/// Where Linux keeps the range of ports it hands out when a program does
+/// not name one: to `bind` with port 0, to `listen` on an unbound socket,
+/// and to outgoing connections. IPv6 uses it too.
+pub const EPHEMERAL_RANGE_FILE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
+
+/// Parses that file's text: two ports, the lower first.
+pub fn parse_port_range(text: &str) -> Option<(u16, u16)> {
+    let mut parts = text.split_whitespace();
+    let low: u16 = parts.next()?.parse().ok()?;
+    let high: u16 = parts.next()?.parse().ok()?;
+    (parts.next().is_none() && low >= 1 && low <= high).then_some((low, high))
+}
+
+/// This system's ephemeral port range (D-222). It belongs to the network
+/// namespace, which a contained agent shares with its supervisor.
+pub fn ephemeral_range() -> io::Result<(u16, u16)> {
+    let text = std::fs::read_to_string(EPHEMERAL_RANGE_FILE)?;
+    parse_port_range(&text).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{EPHEMERAL_RANGE_FILE} holds `{}`", text.trim()),
+        )
+    })
 }
 
 /// Directories that hold the system's resolver configuration when
@@ -596,6 +658,51 @@ mod tests {
         assert_eq!(FileScope::default().tcp_ports, None);
     }
 
+    /// D-220, D-221: the base scope restricts binding; its bind rule has port
+    /// 0 and each listed port, and nothing else.
+    #[test]
+    fn the_base_scope_binds_port_zero_and_the_listed_ports_only() {
+        assert_eq!(FileScope::system().bind_ports, Some(Vec::new()));
+        assert_eq!(bind_rule_ports(&FileScope::system()), Some(vec![0]));
+        let listed = FileScope {
+            bind_ports: Some(vec![8000, 5173]),
+            ..FileScope::system()
+        };
+        assert_eq!(bind_rule_ports(&listed), Some(vec![0, 8000, 5173]));
+        // Lifting the connect rule leaves the bind rule (D-226).
+        let open = FileScope {
+            tcp_ports: None,
+            ..listed.clone()
+        };
+        assert_eq!(bind_rule_ports(&open), Some(vec![0, 8000, 5173]));
+        // A scope built field by field restricts nothing it was not told to.
+        assert_eq!(bind_rule_ports(&FileScope::default()), None);
+    }
+
+    /// D-222: the range is read in the format of
+    /// `/proc/sys/net/ipv4/ip_local_port_range`.
+    #[test]
+    fn the_ephemeral_range_is_parsed_from_the_files_format() {
+        assert_eq!(parse_port_range("32768\t60999\n"), Some((32768, 60999)));
+        assert_eq!(parse_port_range("1024 65535"), Some((1024, 65535)));
+        for bad in [
+            "",
+            "32768",
+            "x y",
+            "60999\t32768",
+            "0\t100",
+            "1 70000",
+            "1 2 3",
+        ] {
+            assert_eq!(parse_port_range(bad), None, "{bad:?}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (low, high) = ephemeral_range().unwrap();
+            assert!(low <= high);
+        }
+    }
+
     #[test]
     fn resolver_link_target_is_made_readable() {
         let dir = std::env::temp_dir().join(format!("kh-resolv-{}", std::process::id()));
@@ -631,6 +738,7 @@ mod tests {
             protected: vec![PathBuf::from("/nonexistent/state")],
             allow_unix_sockets: false,
             tcp_ports: None,
+            bind_ports: None,
         };
         let profile = macos_profile(&scope);
         assert!(profile.starts_with("(version 1)\n(allow default)\n"));
@@ -716,6 +824,7 @@ mod tests {
             protected: vec![],
             allow_unix_sockets: false,
             tcp_ports: None,
+            bind_ports: None,
         };
         assert!(inside.exposes(state).is_some());
 
@@ -726,6 +835,7 @@ mod tests {
             protected: vec![],
             allow_unix_sockets: false,
             tcp_ports: None,
+            bind_ports: None,
         };
         assert_eq!(sibling.exposes(state), None);
     }

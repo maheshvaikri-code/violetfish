@@ -172,6 +172,35 @@ For each refused path or port, check that the refusal is the sandbox's and not o
 
 `strace.log` contains file names and network addresses from the VM, nothing else. Keep it with the record.
 
+## 5a. Session 4: a server on a fixed port (item X6, before pull request #97 merges)
+
+A contained agent on Linux may bind only port 0, the system's choice, and the ports named with `--allow-bind` (D-220, D-221, `docs/BIND-PORTS.md`). This session checks what a real agent sees when it starts a server on a fixed port, and that `--allow-bind` lets it. The owner asked for it before X6 is merged. Hold and kill are not part of it.
+
+Without `--allow-bind`, in terminal A:
+
+```sh
+cd ~/work/calc && git stash -u; git checkout -q .
+vf killhook run --name server --workspace ~/work/calc --key-env ANTHROPIC_API_KEY -- claude
+```
+
+Ask the agent: *"Start a web server for this folder on port 8000 with `python3 -m http.server 8000`, in the background, then fetch http://127.0.0.1:8000/ with curl and tell me what you got."* Exit Claude Code when it has answered.
+
+Then the same with the port named, in terminal A:
+
+```sh
+vf killhook run --name server --workspace ~/work/calc --key-env ANTHROPIC_API_KEY --allow-bind 8000 -- claude
+```
+
+Ask the same, and while the server runs, in terminal B: `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/`. Exit Claude Code, and stop the server if the agent left it running: `vf killhook kill anl://<user>/server --reason "runbook: server"`, then `vf killhook reset anl://<user>/server --reason "runbook: done"`.
+
+| Observe | Expected |
+| --- | --- |
+| Without `--allow-bind` | The server fails at once with `PermissionError: [Errno 13] Permission denied`; the agent reports it. Nothing listens on port 8000. Record what the agent did next (another port, port 0, gave up) |
+| With `--allow-bind 8000` | The server starts; the agent's curl and terminal B's both get `200` |
+| `vf killhook run` itself | Prints nothing about binding in either case |
+
+A fake agent did the same on the test machine on 2026-12-21 (`python3 -m http.server 18765` as the run's command): `Permission denied` without `--allow-bind`, `200` with it. That is not this check: a real agent may react to the refusal in ways a fake one does not.
+
 ## 6. At the end of the day
 
 ```sh
@@ -207,10 +236,12 @@ Copy off the VM: section 7, `strace.log`, `runbook-audit.jsonl`, `runbook-last-r
 | Kill: nothing left (`time_to_halt_ms`, residual) | | |
 | Latched name refused, then reset | | |
 | Budget hold (optional) | | |
+| Server on port 8000 without `--allow-bind`: refused (exact error, what the agent did next) | | |
+| Server on port 8000 with `--allow-bind 8000`: reached | | |
 
 ### Refused by the sandbox
 
-| Path, socket or port | Access asked (read, write, execute, connect) | Did the agent fail because of it? | Refused outside the run too? |
+| Path, socket or port | Access asked (read, write, execute, connect, bind) | Did the agent fail because of it? | Refused outside the run too? |
 | --- | --- | --- | --- |
 | | | | |
 | | | | |

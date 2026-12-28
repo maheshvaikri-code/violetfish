@@ -1343,7 +1343,9 @@ fn t2_an_order_whose_level_is_not_applied_leaves_no_trace() {
     let (name, identity) = waiting_run(&env, "t-level");
     hold_run(&env, &name, &identity);
     let later = now_ms() + 600_000;
-    for (level, says) in [("throttle", "not implemented"), ("pause", "unknown level")] {
+    // A throttle is built (item X2), but this run was started without
+    // `--throttle-rate`, so it cannot apply one (D-180).
+    for (level, says) in [("throttle", "--throttle-rate"), ("pause", "unknown level")] {
         let mut record = order(&name, level, &identity.kid, now_ms(), later);
         record["id"] = json!(format!("o-t{level}"));
         let reply = env.send(&json!({ "op": "order", "jws": identity.sign(&record) }));
@@ -1473,4 +1475,158 @@ fn u_a_hold_after_a_kill_is_refused_and_never_reported_held() {
         "{:?}",
         env.reports()
     );
+}
+
+// ---- #105: a reset every run accepted, whose latch was not removed ----
+
+/// The latches directory's mode, set and given back: one its owner cannot
+/// write keeps a reset from removing a latch. `vf` makes it 0700 again at
+/// start (`Paths::ensure`), so a test sets it while the reset is stopped.
+fn latches_mode(env: &Env, mode: u32) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = env.paths().latches();
+    let was = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+    was
+}
+
+fn status_latches(env: &Env) -> Vec<Value> {
+    let output = env.killhook(&["status", "--json"]);
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    status["latches"].as_array().unwrap().clone()
+}
+
+/// A held run, and a reset of it started in the background and stopped by
+/// `KILLHOOK_TEST_PAUSE_BEFORE_UNLATCH` once its supervisor has accepted
+/// it, before the latch is removed (D-269). Returns the run's name, the
+/// reset's `vf`, the pause file and the reset's id.
+fn reset_stopped_before_unlatch(env: &Env, label: &str) -> (String, Child, PathBuf, String) {
+    let (name, _) = waiting_run(env, label);
+    let held = env.killhook(&["hold", &name, "--reason", "look"]);
+    assert!(held.status.success(), "{held:?}");
+    assert_eq!(env.run_status().unwrap()["state"], "held");
+    let pause = env.root.join("unlatch-pause");
+    let reset = env
+        .vf()
+        .env("KILLHOOK_TEST_PAUSE_BEFORE_UNLATCH", &pause)
+        .args(["killhook", "reset", &name, "--reason", "carry on"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until("the reset to stop before it removes the latch", || {
+        pause.exists().then_some(())
+    });
+    let id = env
+        .audit()
+        .into_iter()
+        .rfind(|r| r["type"] == "reset")
+        .expect("the reset is in the log")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (name, reset, pause, id)
+}
+
+/// The latch on `name` keeps its state, `held`, and `status` shows it with
+/// reset `id`, which resumed `name`.
+fn assert_shown_with_reset(env: &Env, name: &str, id: &str) {
+    let latches = status_latches(env);
+    let entry = latches
+        .iter()
+        .find(|l| l["name"] == name)
+        .expect("the latch stays");
+    assert_eq!(entry["state"], "held", "{entry}");
+    assert_eq!(
+        entry["unfinished_reset"],
+        json!({ "id": id, "resumed": [name] }),
+        "{entry}"
+    );
+    let shown = String::from_utf8_lossy(&env.killhook(&["status"]).stdout).into_owned();
+    assert!(
+        shown.contains(&format!(
+            "reset {id} covers this latch and was accepted, but the latch stays: {name} resumed"
+        )) && shown.contains(&format!("`vf killhook reset {name}` removes the latch")),
+        "{shown}"
+    );
+}
+
+/// Another reset removes the latch, and a hold set after it shows no reset.
+fn assert_another_reset_finishes(env: &Env, name: &str) {
+    let again = env.killhook(&["reset", name, "--reason", "finish it"]);
+    assert!(again.status.success(), "{again:?}");
+    assert!(
+        String::from_utf8_lossy(&again.stdout).contains(&format!("{name} unlatched")),
+        "{again:?}"
+    );
+    assert!(
+        !status_latches(env).iter().any(|l| l["name"] == name),
+        "the latch stays"
+    );
+    assert_running(env);
+
+    let held = env.killhook(&["hold", name, "--reason", "look again"]);
+    assert!(held.status.success(), "{held:?}");
+    let latches = status_latches(env);
+    let entry = latches
+        .iter()
+        .find(|l| l["name"] == name)
+        .expect("the new hold's latch");
+    assert!(entry.get("unfinished_reset").is_none(), "{entry}");
+    let shown = String::from_utf8_lossy(&env.killhook(&["status"]).stdout).into_owned();
+    assert!(
+        !shown.contains("covers this latch and was accepted"),
+        "{shown}"
+    );
+}
+
+/// #105: every supervisor accepted the reset and resumed its run, and `vf`
+/// is lost before it removes the latch. The run is running and its latch
+/// stays, so the gate refuses its calls on checked routes and nothing new
+/// starts beneath it. `status` shows the latch with the reset its run
+/// accepted, while the reset waits and after `vf` is lost, until another
+/// reset removes the latch. A latch set after that is not shown with it
+/// (D-269).
+#[test]
+fn a_reset_its_runs_accepted_whose_latch_stays_is_shown_until_another_reset() {
+    let env = Env::new("reset-unfinished");
+    let (name, mut reset, pause, id) = reset_stopped_before_unlatch(&env, "unfinished");
+    assert_running(&env);
+    assert_shown_with_reset(&env, &name, &id);
+
+    // `vf` is lost there.
+    reset.kill().unwrap();
+    reset.wait().unwrap();
+    let _ = fs::remove_file(&pause);
+    assert_running(&env);
+    assert_shown_with_reset(&env, &name, &id);
+
+    assert_another_reset_finishes(&env, &name);
+}
+
+/// #105: every supervisor accepted the reset, and the latch cannot be
+/// removed after. The reset says so, that the same reset again removes it,
+/// and exits 1; `status` shows the latch with the reset (D-269).
+#[test]
+fn a_reset_whose_latch_cannot_be_removed_after_its_runs_accepted_says_so() {
+    let env = Env::new("reset-unremoved");
+    let (name, reset, pause, id) = reset_stopped_before_unlatch(&env, "unremoved");
+    let was = latches_mode(&env, 0o500);
+    fs::remove_file(&pause).unwrap();
+    let output = reset.wait_with_output().unwrap();
+    latches_mode(&env, was);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{stdout} {stderr}");
+    assert!(stdout.contains(&format!("{name} resumed")), "{stdout}");
+    assert!(
+        stderr.contains(&format!("every running agent accepted the reset {id}"))
+            && stderr.contains(&format!("the latch on {name} could not be removed"))
+            && stderr.contains(&format!("`vf killhook reset {name}` again removes it")),
+        "{stderr}"
+    );
+    assert_running(&env);
+    assert_shown_with_reset(&env, &name, &id);
+
+    assert_another_reset_finishes(&env, &name);
 }

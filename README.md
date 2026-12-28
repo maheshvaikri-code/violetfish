@@ -9,7 +9,7 @@
 
 Agent kill switch, powered by KillHook. Stop any AI agent, and prove it stopped.
 
-**Status: pre-release. Tested on Linux only; macOS support is written but has never been run on a Mac.** Contained runs (file and signal scope), hold, kill, reset, the latch, environment scrubbing, signed orders, named child agents, the model proxy with budget cap and loop breaker, and reports work and are tested with fake agents and a stub provider. One real coding agent, Claude Code, has been run through it on one machine against a real model provider, with hold and kill tested on it; Codex and Cursor have not. **Containment is not complete:** a contained agent on Linux can connect over TCP only to ports 53, 80, 443 and those you allow, but UDP is not controlled, local services on allowed ports stay reachable, and macOS has no network rule at all. **The decoy rule sees only the proxy:** a decoy string sent on a connection that does not pass through the model proxy, such as one straight to a provider or to a logging service, is not seen; holding the provider key only ensures that a model call sent that way is not authorised. The decoy rule is Linux-only, as holding the key is. See `docs/STATUS.md` before relying on anything.
+**Status: pre-release. Tested on Linux. On macOS the tests pass on GitHub's runners, which have System Integrity Protection (SIP) off; on a Mac with SIP on, the default, a kill or hold can miss a process that left the run and still report success (fix proposed, not built).** Contained runs (file and signal scope), hold, kill, reset, the latch, environment scrubbing, signed orders, named child agents, the model proxy with budget cap and loop breaker, and reports work and are tested with fake agents and a stub provider. One real coding agent, Claude Code, has been run through it on one machine against a real model provider, with hold and kill tested on it; Codex and Cursor have not. **Containment is not complete:** a contained agent on Linux can connect over TCP only to ports 53, 80, 443 and those you allow, but UDP is not controlled, local services on allowed ports stay reachable, and macOS has no network rule at all. **The decoy rule sees only the proxy:** a decoy string sent on a connection that does not pass through the model proxy, such as one straight to a provider or to a logging service, is not seen; holding the provider key only ensures that a model call sent that way is not authorised. The decoy rule is Linux-only, as holding the key is. See `docs/STATUS.md` before relying on anything.
 
 **Needs Linux 6.12 or later** for a contained run, the default. Check with `uname -r`. Ubuntu 24.04's stock 6.8 kernel is too old; see [Requirements](#requirements).
 
@@ -69,6 +69,10 @@ vf killhook run --name try -- sh -c 'echo hi > note.txt && cat note.txt'   # its
 
 To run a real agent, put its command after `--`, and see `docs/CLI.md` for what to allow it: `--env` for the variables it needs, `--allow-ro` for tools under your home, and the model proxy with a budget.
 
+## Troubleshooting
+
+- **"Permission denied" when the agent starts a server on a port.** A contained agent on Linux may bind only ports you name. Add `--allow-bind <port>` for each port it serves on, for example `vf killhook run --allow-bind 8000 -- python3 -m http.server 8000`. See "Troubleshooting" in `docs/CLI.md`.
+
 ## What it will do in 0.1
 
 ```
@@ -80,7 +84,7 @@ vf killhook reset anl://alex/coder        --reason "fixed"
 ```
 
 - The agent can write only its project folder and a private home, can read only those plus system locations and paths you allow, and gets only the environment variables you name.
-- `hold` freezes it. `kill` ends every process it started. If the run's supervisor does not answer within 2 seconds, `vf` reaches the run's processes itself, reports the result as `severed`, and exits with a status of its own (6) when nothing is left running; anything it could not stop is listed as residual, with status 5. See `docs/CLI.md` for every exit status.
+- `hold` freezes it. `kill` ends every process it started; on a Mac with SIP on, not one that left the run's process tree unseen (see the status above). If the run's supervisor does not answer within 2 seconds, `vf` reaches the run's processes itself, reports the result as `severed`, and exits with a status of its own (6) when nothing is left running; anything it could not stop is listed as residual, with status 5. See `docs/CLI.md` for every exit status.
 - A killed or held name cannot run again until you reset it. A `reset` whose outcome is unknown changes nothing.
 - Every order produces a report: what stopped, how long it took, and anything that could not be confirmed stopped.
 - A model proxy enforces a budget per run and holds an agent that repeats the same call.

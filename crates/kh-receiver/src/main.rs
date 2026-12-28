@@ -1,8 +1,9 @@
 //! `kh-receiver`: see `README.md` beside this crate's `Cargo.toml`.
 //!
 //! Exit status: 2 for a usage error, 1 when it cannot start (no decoy
-//! directory, no credential, a bad key, an address it cannot bind) or stops
-//! with an error. It otherwise runs until it is stopped.
+//! directory, no credential, a bad key, an address in the ephemeral port
+//! range or on port 0 (D-222), an address it cannot bind) or stops with an
+//! error. It otherwise runs until it is stopped.
 
 use std::process::ExitCode;
 

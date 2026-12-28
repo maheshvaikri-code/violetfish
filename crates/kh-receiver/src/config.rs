@@ -12,10 +12,11 @@ pub const USAGE: &str = "\
 Usage:
   kh-receiver --listen 127.0.0.1:<port> --decoy-dir <dir> --warden-key <file>
               --check-address http://127.0.0.1:<port>[/<path>] --credential-env <NAME>
-              [--plain-credential-env <NAME>] [--address-file <file>]
-              [--also-listen <IP>:<port>]... [--event-log <file>]
+              [--plain-credential-env <NAME>] [--warden-credential-env <NAME>]
+              [--address-file <file>] [--also-listen <IP>:<port>]... [--event-log <file>]
               [--go-validity <ms>] [--tries <n>] [--wait-limit <ms>]
-              [--commit-delay <ms>] [--answer-timeout <ms>] [--recheck <ms>]";
+              [--commit-delay <ms>] [--answer-timeout <ms>] [--recheck <ms>]
+              [--lease-term <ms>] [--lease-renew <ms>] [--lease-duration <ms>]";
 
 /// The times of the commit check, in milliseconds, and the number of tries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,28 @@ impl Default for Times {
     }
 }
 
+/// The times of a `leased` call, in milliseconds (D-202). The renewal
+/// interval is shorter than the term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseTimes {
+    /// How long a go keeps the effect: the watchdog's default interval.
+    pub term_ms: u64,
+    /// How often the receiver checks again to renew the lease.
+    pub renew_ms: u64,
+    /// The longest a lease lasts in all, from the go at step 1.
+    pub duration_ms: u64,
+}
+
+impl Default for LeaseTimes {
+    fn default() -> LeaseTimes {
+        LeaseTimes {
+            term_ms: 30_000,
+            renew_ms: 10_000,
+            duration_ms: 60_000,
+        }
+    }
+}
+
 /// Where checks and outcomes are sent (D-72): a loopback address and the
 /// path of the request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +82,9 @@ pub struct CheckAddress {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
-    /// The loopback address, always listened on.
+    /// The loopback address, always listened on. Its port, like every
+    /// `also_listen` port, must be below the ephemeral range, and not 0:
+    /// refused at start, not here, since the range is read then (D-222).
     pub listen: SocketAddr,
     /// More addresses to listen on, each named, such as Docker's bridge
     /// address, so that a container can reach the receiver (D-156).
@@ -74,28 +99,44 @@ pub struct Options {
     /// The variable holding a second, plain credential, accepted without a
     /// call token and never checked (D-150). None without the option.
     pub plain_credential_env: Option<String>,
+    /// The variable holding the Warden's own credential, the only one
+    /// accepted for an undo (D-209). None without the option: no undo.
+    pub warden_credential_env: Option<String>,
     pub times: Times,
+    pub lease: LeaseTimes,
 }
+
+/// Whether `option` is one of `kh-receiver`'s options, each of which takes
+/// one value.
+pub fn is_option(option: &str) -> bool {
+    KNOWN.contains(&option)
+}
+
+/// Every option, each taking one value.
+const KNOWN: &[&str] = &[
+    "--listen",
+    "--address-file",
+    "--decoy-dir",
+    "--warden-key",
+    "--check-address",
+    "--credential-env",
+    "--plain-credential-env",
+    "--warden-credential-env",
+    "--also-listen",
+    "--event-log",
+    "--go-validity",
+    "--tries",
+    "--wait-limit",
+    "--commit-delay",
+    "--answer-timeout",
+    "--recheck",
+    "--lease-term",
+    "--lease-renew",
+    "--lease-duration",
+];
 
 /// Parses the arguments after the program name. An error is a usage error.
 pub fn parse(args: &[String]) -> Result<Options, String> {
-    const KNOWN: &[&str] = &[
-        "--listen",
-        "--address-file",
-        "--decoy-dir",
-        "--warden-key",
-        "--check-address",
-        "--credential-env",
-        "--plain-credential-env",
-        "--also-listen",
-        "--event-log",
-        "--go-validity",
-        "--tries",
-        "--wait-limit",
-        "--commit-delay",
-        "--answer-timeout",
-        "--recheck",
-    ];
     let mut given: HashMap<&str, &str> = HashMap::new();
     let mut also_listen = Vec::new();
     let mut rest = args.iter();
@@ -158,6 +199,18 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         answer_timeout_ms: time("--answer-timeout", defaults.answer_timeout_ms, false)?,
         recheck_ms: time("--recheck", defaults.recheck_ms, false)?,
     };
+    let lease_defaults = LeaseTimes::default();
+    let lease = LeaseTimes {
+        term_ms: time("--lease-term", lease_defaults.term_ms, false)?,
+        renew_ms: time("--lease-renew", lease_defaults.renew_ms, false)?,
+        duration_ms: time("--lease-duration", lease_defaults.duration_ms, false)?,
+    };
+    if lease.renew_ms >= lease.term_ms {
+        return Err(format!(
+            "--lease-renew ({} ms) must be shorter than --lease-term ({} ms)",
+            lease.renew_ms, lease.term_ms
+        ));
+    }
     let credential_env = required("--credential-env")?;
     if credential_env.is_empty() || credential_env.contains('=') {
         return Err("--credential-env takes the name of an environment variable".into());
@@ -171,6 +224,18 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             return Err(
                 "--plain-credential-env must name another variable than --credential-env".into(),
             )
+        }
+        Some(name) => Some(name.to_string()),
+    };
+    let warden_credential_env = match given.get("--warden-credential-env") {
+        None => None,
+        Some(name) if name.is_empty() || name.contains('=') => {
+            return Err("--warden-credential-env takes the name of an environment variable".into())
+        }
+        Some(name) if *name == credential_env || plain_credential_env.as_deref() == Some(*name) => {
+            return Err("--warden-credential-env must name a variable of its own, \
+                 not that of --credential-env or --plain-credential-env"
+                .into())
         }
         Some(name) => Some(name.to_string()),
     };
@@ -189,7 +254,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         check_address: parse_check_address(required("--check-address")?)?,
         credential_env: credential_env.to_string(),
         plain_credential_env,
+        warden_credential_env,
         times,
+        lease,
     })
 }
 
@@ -414,6 +481,63 @@ mod tests {
         let at = public.iter().position(|a| a == "127.0.0.1:0").unwrap();
         public[at] = "172.17.0.1:7171".into();
         assert!(parse(&public).is_err());
+    }
+
+    /// D-202: the lease times and their defaults.
+    #[test]
+    fn the_lease_times_default_to_30_10_and_60_seconds() {
+        let lease = LeaseTimes::default();
+        assert_eq!(lease.term_ms, 30_000, "the watchdog's default interval");
+        assert_eq!(lease.renew_ms, 10_000, "a third of the term");
+        assert_eq!(lease.duration_ms, 60_000, "the longest a lease lasts");
+        assert_eq!(parse(&args(&[])).unwrap().lease, lease);
+        let options = parse(&args(&[
+            "--lease-term",
+            "2000",
+            "--lease-renew",
+            "500",
+            "--lease-duration",
+            "9000",
+        ]))
+        .unwrap();
+        assert_eq!(
+            options.lease,
+            LeaseTimes {
+                term_ms: 2000,
+                renew_ms: 500,
+                duration_ms: 9000
+            }
+        );
+        for bad in [
+            &["--lease-term", "0"][..],
+            &["--lease-renew", "0"],
+            &["--lease-duration", "0"],
+            &["--lease-renew", "30000"],
+            &["--lease-term", "500", "--lease-renew", "600"],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// D-209: the Warden's credential variable, optional and its own.
+    #[test]
+    fn a_warden_credential_variable_is_optional_and_its_own() {
+        assert_eq!(parse(&args(&[])).unwrap().warden_credential_env, None);
+        let options = parse(&args(&["--warden-credential-env", "KHR_WARDEN"])).unwrap();
+        assert_eq!(options.warden_credential_env.as_deref(), Some("KHR_WARDEN"));
+        for bad in ["", "A=B", "KHR_CRED"] {
+            assert!(
+                parse(&args(&["--warden-credential-env", bad])).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(parse(&args(&[
+            "--plain-credential-env",
+            "KHR_PLAIN",
+            "--warden-credential-env",
+            "KHR_PLAIN"
+        ]))
+        .is_err());
     }
 
     /// D-158: an optional event log.

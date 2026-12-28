@@ -112,6 +112,21 @@ struct Shared {
     /// The epoch of the latest hold or kill applied to this run, by anyone.
     last_stop: AtomicU64,
     proxy: Option<Proxy>,
+    /// The halt in force on the whole run, until it ends (D-170).
+    halt: Mutex<Option<Halt>>,
+    /// The reports of throttle orders applied at the run's start (D-188),
+    /// given again if `vf` delivers one of them too.
+    start_reports: Mutex<Vec<Value>>,
+}
+
+/// A halt the supervisor has accepted and not yet ended.
+#[derive(Debug, Clone)]
+struct Halt {
+    id: String,
+    reason: String,
+    deadline: String,
+    deadline_ms: u64,
+    issued_ms: Option<u64>,
 }
 
 /// Makes this process the adopter of orphaned descendants, so that a child
@@ -346,6 +361,75 @@ struct Accepted {
 const ALREADY_KILLED: &str =
     "already killed: the name is latched as killed or severed, and a hold cannot change that";
 
+/// Refusals for what the draft leaves open about a halt (`docs/HALT.md`).
+const HOLD_AND_HALT: &str = "a hold and a halt together are open in the draft and not built (D-178): this run is held or halting. Send a kill to stop it now";
+const SECOND_HALT: &str = "a second halt on a halting run is open in the draft and not built (D-179). Send a kill to stop it sooner";
+const DEADLINE_BEFORE_ISSUE: &str =
+    "a halt whose deadline is before its issued_at is open in the draft and not built (D-172)";
+const DEADLINE_AFTER_EXPIRY: &str =
+    "a halt whose deadline is after its expires_at is open in the draft and not built (D-172)";
+const CHILD_HALT: &str = "a halt of a child alone is not built: the gate is the run's model proxy, which cannot tell a child's calls from the run's (D-170). Halt the run, or kill the child";
+
+/// The checks on a halt that has passed the common ones: its deadline
+/// against its own times (D-172), its target (D-170), and the run's state
+/// (D-178, D-179).
+fn check_halt(shared: &Shared, payload: &Value, target: &str, expires: u64) -> Result<(), String> {
+    let time = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339)
+    };
+    let (Some(deadline), Some(issued)) = (time("deadline"), time("issued_at")) else {
+        return Err("a halt order must carry a deadline (draft Section 6.2, check 6)".to_string());
+    };
+    if deadline < issued {
+        return Err(DEADLINE_BEFORE_ISSUE.to_string());
+    }
+    if deadline > expires {
+        return Err(DEADLINE_AFTER_EXPIRY.to_string());
+    }
+    if !covers(target, &shared.spec.name) {
+        return Err(CHILD_HALT.to_string());
+    }
+    let state = *shared.state.lock().unwrap();
+    let child_held = shared
+        .children
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|child| child.state == NameState::Held);
+    match state {
+        NameState::Halting => Err(SECOND_HALT.to_string()),
+        NameState::Held => Err(HOLD_AND_HALT.to_string()),
+        _ if child_held => Err(HOLD_AND_HALT.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Refusals of a throttle the run cannot apply (`docs/THROTTLE.md` part 8).
+const CHILD_THROTTLE: &str = "a throttle applies at the run's gate, which serves the whole run, so it cannot throttle one child (D-187). Throttle the run, or hold the child";
+const NO_THROTTLE_RATE: &str = "this run was started without --throttle-rate, so it cannot be throttled: VioletFish has no default rate (D-180). Hold the run if it must stop";
+
+/// The checks on a throttle that has passed the common ones: it must cover
+/// the whole run (D-187), and the run must have a rate (D-180). Checked
+/// before the order is accepted, so a refusal leaves its id unused and the
+/// run's epoch as it was (D-91), whatever state the run is in.
+fn check_throttle(shared: &Shared, target: &str) -> Result<(), String> {
+    if !covers(target, &shared.spec.name) {
+        return Err(CHILD_THROTTLE.to_string());
+    }
+    if shared
+        .proxy
+        .as_ref()
+        .and_then(Proxy::throttle_rate)
+        .is_none()
+    {
+        return Err(NO_THROTTLE_RATE.to_string());
+    }
+    Ok(())
+}
+
 /// The reason a supervisor refuses a reset whose sender has gone (D-94).
 const GIVEN_UP: &str = "late: the command that sent it has given up waiting for an answer";
 
@@ -369,7 +453,7 @@ fn accept(
     let verified = sign::verify(&shared.paths, jws, role)?;
     let id = verified.payload.get("id").cloned().unwrap_or(Value::Null);
     let kid = verified.kid;
-    check(shared, kind, role, &kid, verified.payload, late)
+    check(shared, kind, role, &kid, verified.payload, late, now_ms())
         .map_err(|reason| log_refusal(shared, kind, &id, &kid, reason))
 }
 
@@ -525,7 +609,8 @@ fn shown(name: &str) -> String {
 }
 
 /// The checks on a signed record's content, in order: type and version,
-/// the members it may have, then what each member says.
+/// the members it may have, then what each member says. `now` is the time
+/// it is checked at.
 fn check(
     shared: &Shared,
     kind: &str,
@@ -533,6 +618,7 @@ fn check(
     kid: &str,
     payload: Value,
     late: bool,
+    now: u64,
 ) -> Result<Accepted, String> {
     let text = |key: &str| payload.get(key).and_then(Value::as_str);
     if text("type") != Some(kind) || text("v") != Some(PROTOCOL_VERSION) {
@@ -558,9 +644,21 @@ fn check(
     }
     if kind == "order" {
         match text("level").and_then(Level::parse) {
-            Some(Level::Kill | Level::Hold) => {}
-            Some(_) => return Err("this level is not implemented yet".to_string()),
+            Some(Level::Kill | Level::Hold | Level::Halt | Level::Throttle) => {}
             None => return Err("unknown level".to_string()),
+        }
+        // Checked on receipt (D-171): a halt must carry a deadline (6.2
+        // check 6), and any deadline must be a time (Section 5).
+        match payload.get("deadline") {
+            None if text("level") == Some("halt") => {
+                return Err(
+                    "a halt order must carry a deadline (draft Section 6.2, check 6)".to_string(),
+                )
+            }
+            Some(deadline) if deadline.as_str().and_then(parse_rfc3339).is_none() => {
+                return Err("order's deadline is not an RFC 3339 time".to_string());
+            }
+            _ => {}
         }
         if !text("require").is_some_and(|stage| STAGES.contains(&stage)) {
             return Err(
@@ -572,7 +670,6 @@ fn check(
     if text("issued_at").and_then(parse_rfc3339).is_none() {
         return Err(format!("{kind}'s issued_at is not an RFC 3339 time"));
     }
-    let now = now_ms();
     let expires = text("expires_at")
         .and_then(parse_rfc3339)
         .ok_or_else(|| format!("{kind} has no readable expiry"))?;
@@ -587,9 +684,19 @@ fn check(
     if !covers(target, run_name) && !covers(run_name, target) {
         return Err(format!("{kind} target does not cover this run"));
     }
-    // A hold cannot follow a kill (D-96).
-    if kind == "order" && text("level") == Some("hold") && already_killed(shared, target) {
+    // A hold or a halt cannot follow a kill (D-96).
+    let level = text("level").filter(|_| kind == "order");
+    if matches!(level, Some("hold" | "halt")) && already_killed(shared, target) {
         return Err(ALREADY_KILLED.to_string());
+    }
+    if level == Some("hold") && *shared.state.lock().unwrap() == NameState::Halting {
+        return Err(HOLD_AND_HALT.to_string());
+    }
+    if level == Some("halt") {
+        check_halt(shared, &payload, target, expires)?;
+    }
+    if level == Some("throttle") {
+        check_throttle(shared, target)?;
     }
     // A reset whose sender gave up was reported to the operator with its
     // outcome unknown; applying it now would be a result nobody reported
@@ -603,8 +710,9 @@ fn check(
         return Err(format!("replayed: this run has already acted on {id}"));
     }
     if role == Role::Reset && epoch <= shared.last_stop.load(Ordering::SeqCst) {
+        // Any order counts, a throttle too (§6.2 check 5, §9; D-186).
         return Err(
-            "superseded: this run was held or killed after the reset was issued".to_string(),
+            "superseded: an order was accepted for this run after the reset was issued".to_string(),
         );
     }
     sign::accept_record(
@@ -651,6 +759,23 @@ fn addressed(children: &[Child], target: &str) -> Vec<String> {
 }
 
 /// Checks an order and applies it. Returns the reply for the operator.
+/// On record when this supervisor applies an order to `name` (D-264): from
+/// here the gate refuses the run's calls, or slows them, and its processes
+/// are being stopped. VioletFish's own entry, which `audit::append` gives
+/// D-261's time; the report follows once the order's effect is known.
+fn log_applied(shared: &Shared, order: &str, name: &str, level: Level) {
+    let _ = audit::append(
+        &shared.paths,
+        &json!({
+            "type": "order_applied",
+            "order": order,
+            "name": name,
+            "level": level.as_str(),
+            "at": now_rfc3339(),
+        }),
+    );
+}
+
 fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
     let order = match accept(shared, request, "order", Role::Stop, late) {
         Ok(order) => order,
@@ -660,18 +785,33 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
             reply["latched"] = json!(true);
             return reply;
         }
+        // A throttle this run was applied at its start, delivered by `vf`
+        // as well: the two met as the run started (D-188).
+        Err(message) if message.starts_with("replayed") => {
+            return match started_with(shared, request) {
+                Some(report) => throttle_reply(shared, report),
+                None => refuse(&message),
+            };
+        }
         Err(message) => return refuse(&message),
     };
     // The level was checked before the order was accepted (D-91).
     let level = match order.payload["level"].as_str().and_then(Level::parse) {
         Some(level @ (Level::Kill | Level::Hold)) => level,
-        Some(_) => {
-            return refuse_record(shared, "order", &order, "this level is not implemented yet")
+        Some(Level::Halt) => return apply_halt(shared, &order),
+        Some(Level::Throttle) => {
+            let report = apply_throttle(shared, &order);
+            return throttle_reply(shared, report);
         }
         None => return refuse_record(shared, "order", &order, "unknown level"),
     };
     let issued_ms = order.payload["issued_at"].as_str().and_then(parse_rfc3339);
     let run_name = shared.spec.name.as_str();
+    // A kill of the whole run ends a halt in force (6.3: the highest level
+    // applies). The halt's own final report follows the kill's (D-170).
+    let overtaken = (level == Level::Kill && covers(&order.target, run_name))
+        .then(|| shared.halt.lock().unwrap().take())
+        .flatten();
 
     // (name, root pid, outcome) for each unit the order was applied to.
     let mut outcomes = Vec::new();
@@ -686,18 +826,22 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
             } else {
                 "held"
             };
-            proxy.halt(&format!("{verb} by order {}", order.id));
+            proxy.halt_for(Some(&order.id), &format!("{verb} by order {}", order.id));
         }
+        log_applied(shared, &order.id, run_name, level);
         let outcome = enforce(level, &|| shared.tracker.live_swept());
         outcomes.push((run_name.to_string(), shared.primary, outcome));
     } else if covers(run_name, &order.target) {
         let names = {
             let mut children = shared.children.lock().unwrap();
             refresh_children(&shared.tracker, &mut children);
-            children.retain(|c| !(c.ended && c.state == NameState::Running));
+            children.retain(|c| {
+                !(c.ended && matches!(c.state, NameState::Running | NameState::Throttled))
+            });
             addressed(&children, &order.target)
         };
         for name in names {
+            log_applied(shared, &order.id, &name, level);
             let outcome = enforce(level, &|| child_procs(shared, &name));
             let root = shared
                 .children
@@ -757,6 +901,10 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
             }
         }
         write_run_record(shared);
+        if let Some(halt) = overtaken {
+            let (_, _, outcome) = &outcomes[0];
+            reports.push(halt_report(shared, &halt, outcome.clone(), false));
+        }
     } else {
         let mut children = shared.children.lock().unwrap();
         for (name, _, (result, _, _)) in &outcomes {
@@ -770,36 +918,411 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
     json!({ "ok": true, "reports": reports })
 }
 
+/// Applies an accepted throttle of the whole run (item X2): the gate slows
+/// the run's calls to its rate (D-181), and the run and its running
+/// children show `throttled`, until a reset, the run's end or a higher
+/// level (D-183). On a run held, halting, killed or severed it changes
+/// nothing: the higher level applies, and replaces the throttle at once
+/// (§6.3, D-186). It never clears a latch or a trip, and never continues a
+/// process. Returns the report, which is on record.
+fn apply_throttle(shared: &Shared, order: &Accepted) -> Value {
+    let mut state = shared.state.lock().unwrap();
+    let result = match *state {
+        NameState::Running | NameState::Throttled => {
+            if let Some(proxy) = &shared.proxy {
+                proxy.throttle(&order.id);
+            }
+            log_applied(shared, &order.id, &shared.spec.name, Level::Throttle);
+            NameState::Throttled
+        }
+        higher => higher,
+    };
+    // On record before the state shows, as for every order.
+    let report = throttle_report(shared, &order.id, result);
+    if result == NameState::Throttled {
+        *state = NameState::Throttled;
+        for child in shared.children.lock().unwrap().iter_mut() {
+            if child.state == NameState::Running {
+                child.state = NameState::Throttled;
+            }
+        }
+        drop(state);
+        write_run_record(shared);
+    }
+    report
+}
+
+/// A throttle's report (D-185): one item for each route of the run's gate,
+/// at stage `applied`, since the draft gives no observation that confirms a
+/// throttle; no residual, no `time_to_halt_ms`, no `calls`.
+fn throttle_report(shared: &Shared, order: &str, result: NameState) -> Value {
+    let at = now_rfc3339();
+    let items: Vec<Value> = shared
+        .proxy
+        .as_ref()
+        .map(Proxy::route_kinds)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(route, checked)| {
+            json!({
+                "item": "grant",
+                "ref": format!("route:{route}"),
+                "kind": if checked { "tool" } else { "model" },
+                "stage": "applied",
+                "at": at,
+                "basis": "direct",
+                "window_ms": 0,
+            })
+        })
+        .collect();
+    let report = json!({
+        "type": "report",
+        "v": PROTOCOL_VERSION,
+        "id": names::new_report_id(),
+        "order": order,
+        "name": shared.spec.name,
+        "items": items,
+        "residual": [],
+        "result": result.as_str(),
+        "reported_by": reporter(),
+        "reported_at": now_rfc3339(),
+    });
+    let _ = audit::append(&shared.paths, &report);
+    report
+}
+
+/// The reply to a throttle: its report, and the run's rate for `vf` to show.
+fn throttle_reply(shared: &Shared, report: Value) -> Value {
+    json!({
+        "ok": true,
+        "reports": [report],
+        "rate_per_minute": shared.proxy.as_ref().and_then(Proxy::throttle_rate),
+    })
+}
+
+/// The report of the throttle in `request`, if this run was applied it at
+/// its start (D-188).
+fn started_with(shared: &Shared, request: &Value) -> Option<Value> {
+    let jws = request.get("jws").and_then(Value::as_str)?;
+    let verified = sign::verify(&shared.paths, jws, Role::Stop).ok()?;
+    let id = verified.payload.get("id")?.as_str()?;
+    shared
+        .start_reports
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|report| report["order"] == id)
+        .cloned()
+}
+
+/// The throttle orders whose records cover a run named `name` starting at
+/// `now`, verified as any order is (D-188): signed by a key enrolled for
+/// stop, of level throttle, and the order the record names. A record that
+/// fails is ignored, and said so: it can throttle nothing.
+fn start_throttles(paths: &Paths, name: &str, now: u64) -> Result<Vec<sign::Verified>, String> {
+    let records = crate::throttle::covering(paths, name, now)
+        .map_err(|e| format!("not startable: throttle records cannot be read: {e}"))?;
+    let mut orders = Vec::new();
+    for record in records {
+        match sign::verify(paths, &record.jws, Role::Stop) {
+            Ok(verified)
+                if verified.payload["level"] == "throttle"
+                    && verified.payload["id"] == record.order.as_str()
+                    && verified.payload["target"] == record.target.as_str() =>
+            {
+                orders.push(verified)
+            }
+            Ok(_) => eprintln!(
+                "killhookd: the throttle record of order {} does not match its signed order; ignored",
+                record.order
+            ),
+            Err(e) => eprintln!(
+                "killhookd: the throttle record of order {} is not a valid order ({e}); ignored",
+                record.order
+            ),
+        }
+    }
+    Ok(orders)
+}
+
+/// Applies at the run's start the throttle orders found before the agent
+/// started (D-188), each checked and accepted as if delivered at `now`, the
+/// time they were found. The gate was throttled before the agent started;
+/// if none is accepted, the throttle ends.
+fn apply_start_throttles(shared: &Shared, orders: Vec<sign::Verified>, now: u64) {
+    let _guard = shared.op.lock().unwrap();
+    let mut applied = false;
+    for verified in orders {
+        let id = verified.payload.get("id").cloned().unwrap_or(Value::Null);
+        match check(
+            shared,
+            "order",
+            Role::Stop,
+            &verified.kid,
+            verified.payload,
+            false,
+            now,
+        ) {
+            Ok(order) => {
+                let report = apply_throttle(shared, &order);
+                eprintln!(
+                    "killhook: {} starts throttled by order {}, which covers it",
+                    shared.spec.name, order.id
+                );
+                shared.start_reports.lock().unwrap().push(report);
+                applied = true;
+            }
+            Err(reason) => {
+                log_refusal(shared, "order", &id, &verified.kid, reason);
+            }
+        }
+    }
+    if !applied {
+        if let Some(proxy) = &shared.proxy {
+            proxy.end_throttle();
+        }
+    }
+}
+
+/// Accepts a halt of the whole run (D-170): new use is refused, use in
+/// flight goes on, and the deadline is watched by `watch_halt`. A halt
+/// received after its deadline is escalated at once (D-171).
+fn apply_halt(shared: &Shared, order: &Accepted) -> Value {
+    let run_name = shared.spec.name.as_str();
+    let deadline = order.payload["deadline"].as_str().unwrap_or_default();
+    let Some(deadline_ms) = parse_rfc3339(deadline) else {
+        return refuse_record(
+            shared,
+            "order",
+            order,
+            "order's deadline is not an RFC 3339 time",
+        );
+    };
+    if !covers(&order.target, run_name) {
+        return refuse_record(shared, "order", order, CHILD_HALT);
+    }
+    let halt = Halt {
+        id: order.id.clone(),
+        reason: order.payload["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        deadline: deadline.to_string(),
+        deadline_ms,
+        issued_ms: order.payload["issued_at"].as_str().and_then(parse_rfc3339),
+    };
+    // Known to the check service even when no issuer logged the order.
+    let _ = audit::append(
+        &shared.paths,
+        &json!({
+            "type": "halt_accepted",
+            "order": halt.id,
+            "target": order.target,
+            "name": run_name,
+            "deadline": halt.deadline,
+            "at": now_rfc3339(),
+        }),
+    );
+    if now_ms() >= deadline_ms {
+        log_applied(shared, &halt.id, run_name, Level::Halt);
+        return json!({ "ok": true, "reports": [escalate_halt(shared, halt)] });
+    }
+    // The gate refuses new calls; those in flight finish (Table 4). This is
+    // not the hold and kill path, which closes them (D-146, D-153).
+    if let Some(proxy) = &shared.proxy {
+        proxy.refuse_new_for(
+            Some(&halt.id),
+            &format!(
+                "halting by order {}: no new call is released until the halt ends",
+                halt.id
+            ),
+        );
+    }
+    log_applied(shared, &halt.id, run_name, Level::Halt);
+    let mut report = json!({
+        "type": "report",
+        "v": PROTOCOL_VERSION,
+        "id": names::new_report_id(),
+        "order": halt.id,
+        "name": run_name,
+        "items": [item(shared.primary, "applied", KILL_WINDOW)],
+        "residual": [],
+        "result": NameState::Halting.as_str(),
+        "reported_by": reporter(),
+        "reported_at": now_rfc3339(),
+    });
+    if let Some(calls) = crate::calls::report_calls(&shared.paths, run_name, None) {
+        report["calls"] = calls;
+    }
+    let _ = audit::append(&shared.paths, &report);
+    *shared.state.lock().unwrap() = NameState::Halting;
+    for child in shared.children.lock().unwrap().iter_mut() {
+        if !matches!(child.state, NameState::Killed | NameState::Severed) {
+            child.state = NameState::Halting;
+        }
+    }
+    *shared.halt.lock().unwrap() = Some(halt);
+    write_run_record(shared);
+    json!({ "ok": true, "reports": [report] })
+}
+
+/// Escalates a halt to a kill at its deadline, without a further order
+/// (6.3). The escalation goes on record first, as one `halt_escalated`
+/// entry, which the check service's index reads as a kill (D-177). Called
+/// with the operation lock held.
+fn escalate_halt(shared: &Shared, halt: Halt) -> Value {
+    let run_name = shared.spec.name.as_str();
+    let _ = audit::append(
+        &shared.paths,
+        &json!({
+            "type": "halt_escalated",
+            "order": halt.id,
+            "name": run_name,
+            "deadline": halt.deadline,
+            "at": now_rfc3339(),
+        }),
+    );
+    if let Some(proxy) = &shared.proxy {
+        proxy.halt_for(
+            Some(&halt.id),
+            &format!("killed by order {}: its halt reached its deadline", halt.id),
+        );
+    }
+    let outcome = enforce(Level::Kill, &|| shared.tracker.live_swept());
+    halt_report(shared, &halt, outcome, true)
+}
+
+/// The final report of a halt (D-175). With `finish`, the run's name is
+/// latched with the result, by the halt's order, and the run shows it; a
+/// kill that overtook the halt has done that already.
+///
+/// The latch comes first, then the report (D-267), as for a hold or a kill
+/// (D-257): a report in the log never proves a stop that the latch does not
+/// claim yet. A supervisor lost in between leaves the latch without its
+/// report: the anchor (D-59), or under systemd the service's stop command
+/// (D-60), then latches the name severed by an order of its own and reports
+/// that; with neither, `vf killhook status` shows the latch as claimed and
+/// not reported.
+fn halt_report(
+    shared: &Shared,
+    halt: &Halt,
+    (result, stage, residual): (NameState, &'static str, Vec<Value>),
+    finish: bool,
+) -> Value {
+    let run_name = shared.spec.name.as_str();
+    if finish {
+        let _ = latch::set(
+            &shared.paths,
+            &Latch {
+                name: run_name.to_string(),
+                state: result,
+                order: halt.id.clone(),
+                reason: halt.reason.clone(),
+                at: now_rfc3339(),
+            },
+        );
+        *shared.state.lock().unwrap() = result;
+        for child in shared.children.lock().unwrap().iter_mut() {
+            if child.state != NameState::Killed {
+                child.state = result;
+            }
+        }
+        write_run_record(shared);
+    }
+    let mut report = json!({
+        "type": "report",
+        "v": PROTOCOL_VERSION,
+        "id": names::new_report_id(),
+        "order": halt.id,
+        "name": run_name,
+        "items": [item(shared.primary, stage, KILL_WINDOW)],
+        "residual": residual,
+        "result": result.as_str(),
+        "reported_by": reporter(),
+        "reported_at": now_rfc3339(),
+    });
+    if stage == "confirmed" {
+        if let Some(issued) = halt.issued_ms {
+            report["time_to_halt_ms"] = json!(now_ms().saturating_sub(issued));
+        }
+    }
+    let until = now_ms() + KILL_WINDOW.as_millis() as u64;
+    if let Some(calls) = crate::calls::report_calls(&shared.paths, run_name, Some(until)) {
+        report["calls"] = calls;
+        report["reported_at"] = json!(now_rfc3339());
+    }
+    if finish {
+        // For tests only, between the two writes (D-267).
+        crate::pause::between_halt_writes();
+    }
+    let _ = audit::append(&shared.paths, &report);
+    report
+}
+
+/// Watches the deadline of the halt in force, and escalates it when it
+/// comes (6.3).
+fn watch_halt(shared: &Shared) {
+    loop {
+        thread::sleep(Duration::from_millis(20));
+        let due = |halt: &Option<Halt>| {
+            halt.as_ref()
+                .is_some_and(|halt| now_ms() >= halt.deadline_ms)
+        };
+        if !due(&shared.halt.lock().unwrap()) {
+            continue;
+        }
+        let _guard = shared.op.lock().unwrap();
+        let halt = {
+            let mut halt = shared.halt.lock().unwrap();
+            if !due(&halt) {
+                continue;
+            }
+            halt.take()
+        };
+        if let Some(halt) = halt {
+            if *shared.state.lock().unwrap() == NameState::Halting {
+                escalate_halt(shared, halt);
+            }
+        }
+    }
+}
+
 /// Holds the run because one of the supervisor's own rules tripped. The
 /// order is the supervisor's own, so it is logged but carries no signature:
 /// nothing accepts it over a socket.
 fn breaker_hold(shared: &Shared, trip: &Trip) {
     let _guard = shared.op.lock().unwrap();
-    if *shared.state.lock().unwrap() != NameState::Running {
+    // A throttled run is held as any run is; the hold replaces the throttle
+    // (D-183, D-186).
+    if !matches!(
+        *shared.state.lock().unwrap(),
+        NameState::Running | NameState::Throttled
+    ) {
         return;
     }
     let issued_ms = now_ms();
     let id = names::new_record_id("o");
     let run_name = shared.spec.name.as_str();
-    let _ = audit::append(
-        &shared.paths,
-        &json!({
-            "type": "order",
-            "v": PROTOCOL_VERSION,
-            "id": id,
-            "target": run_name,
-            "level": "hold",
-            "reason": trip.reason,
-            "issued_by": { "type": "rule", "id": trip.rule },
-            "issued_at": rfc3339(issued_ms),
-            "expires_at": rfc3339(issued_ms + 300_000),
-            "epoch": issued_ms,
-            "require": "confirmed",
-        }),
-    );
     shared.last_stop.fetch_max(issued_ms, Ordering::SeqCst);
-    // Latched first, so the name stays held even if this process is lost.
-    let _ = latch::set(
+    let order = json!({
+        "type": "order",
+        "v": PROTOCOL_VERSION,
+        "id": id,
+        "target": run_name,
+        "level": "hold",
+        "reason": trip.reason,
+        "issued_by": { "type": "rule", "id": trip.rule },
+        "issued_at": rfc3339(issued_ms),
+        "expires_at": rfc3339(issued_ms + 300_000),
+        "epoch": issued_ms,
+        "require": "confirmed",
+    });
+    // Latched first, so the name stays held even if this process is lost,
+    // and so that the gate and the check service, which read the latch,
+    // already treat the name as held once the order is in the audit log
+    // (D-258). The latch carries the order, unsigned, as a rule's are
+    // (D-259).
+    let _ = latch::set_carrying(
         &shared.paths,
         &Latch {
             name: run_name.to_string(),
@@ -808,12 +1331,16 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
             reason: trip.reason.clone(),
             at: rfc3339(issued_ms),
         },
+        &latch::Carried::Record(order.clone()),
     );
+    crate::pause::between_writes();
+    let _ = audit::append(&shared.paths, &order);
     // The proxy already refuses new calls; this closes those in flight
     // (D-146).
     if let Some(proxy) = &shared.proxy {
-        proxy.halt(&trip.reason);
+        proxy.halt_for(Some(&id), &trip.reason);
     }
+    log_applied(shared, &id, run_name, Level::Hold);
     let (result, stage, residual) = enforce(Level::Hold, &|| shared.tracker.live_swept());
     let mut report = json!({
         "type": "report",
@@ -916,6 +1443,8 @@ fn apply_reset(shared: &Shared, request: &Value, late: bool) -> Value {
     };
     let run_name = shared.spec.name.as_str();
     let mut resumed = Vec::new();
+    // Runs whose throttle the reset ended (D-183).
+    let mut unthrottled = Vec::new();
     let mut state = shared.state.lock().unwrap();
     let mut children = shared.children.lock().unwrap();
     let live = refresh_children(&shared.tracker, &mut children);
@@ -940,10 +1469,26 @@ fn apply_reset(shared: &Shared, request: &Value, late: bool) -> Value {
                 proxy.clear();
             }
             resumed.push(run_name.to_string());
+        } else if *state == NameState::Throttled {
+            // A reset that covers the run ends its throttle, whether or not
+            // it clears a latch (D-183). Nothing else changes.
+            if let Some(proxy) = &shared.proxy {
+                proxy.end_throttle();
+            }
+            *state = NameState::Running;
+            for child in children
+                .iter_mut()
+                .filter(|c| c.state == NameState::Throttled)
+            {
+                child.state = NameState::Running;
+            }
+            unthrottled.push(run_name.to_string());
         }
     } else if covers(run_name, &reset.target) {
         // A held run keeps its children held whatever is reset beneath it.
-        if *state == NameState::Running {
+        // A child of a throttled run goes back to being throttled with it.
+        if matches!(*state, NameState::Running | NameState::Throttled) {
+            let back = *state;
             for name in addressed(&children, &reset.target) {
                 if latched_above(shared, &name, &reset.target) {
                     continue;
@@ -952,7 +1497,7 @@ fn apply_reset(shared: &Shared, request: &Value, late: bool) -> Value {
                 let mut members = BTreeSet::new();
                 for child in children.iter_mut().filter(|c| covers(&name, &c.name)) {
                     if child.state == NameState::Held {
-                        child.state = NameState::Running;
+                        child.state = back;
                         woke = true;
                     }
                     members.extend(child.members.iter().copied());
@@ -982,10 +1527,11 @@ fn apply_reset(shared: &Shared, request: &Value, late: bool) -> Value {
             "type": "resumed",
             "reset": reset.id,
             "names": resumed,
+            "unthrottled": unthrottled,
             "at": now_rfc3339(),
         }),
     );
-    json!({ "ok": true, "resumed": resumed })
+    json!({ "ok": true, "resumed": resumed, "unthrottled": unthrottled })
 }
 
 /// Gives the calling process a name beneath the run, or beneath the child it
@@ -995,7 +1541,10 @@ fn register_child(shared: &Shared, peer: i32, request: &Value) -> Value {
     let Some(label) = request.get("label").and_then(Value::as_str) else {
         return refuse("register_child needs a label");
     };
-    if *shared.state.lock().unwrap() != NameState::Running {
+    // A throttled run still runs: a child registered beneath it is
+    // throttled with it, since its calls pass the run's gate (D-188).
+    let run_state = *shared.state.lock().unwrap();
+    if !matches!(run_state, NameState::Running | NameState::Throttled) {
         return refuse("the run is not running");
     }
     let mut children = shared.children.lock().unwrap();
@@ -1009,7 +1558,7 @@ fn register_child(shared: &Shared, peer: i32, request: &Value) -> Value {
         .filter(|c| c.members.contains(&peer))
         .max_by_key(|c| c.name.len());
     let parent_name = match parent {
-        Some(parent) if parent.state != NameState::Running => {
+        Some(parent) if !matches!(parent.state, NameState::Running | NameState::Throttled) => {
             return refuse("the parent agent is not running")
         }
         Some(parent) => parent.name.clone(),
@@ -1046,7 +1595,7 @@ fn register_child(shared: &Shared, peer: i32, request: &Value) -> Value {
         name: name.clone(),
         root: peer,
         members: BTreeSet::from([peer]),
-        state: NameState::Running,
+        state: run_state,
         ended: false,
     });
     drop(children);
@@ -1117,7 +1666,7 @@ fn status(shared: &Shared) -> Value {
         .map(|c| {
             json!({
                 "name": c.name,
-                "state": if c.ended && c.state == NameState::Running { "ended" } else { c.state.as_str() },
+                "state": if c.ended && matches!(c.state, NameState::Running | NameState::Throttled) { "ended" } else { c.state.as_str() },
                 "root_pid": c.root,
                 "pids": c.members,
             })
@@ -1129,6 +1678,10 @@ fn status(shared: &Shared) -> Value {
             "name": shared.spec.name,
             "run_id": shared.spec.run_id,
             "state": state.as_str(),
+            "halt": shared.halt.lock().unwrap().as_ref().map(|halt| json!({
+                "order": halt.id,
+                "deadline": halt.deadline,
+            })),
             "primary_pid": shared.primary,
             "pids": pids,
             "children": children,
@@ -1405,6 +1958,15 @@ fn reap_children(window: Duration) {
 /// service's stop command tells a lost supervisor from a finished run.
 pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     crate::anchor::attach();
+    // For tests only, and read before anything else (D-257).
+    crate::pause::read_at_start("killhookd");
+    crate::pause::read_release_at_start("killhookd");
+    crate::pause::read_halt_report_at_start("killhookd");
+    let _ = crate::pause::test_switch(
+        "killhookd",
+        "KILLHOOK_TEST_START_DELAY_MS",
+        "the supervisor waits before it checks the latches at start, at most 10 seconds (D-56)",
+    );
     let live = crate::anchor::live_marker(&paths, &spec.run_id);
     let marked = !crate::anchor::in_service()
         || paths
@@ -1486,6 +2048,25 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
         }
         Err(e) => return refuse_start(format!("not startable: latches cannot be read: {e}")),
     }
+    // A throttle on a name above this run, whose order may still be applied,
+    // is applied at the start (D-188). Read after the record is written, as
+    // the latches are, so that either `vf` delivers the throttle to this run
+    // or this run finds its record.
+    let throttles_found_at = now_ms();
+    let start_throttles = match start_throttles(&paths, &spec.name, throttles_found_at) {
+        Ok(orders) => orders,
+        Err(why) => return refuse_start(why),
+    };
+    let rate = spec.proxy.as_ref().and_then(|config| config.throttle_rate);
+    if let (Some(first), None) = (start_throttles.first(), rate) {
+        // No default rate: it does not start unthrottled, which would
+        // loosen the order (D-180, D-188).
+        return refuse_start(format!(
+            "throttled by order {} on {}, which covers it, and a run beneath a throttle needs --throttle-rate: VioletFish has no default rate (D-180, D-188)",
+            first.payload["id"].as_str().unwrap_or("?"),
+            first.payload["target"].as_str().unwrap_or("?")
+        ));
+    }
 
     // The supervisor must outlive terminal signals aimed at the agent.
     set_signals(libc::SIG_IGN);
@@ -1502,6 +2083,11 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
         }
         None => (None, None),
     };
+    // Slowed from the agent's first call: the orders are accepted and
+    // reported once the run is set up, below.
+    if let (Some(first), Some(proxy)) = (start_throttles.first(), &proxy) {
+        proxy.throttle(first.payload["id"].as_str().unwrap_or("?"));
+    }
 
     // Build the file scope now and enforce it in the child just before the
     // agent starts.
@@ -1538,6 +2124,11 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
     // Held keys and decoys stay with the proxy: the agent has only the
     // keys' placeholders, and nothing of the decoys.
     command.env_remove(crate::decoy::VARIABLE);
+    // The supervisor's own switch, not the agent's (D-257).
+    command.env_remove(crate::pause::SWITCH);
+    command.env_remove(crate::pause::RELEASE_SWITCH);
+    command.env_remove(crate::pause::HALT_REPORT_SWITCH);
+    command.env_remove(crate::pause::UNLATCH_SWITCH);
     for (name, _) in std::env::vars_os() {
         if name
             .to_str()
@@ -1603,7 +2194,12 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
         applied: Mutex::new(BTreeSet::new()),
         last_stop: AtomicU64::new(0),
         proxy,
+        halt: Mutex::new(None),
+        start_reports: Mutex::new(Vec::new()),
     });
+    if !start_throttles.is_empty() {
+        apply_start_throttles(&shared, start_throttles, throttles_found_at);
+    }
     if let Some(trips) = trips {
         let for_breakers = Arc::clone(&shared);
         thread::spawn(move || {
@@ -1643,6 +2239,8 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
         let for_pipe = Arc::clone(&shared);
         thread::spawn(move || serve_register_pipe(&for_pipe, pipe));
     }
+    let for_halts = Arc::clone(&shared);
+    thread::spawn(move || watch_halt(&for_halts));
     let for_listener = Arc::clone(&shared);
     thread::spawn(move || {
         // One thread per connection, so a silent client cannot delay an order.
@@ -1685,6 +2283,27 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
     if shared.tracker.mode() == Mode::Subreaper {
         reap_children(Duration::from_secs(1));
     }
+    // A halt whose run ended before its deadline has completed (D-175).
+    let halt = shared.halt.lock().unwrap().take();
+    if let Some(halt) = halt {
+        if *shared.state.lock().unwrap() == NameState::Halting {
+            let outcome = if leftovers.is_empty() {
+                (NameState::Killed, "confirmed", Vec::new())
+            } else {
+                (
+                    NameState::Severed,
+                    "applied",
+                    residual_items(&leftovers, "window-elapsed"),
+                )
+            };
+            halt_report(&shared, &halt, outcome, true);
+        }
+    }
+    // The refusals past the cap not yet summed, before the run's end
+    // (D-266).
+    if let Some(proxy) = &shared.proxy {
+        proxy.flush_refusals();
+    }
     let final_state = *shared.state.lock().unwrap();
     let _ = audit::append(
         &shared.paths,
@@ -1712,6 +2331,16 @@ pub fn parse_port(value: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("--allow-port needs a port from 1 to 65535, not `{value}`"))
 }
 
+/// A TCP port a contained agent may bind besides port 0: 1 to 65535
+/// (D-221).
+pub fn parse_bind_port(value: &str) -> Result<u16, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| format!("--allow-bind needs a port from 1 to 65535, not `{value}`"))
+}
+
 /// Parses the arguments of `killhookd supervise`.
 pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut name = None;
@@ -1725,12 +2354,15 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut allow_unix_sockets = false;
     let mut allow_all_ports = false;
     let mut tcp_ports: Vec<u16> = Vec::new();
+    let mut bind_ports: Vec<u16> = Vec::new();
     // Each held key's variable, with the routes it may go to (D-141).
     let mut key_env: Vec<(String, Vec<String>)> = Vec::new();
     let mut register_dir: Option<PathBuf> = None;
     let mut decoys = false;
     let mut final_hold_ms = None;
     let mut token_expiry_ms = None;
+    let mut throttle_queue = None;
+    let mut mcp_drain_ms = None;
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
@@ -1783,6 +2415,7 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
                 .push(PathBuf::from(value)),
             "--register-dir" => register_dir = Some(PathBuf::from(value)),
             "--allow-port" => tcp_ports.push(parse_port(&value)?),
+            "--allow-bind" => bind_ports.push(parse_bind_port(&value)?),
             "--key-env" => key_env.push(proxy::parse_key_env(&value)?),
             "--upstream-key" => proxy
                 .get_or_insert_with(proxy::Config::default)
@@ -1815,8 +2448,32 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
                 .get_or_insert_with(proxy::Config::default)
                 .checks
                 .push(proxy::parse_check(&value)?),
+            // A compensable route's undo action (D-204), which `vf` has
+            // checked against the route's class.
+            "--undo" => proxy
+                .get_or_insert_with(proxy::Config::default)
+                .undos
+                .push(proxy::parse_undo(&value)?),
             "--final-hold" => final_hold_ms = Some(parse_ms("--final-hold", &value, 0)?),
             "--token-expiry" => token_expiry_ms = Some(parse_ms("--token-expiry", &value, 1)?),
+            // The rate a throttle slows the run to, set in advance (D-180),
+            // and the most calls that may wait (D-189).
+            "--throttle-rate" => {
+                proxy
+                    .get_or_insert_with(proxy::Config::default)
+                    .throttle_rate = Some(proxy::parse_throttle_rate(&value)?)
+            }
+            "--throttle-queue" => throttle_queue = Some(proxy::parse_throttle_queue(&value)?),
+            // A checked route that is an MCP endpoint (D-191), and how long
+            // a released MCP call's connection is kept (D-196).
+            "--mcp" => {
+                let config = proxy.get_or_insert_with(proxy::Config::default);
+                if config.mcp.contains(&value) {
+                    return Err(format!("--mcp {value}: given twice"));
+                }
+                config.mcp.push(value);
+            }
+            "--mcp-drain" => mcp_drain_ms = Some(parse_ms("--mcp-drain", &value, 1)?),
             other => return Err(format!("unknown option {other}")),
         }
         i += 2;
@@ -1861,6 +2518,23 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     if !killhook_proto::is_anl_name(&name) {
         return Err(format!("`{name}` is not a valid name"));
     }
+    if throttle_queue.is_some() && proxy.as_ref().and_then(|c| c.throttle_rate).is_none() {
+        return Err("--throttle-queue needs --throttle-rate".to_string());
+    }
+    // `vf` has checked these; refused here too, since an MCP route that is
+    // not checked would have nothing to do (D-191).
+    if let Some(config) = &proxy {
+        for route in &config.mcp {
+            if !config.checks.iter().any(|(checked, _)| checked == route) {
+                return Err(format!(
+                    "--mcp {route} needs --check {route}=<class> on the same route (D-191)"
+                ));
+            }
+        }
+    }
+    if mcp_drain_ms.is_some() && proxy.as_ref().is_none_or(|c| c.mcp.is_empty()) {
+        return Err("--mcp-drain needs --mcp".to_string());
+    }
     let paths = Paths::from_dirs(
         &state_dir.ok_or("--state-dir is required")?,
         &sock_dir.ok_or("--sock-dir is required")?,
@@ -1868,6 +2542,12 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     if let Some(config) = proxy.as_mut() {
         config.final_hold_ms = final_hold_ms.unwrap_or(proxy::DEFAULT_FINAL_HOLD_MS);
         config.token_expiry_ms = token_expiry_ms.unwrap_or(proxy::DEFAULT_TOKEN_EXPIRY_MS);
+        config.throttle_queue = throttle_queue;
+        config.mcp_drain_ms = mcp_drain_ms.unwrap_or(crate::mcp::DEFAULT_DRAIN_MS);
+        config.log = Some(proxy::RunLog {
+            paths: paths.clone(),
+            name: name.clone(),
+        });
         if !config.checks.is_empty() {
             // The Warden's key signs the call tokens (D-77).
             let key = crate::warden::load_or_create(&paths)
@@ -1889,6 +2569,9 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
             scope.allow_unix_sockets = allow_unix_sockets;
             // Only the ports named; none at all if none are.
             scope.tcp_ports = (!allow_all_ports).then_some(tcp_ports);
+            // Binding is always restricted, whatever the connect rule:
+            // port 0 and the ports named (D-220, D-221, D-226).
+            scope.bind_ports = Some(bind_ports);
             scope
         }),
         proxy,
@@ -1901,6 +2584,105 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D-191, D-196: `--mcp <route>` marks a checked route as an MCP
+    /// endpoint, `--mcp-drain` bounds a released call's drain, 5 minutes by
+    /// default; `--mcp` on a route that is not checked is refused.
+    #[test]
+    fn mcp_routes_and_their_drain_parse() {
+        let root = std::env::temp_dir().join(format!("kh-sup-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state").display().to_string();
+        let sock = root.join("sock").display().to_string();
+        let work = root.display().to_string();
+        let args = |extra: &[&str]| -> Vec<String> {
+            let mut list: Vec<String> = [
+                "--name",
+                "anl://tester/agent/r-1",
+                "--run-id",
+                "r-1",
+                "--workspace",
+                &work,
+                "--state-dir",
+                &state,
+                "--sock-dir",
+                &sock,
+                "--proxy",
+                "--upstream",
+                "tools=http://127.0.0.1:9",
+                "--check",
+                "tools=final",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            list.extend(extra.iter().map(|s| s.to_string()));
+            list.extend(["--".to_string(), "true".to_string()]);
+            list
+        };
+        let config = |extra: &[&str]| parse_args(&args(extra)).map(|(_, spec)| spec.proxy.unwrap());
+        let plain = config(&[]).unwrap();
+        assert!(plain.mcp.is_empty());
+        let marked = config(&["--mcp", "tools"]).unwrap();
+        assert_eq!(marked.mcp, ["tools"]);
+        assert_eq!(marked.mcp_drain_ms, crate::mcp::DEFAULT_DRAIN_MS);
+        assert_eq!(marked.mcp_drain_ms, 300_000);
+        let drained = config(&["--mcp", "tools", "--mcp-drain", "250"]).unwrap();
+        assert_eq!(drained.mcp_drain_ms, 250);
+        for bad in [
+            &["--mcp", "other"][..],
+            &["--mcp", "tools", "--mcp", "tools"],
+            &["--mcp-drain", "250"],
+            &["--mcp", "tools", "--mcp-drain", "0"],
+            &["--mcp", "tools", "--mcp-drain", "soon"],
+        ] {
+            assert!(config(bad).is_err(), "{bad:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D-220, D-221, D-226: a contained run's scope always restricts
+    /// binding, to the ports named with `--allow-bind` besides port 0, with
+    /// or without `--allow-all-ports`.
+    #[test]
+    fn the_scope_takes_the_bind_list() {
+        let spec = |extra: &[&str]| {
+            let mut args: Vec<String> = [
+                "--name",
+                "anl://tester/agent/r-1",
+                "--run-id",
+                "r-1",
+                "--workspace",
+                "/nonexistent/work",
+                "--state-dir",
+                "/nonexistent/state",
+                "--sock-dir",
+                "/nonexistent/sock",
+                "--ro",
+                "/usr",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            args.extend(extra.iter().map(|s| s.to_string()));
+            args.extend(["--".to_string(), "sh".to_string()]);
+            parse_args(&args).map(|(_, spec)| spec)
+        };
+        let binds = |extra: &[&str]| spec(extra).unwrap().scope.unwrap().bind_ports;
+        assert_eq!(binds(&[]), Some(vec![]));
+        assert_eq!(
+            binds(&["--allow-bind", "8000", "--allow-bind", "3000"]),
+            Some(vec![8000, 3000])
+        );
+        assert_eq!(
+            binds(&["--allow-all-ports", "--allow-bind", "8000"]),
+            Some(vec![8000])
+        );
+        for bad in ["0", "65536", "x"] {
+            let refused = spec(&["--allow-bind", bad]).map(|_| ()).unwrap_err();
+            assert!(refused.contains("--allow-bind"), "{bad}: {refused}");
+        }
+    }
 
     #[test]
     fn ext_names_follow_the_schema_pattern() {
@@ -1969,5 +2751,123 @@ mod tests {
         assert!(message.len() < 80, "{message}");
         assert!(message.ends_with("..."), "{message}");
         assert_eq!(shown("a\"b"), "\"a\\\"b\"");
+    }
+
+    /// D-267: a halt's ending, whether its result is `killed` or `severed`,
+    /// latches the name and shows the result on the run before it writes
+    /// the final report, so that a report in the log never proves a stop the
+    /// latch does not yet claim. The switch for tests stops it between the
+    /// two writes.
+    #[test]
+    fn a_halts_ending_latches_the_name_before_its_final_report_for_both_results() {
+        let root = std::env::temp_dir().join(format!("kh-sup-halt-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state").display().to_string();
+        let sock = root.join("sock").display().to_string();
+        let work = root.display().to_string();
+        let name = "anl://tester/agent/r-1";
+        let args: Vec<String> = [
+            "--name",
+            name,
+            "--run-id",
+            "r-1",
+            "--workspace",
+            &work,
+            "--state-dir",
+            &state,
+            "--sock-dir",
+            &sock,
+            "--",
+            "true",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (paths, spec) = parse_args(&args).unwrap();
+        paths.ensure().unwrap();
+        let pause = root.join("pause");
+        crate::pause::pause_halt_report_at(pause.clone());
+        let shared = Arc::new(Shared {
+            spec,
+            paths,
+            primary: std::process::id() as i32,
+            started_at: rfc3339(now_ms()),
+            tracker: Tracker::new(Mode::Observed, "r-1"),
+            state: Mutex::new(NameState::Halting),
+            children: Mutex::new(Vec::new()),
+            op: Mutex::new(()),
+            insiders: AtomicUsize::new(0),
+            outsiders: AtomicUsize::new(0),
+            reads_for_callers: AtomicU64::new(0),
+            applied: Mutex::new(BTreeSet::new()),
+            last_stop: AtomicU64::new(0),
+            proxy: None,
+            halt: Mutex::new(None),
+            start_reports: Mutex::new(Vec::new()),
+        });
+        let reports_for = |order: &str| -> Vec<Value> {
+            audit::read_all(&shared.paths)
+                .unwrap()
+                .into_iter()
+                .filter(|r| r["type"] == "report" && r["order"] == order)
+                .collect()
+        };
+        let residual = vec![
+            json!({ "item": "location", "ref": "pid:1", "kind": "process",
+                                    "last_state": "D", "why": "window-elapsed" }),
+        ];
+        for (result, stage, residual) in [
+            (NameState::Killed, "confirmed", Vec::new()),
+            (NameState::Severed, "applied", residual),
+        ] {
+            *shared.state.lock().unwrap() = NameState::Halting;
+            let issued = now_ms();
+            let halt = Halt {
+                id: names::new_record_id("o"),
+                reason: "test halt".to_string(),
+                deadline: rfc3339(issued + 60_000),
+                deadline_ms: issued + 60_000,
+                issued_ms: Some(issued),
+            };
+            let ending = {
+                let shared = Arc::clone(&shared);
+                let halt = halt.clone();
+                thread::spawn(move || halt_report(&shared, &halt, (result, stage, residual), true))
+            };
+            let until = Instant::now() + Duration::from_secs(10);
+            while !pause.exists() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                pause.exists(),
+                "the halt's ending never stopped between its writes"
+            );
+
+            // Between the two writes: the latch claims the result, the run
+            // shows it, and no report proves it yet.
+            let latched = latch::blocking(&shared.paths, name).unwrap();
+            let found = latched.as_ref().map(|l| (l.state, l.order.as_str()));
+            assert_eq!(
+                found,
+                Some((result, halt.id.as_str())),
+                "{}: the latch before the report",
+                result.as_str()
+            );
+            assert_eq!(*shared.state.lock().unwrap(), result);
+            assert!(
+                reports_for(&halt.id).is_empty(),
+                "{}: a report before the latch: {:?}",
+                result.as_str(),
+                reports_for(&halt.id)
+            );
+
+            std::fs::remove_file(&pause).unwrap();
+            let report = ending.join().unwrap();
+            assert_eq!(report["result"], result.as_str(), "{report}");
+            let logged = reports_for(&halt.id);
+            assert_eq!(logged.len(), 1, "{logged:?}");
+            assert_eq!(logged[0]["result"], result.as_str(), "{logged:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

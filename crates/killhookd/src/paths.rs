@@ -56,6 +56,11 @@ impl Paths {
         self.state.join("latches")
     }
 
+    /// Records of throttle orders, which are not latches (item X2, D-188).
+    pub fn throttles(&self) -> PathBuf {
+        self.state.join("throttles")
+    }
+
     pub fn audit(&self) -> PathBuf {
         self.state.join("audit.jsonl")
     }

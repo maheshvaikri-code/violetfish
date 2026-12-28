@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/kh-receiver", "crates/killhook-proto", "crates/killhookd", "crates/violetfish"]
+members = ["crates/kh-mcp-receiver", "crates/kh-receiver", "crates/killhook-proto", "crates/killhookd", "crates/violetfish"]
 
 [workspace.package]
 version = "0.1.0"

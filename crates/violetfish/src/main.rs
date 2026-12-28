@@ -1,14 +1,16 @@
 //! violetfish: the command-line tool. `vf` is an optional alias.
 //!
-//! Implements `killhook run | child | status | hold | kill | reset | report`
+//! Implements `killhook run | child | status | throttle | hold | halt |
+//! kill | reset | report`
 //! and `keys`. The command reference is docs/CLI.md.
 
 use killhook_proto::{covers, is_anl_prefix, NameState, PROTOCOL_VERSION};
+use killhookd::calls::Index;
 use killhookd::latch::{self, Latch};
 use killhookd::paths::Paths;
 use killhookd::scope::FileScope;
 use killhookd::sign::{self, Identity, Role};
-use killhookd::util::{now_ms, rfc3339};
+use killhookd::util::{now_ms, parse_rfc3339, rfc3339};
 use killhookd::{audit, client, names};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -69,22 +71,33 @@ Usage:
                           [--allow-ro <path>]... [--allow-rw <path>]...
                           [--observed] [--allow-unix-sockets]
                           [--allow-port <n>]... [--allow-all-ports]
+                          [--allow-bind <n>]...
                           [--key-env <NAME>[@<route>]...]... [--decoys <file>]
                           [--proxy] [--budget <n>calls|<n>tok|<amount>usd]
                           [--prices <file>] [--loop-limit <n>|off]
                           [--upstream <name>=<url>]...
                           [--upstream-key <route>=<place>[,<place>]]...
-                          [--check <route>=pending|final]...
+                          [--check <route>=pending|final|leased|compensable]...
+                          [--undo <route>=POST|DELETE <path with {call_id}>]...
                           [--final-hold <ms>] [--token-expiry <ms>]
+                          [--throttle-rate <n>] [--throttle-queue <n>]
+                          [--mcp <route>]... [--mcp-drain <ms>]
                           -- <command> [args...]
   violetfish killhook child --label <label> -- <command> [args...]
   violetfish killhook status [<name or prefix>] [--json]
+  violetfish killhook throttle <name or prefix> --reason <text>
   violetfish killhook hold   <name or prefix> --reason <text>
+  violetfish killhook halt   <name or prefix> --reason <text>
+                             --deadline <RFC 3339 time>|<n>ms|<n>s|<n>m
   violetfish killhook kill   <name or prefix> --reason <text>
   violetfish killhook reset  <name or prefix> --reason <text>
+  violetfish killhook repair <name or prefix>
   violetfish killhook report [--json]
   violetfish killhook calls  <name or prefix> [--json]
+  violetfish killhook log    [--json]
   violetfish killhook check-service --listen 127.0.0.1:<port>
+                          [--undo-credential-env <NAME>@<host>:<port>]...
+                          [--undo-poll <ms>] [--undo-wait <ms>]
   violetfish keys init | show [--warden] | list
   violetfish keys enrol <file> --role stop|reset [--role ...]
   violetfish keys revoke <kid>
@@ -136,6 +149,10 @@ struct RunArgs {
     /// TCP ports allowed beyond the defaults.
     allow_ports: Vec<u16>,
     allow_all_ports: bool,
+    /// TCP ports the agent may bind besides port 0 (D-221).
+    allow_binds: Vec<u16>,
+    /// Warnings to print before the run starts (D-224).
+    warnings: Vec<String>,
     /// Variables whose values the proxy holds instead of the agent.
     key_env: Vec<String>,
     /// The operator's file of decoy strings, if the decoy rule is on.
@@ -145,6 +162,9 @@ struct RunArgs {
     /// Checked routes' upstream ports, for the check against the scope
     /// once the check service's port is known (D-85).
     checked: bool,
+    /// Each compensable route and its upstream's origin, `host:port`, which
+    /// the check service must hold an undo credential for (D-206).
+    compensable_origins: Vec<(String, String)>,
     command: Vec<String>,
 }
 
@@ -160,8 +180,13 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     let mut upstream_keys: Vec<(String, Vec<killhookd::proxy::Place>, String)> = Vec::new();
     let mut key_specs: Vec<(String, Vec<String>)> = Vec::new();
     let mut checks: Vec<(String, killhookd::proxy::Class)> = Vec::new();
+    let mut undos: Vec<(String, killhookd::proxy::Undo)> = Vec::new();
     let mut final_hold: Option<String> = None;
     let mut token_expiry: Option<String> = None;
+    let mut throttle_rate: Option<String> = None;
+    let mut throttle_queue: Option<String> = None;
+    let mut mcp: Vec<String> = Vec::new();
+    let mut mcp_drain: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
@@ -237,6 +262,12 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--allow-port" => parsed
                 .allow_ports
                 .push(killhookd::supervisor::parse_port(&value)?),
+            "--allow-bind" => {
+                let port = killhookd::supervisor::parse_bind_port(&value)?;
+                if !parsed.allow_binds.contains(&port) {
+                    parsed.allow_binds.push(port);
+                }
+            }
             "--budget" => {
                 killhookd::proxy::Budget::parse(&value)?;
                 budget = Some(value);
@@ -272,6 +303,14 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                 checks.push(check);
                 proxy = true;
             }
+            // A compensable route's undo action (D-204).
+            "--undo" => {
+                let undo = killhookd::proxy::parse_undo(&value)?;
+                if undos.iter().any(|(route, _)| *route == undo.0) {
+                    return Err(format!("--undo {}: given twice", undo.0));
+                }
+                undos.push(undo);
+            }
             "--final-hold" => {
                 value
                     .parse::<u64>()
@@ -285,6 +324,45 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                     .filter(|ms| *ms >= 1)
                     .ok_or("--token-expiry needs a number of milliseconds, at least 1")?;
                 token_expiry = Some(value);
+            }
+            // The rate a throttle slows this run to, set in advance: there
+            // is no default (D-180). It turns the proxy on.
+            "--throttle-rate" => {
+                killhookd::proxy::parse_throttle_rate(&value)?;
+                throttle_rate = Some(value);
+                proxy = true;
+            }
+            // The most calls that may wait at the gate (D-189).
+            "--throttle-queue" => {
+                killhookd::proxy::parse_throttle_queue(&value)?;
+                throttle_queue = Some(value);
+            }
+            // A checked route that is an MCP endpoint over Streamable HTTP
+            // (D-190, D-191): its `tools/call`s carry the token in `_meta`.
+            "--mcp" => {
+                let valid = !value.is_empty()
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+                if !valid {
+                    return Err(format!(
+                        "--mcp {value}: route `{value}` must be lower-case letters and digits"
+                    ));
+                }
+                if mcp.contains(&value) {
+                    return Err(format!("--mcp {value}: given twice"));
+                }
+                mcp.push(value);
+                proxy = true;
+            }
+            // How long a released MCP call's connection is kept (D-196).
+            "--mcp-drain" => {
+                value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|ms| *ms >= 1)
+                    .ok_or("--mcp-drain needs a number of milliseconds, at least 1")?;
+                mcp_drain = Some(value);
             }
             "--backend" | "--on-daemon-loss" => {
                 return Err(format!("{key} is not implemented yet"))
@@ -304,6 +382,20 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     }
     if parsed.allow_all_ports && !parsed.allow_ports.is_empty() {
         return Err("--allow-port has no effect with --allow-all-ports".to_string());
+    }
+    // The agent may not bind the port of a route to this machine (D-223).
+    for text in &upstreams {
+        let Ok((route, url)) = killhookd::proxy::parse_upstream(text) else {
+            continue;
+        };
+        if url_is_loopback(&url) != Some(true) {
+            continue;
+        }
+        if let Some(port) = url_port(&url).filter(|port| parsed.allow_binds.contains(port)) {
+            return Err(format!(
+                "--allow-bind {port}: that is the port of route `{route}` (D-223)"
+            ));
+        }
     }
     // A key's places and routes must name routes that exist.
     let added: Vec<String> = upstreams
@@ -327,6 +419,60 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             }
         }
     }
+    if throttle_queue.is_some() && throttle_rate.is_none() {
+        return Err("--throttle-queue needs --throttle-rate".to_string());
+    }
+    // An MCP route with nothing to check has nothing to do, so `--mcp` needs
+    // `--check` on the same route, and with it everything `--check` needs
+    // (D-191).
+    for route in &mcp {
+        if !checks.iter().any(|(checked, _)| checked == route) {
+            return Err(format!(
+                "--mcp {route} needs --check {route}=<class> on the same route (D-191)"
+            ));
+        }
+    }
+    // An MCP route carries `pending` and `final` calls only: X4 builds
+    // `leased` and `compensable` for HTTP routes, and an undo is sent over
+    // HTTP only (D-79 kept for MCP, D-278).
+    for route in &mcp {
+        let class = checks
+            .iter()
+            .find(|(checked, _)| checked == route)
+            .map(|(_, class)| *class);
+        if let Some(
+            class @ (killhookd::proxy::Class::Leased | killhookd::proxy::Class::Compensable),
+        ) = class
+        {
+            return Err(format!(
+                "--mcp {route}: the {} class is not implemented on an MCP route: pending or final (D-79, D-278)",
+                class.as_str()
+            ));
+        }
+    }
+    if mcp_drain.is_some() && mcp.is_empty() {
+        return Err("--mcp-drain needs --mcp".to_string());
+    }
+    // An undo action belongs to a compensable route, and a compensable
+    // route has one (D-204).
+    let compensable =
+        |route: &str| checks.contains(&(route.to_string(), killhookd::proxy::Class::Compensable));
+    for (route, _) in &undos {
+        if !compensable(route) {
+            return Err(format!(
+                "--undo {route}: route `{route}` is not checked as compensable: give --check {route}=compensable (D-204)"
+            ));
+        }
+    }
+    for (route, class) in &checks {
+        if *class == killhookd::proxy::Class::Compensable
+            && !undos.iter().any(|(undone, _)| undone == route)
+        {
+            return Err(format!(
+                "--check {route}=compensable needs --undo {route}=<METHOD> <path with {{call_id}}>: the undo action the Warden runs on a kill (D-204)"
+            ));
+        }
+    }
     if checks.is_empty() {
         for (option, given) in [
             ("--final-hold", &final_hold),
@@ -339,6 +485,33 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     } else {
         check_gate(&parsed, &checks, &upstreams, &upstream_keys, &key_specs)?;
         parsed.checked = true;
+        for (route, _) in &undos {
+            let origin = upstreams
+                .iter()
+                .filter_map(|text| killhookd::proxy::parse_upstream(text).ok())
+                .find(|(name, _)| name == route)
+                .and_then(|(_, url)| url_origin(&url))
+                .ok_or_else(|| format!("--undo {route}: route `{route}` has no host and port"))?;
+            parsed.compensable_origins.push((route.clone(), origin));
+        }
+    }
+    // A held key on a route to this machine that is not checked, whose port
+    // is in the ephemeral range: not refused, but said (D-224).
+    if let Ok(range) = killhookd::scope::ephemeral_range() {
+        for text in &upstreams {
+            let Ok((route, url)) = killhookd::proxy::parse_upstream(text) else {
+                continue;
+            };
+            let held = key_specs.iter().any(|(_, routes)| routes.contains(&route));
+            let checked = checks.iter().any(|(name, _)| *name == route);
+            let Some(port) = url_port(&url) else { continue };
+            if held && !checked && url_is_loopback(&url) == Some(true) && in_range(port, range) {
+                parsed.warnings.push(format!(
+                    "violetfish: warning: route `{route}` sends a held key to port {port} on this machine, in the ephemeral port range ({}-{}): if the service there stops, a contained agent can take the port and receive the key (D-224)",
+                    range.0, range.1
+                ));
+            }
+        }
     }
     if proxy {
         parsed.proxy_args.push("--proxy".to_string());
@@ -385,11 +558,33 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                 .proxy_args
                 .extend(["--check".to_string(), format!("{route}={}", class.as_str())]);
         }
+        for (route, undo) in &undos {
+            parsed.proxy_args.extend([
+                "--undo".to_string(),
+                format!("{route}={} {}", undo.method, undo.path),
+            ]);
+        }
         if let Some(ms) = final_hold {
             parsed.proxy_args.extend(["--final-hold".to_string(), ms]);
         }
         if let Some(ms) = token_expiry {
             parsed.proxy_args.extend(["--token-expiry".to_string(), ms]);
+        }
+        if let Some(rate) = throttle_rate {
+            parsed
+                .proxy_args
+                .extend(["--throttle-rate".to_string(), rate]);
+        }
+        if let Some(queue) = throttle_queue {
+            parsed
+                .proxy_args
+                .extend(["--throttle-queue".to_string(), queue]);
+        }
+        for route in mcp {
+            parsed.proxy_args.extend(["--mcp".to_string(), route]);
+        }
+        if let Some(ms) = mcp_drain {
+            parsed.proxy_args.extend(["--mcp-drain".to_string(), ms]);
         }
     }
     Ok(parsed)
@@ -434,6 +629,8 @@ fn check_gate(
                 .to_string(),
         );
     }
+    // Every checked route, whatever its kind, is held to the range (D-222).
+    let mut range = None;
     for (route, _) in checks {
         let url = upstreams
             .iter()
@@ -469,11 +666,80 @@ fn check_gate(
                 "--check {route}: the agent may connect to port {port}, where the receiving system is, and could call it past the gate (D-85)"
             ));
         }
+        let (low, high) = match range {
+            Some(known) => known,
+            None => {
+                let read = checked_range()?;
+                range = Some(read);
+                read
+            }
+        };
+        if in_range(port, (low, high)) {
+            return Err(format!(
+                "--check {route}: the receiving system's port {port} is in this system's ephemeral port range ({low}-{high}); while the receiving system is stopped a contained agent can take that port and receive the held key and the call token: give the receiving system a port below {low} (D-222)"
+            ));
+        }
     }
     Ok(())
 }
 
+/// This system's ephemeral port range, which a checked run needs to know
+/// (D-222). Without it `--check` is refused: it could not tell whether a
+/// guarded port can be taken by `listen()` alone.
+fn checked_range() -> Result<(u16, u16), String> {
+    killhookd::scope::ephemeral_range().map_err(|e| {
+        format!(
+            "--check: this system's ephemeral port range cannot be read from {}: {e}; without it a guarded port cannot be shown to be safe from a contained agent (D-222)",
+            killhookd::scope::EPHEMERAL_RANGE_FILE
+        )
+    })
+}
+
+/// Whether a port is one the system may hand out on its own: port 0, which
+/// asks for one, or a port in its ephemeral range (D-222).
+fn in_range(port: u16, (low, high): (u16, u16)) -> bool {
+    port == 0 || (low..=high).contains(&port)
+}
+
+/// Whether a URL's host is a loopback address of this machine:
+/// `127.0.0.0/8`, `::1` or `localhost`. `None` if it is not a URL (D-223,
+/// D-224).
+fn url_is_loopback(url: &str) -> Option<bool> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = match host_port.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next()?,
+        None => host_port.split(':').next()?,
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(true);
+    }
+    // An IPv4 address written as IPv6 (`::ffff:127.0.0.1`) is the IPv4 one.
+    Some(host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+        match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or(v6.is_loopback(), |v4| v4.is_loopback()),
+            v4 => v4.is_loopback(),
+        }
+    }))
+}
+
 /// The port of an `http://` or `https://` URL, or the scheme's default.
+/// The origin of an upstream URL as the check service names its undo
+/// credentials: `host:port`, the port given or the scheme's (D-206).
+fn url_origin(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    let port = url_port(url)?;
+    let host = match authority.rsplit_once(':') {
+        Some((host, given)) if !authority.ends_with(']') && given.parse::<u16>().is_ok() => host,
+        _ => authority,
+    };
+    (!host.is_empty()).then(|| format!("{host}:{port}"))
+}
+
 fn url_port(url: &str) -> Option<u16> {
     let (scheme, rest) = url.split_once("://")?;
     let authority = rest.split('/').next()?;
@@ -690,8 +956,29 @@ fn command_label(command: &str) -> String {
 
 fn run(args: &[String]) -> Result<u8, Failure> {
     let parsed = parse_run(args).map_err(usage)?;
+    // The owner segment of the Warden's own calls is reserved, so that no
+    // agent shares the name its undos carry (D-207).
+    if owner() == killhookd::warden::UNDO_OWNER {
+        return Err(usage(format!(
+            "the owner `{}` is reserved for the Warden's own calls (anl://{}/undo): run as another user (D-207)",
+            killhookd::warden::UNDO_OWNER,
+            killhookd::warden::UNDO_OWNER
+        )));
+    }
     let paths = Paths::resolve()?;
     paths.ensure()?;
+    // The agent may not bind the check service's port, whether or not the
+    // service is running now (D-223).
+    if !parsed.allow_binds.is_empty() {
+        let service_port = std::fs::read_to_string(killhookd::check::address_file(&paths))
+            .ok()
+            .and_then(|text| url_port(text.trim()));
+        if let Some(port) = service_port.filter(|port| parsed.allow_binds.contains(port)) {
+            return Err(usage(format!(
+                "--allow-bind {port}: that is the check service's port (D-223)"
+            )));
+        }
+    }
     // A checked run needs the check service, and the agent must not be able
     // to reach it (D-85).
     if parsed.checked {
@@ -704,6 +991,25 @@ fn run(args: &[String]) -> Result<u8, Failure> {
                 "--check: the agent may connect to port {port}, where the check service is (D-85)"
             )));
         }
+        let (low, high) = checked_range().map_err(failed)?;
+        if in_range(port, (low, high)) {
+            return Err(failed(format!(
+                "--check: the check service's port {port} is in this system's ephemeral port range ({low}-{high}); while the check service is stopped a contained agent can take that port and read every call token checked there: start the check service on a port below {low} (D-222)"
+            )));
+        }
+        // Without an undo credential for its origin, a compensable call
+        // could not be undone: found now, not at the kill (D-206).
+        let held = killhookd::check::undo_origins(&paths);
+        for (route, origin) in &parsed.compensable_origins {
+            if !held.contains(origin) {
+                return Err(failed(format!(
+                    "--check {route}=compensable: the check service holds no undo credential for {origin}: start it with --undo-credential-env <NAME>@{origin} (D-206)"
+                )));
+            }
+        }
+    }
+    for warning in &parsed.warnings {
+        eprintln!("{warning}");
     }
 
     let label = parsed
@@ -736,8 +1042,16 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         .map_err(|e| failed(format!("workspace {}: {e}", workspace.display())))?;
 
     let file_scope = if parsed.observed {
+        // Finding 1 (issue #88) and the observed side of finding 2 (#89):
+        // what an agent with no file scope can do (D-228).
         eprintln!(
             "violetfish: warning: --observed gives the agent no file scope and no protection for the supervisor"
+        );
+        eprintln!(
+            "violetfish: warning: the agent can read and change KillHook's state on this machine: the Warden key, with which it can sign call tokens and verdicts that every receiving system registered with this Warden accepts, and the operator keys, with which it can reset its own latch or another run's. This weakens the commit check of every run on this machine, contained runs included, until the Warden key is replaced"
+        );
+        eprintln!(
+            "violetfish: warning: the agent can also listen on any free port, so it can take a stopped receiving system's or check service's port and receive the calls and checks sent there"
         );
         None
     } else {
@@ -781,6 +1095,9 @@ fn run(args: &[String]) -> Result<u8, Failure> {
                 }
             }
         }
+        // Binding: port 0 and the ports named, whatever the connect rule
+        // (D-220, D-221, D-226).
+        scope.bind_ports = Some(parsed.allow_binds.clone());
         // Fail here, with a clear message, if this system cannot enforce it.
         if let Err(message) = killhookd::scope::prepare(&scope) {
             return Err(failed(format!(
@@ -889,6 +1206,10 @@ fn run(args: &[String]) -> Result<u8, Failure> {
             }
             None => scope_args.push("--allow-all-ports".into()),
         }
+        for port in scope.bind_ports.iter().flatten() {
+            scope_args.push("--allow-bind".into());
+            scope_args.push(port.to_string().into());
+        }
         // A contained agent on Linux cannot reach the control socket, so
         // child agents register through a pipe in the agent's own home.
         if cfg!(target_os = "linux") {
@@ -913,8 +1234,13 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         .args(&parsed.proxy_args)
         // For exercising the tracking used on macOS on any system.
         .args(
-            (std::env::var("KILLHOOK_TRACKING").as_deref() == Ok("observed"))
-                .then_some("--observe-processes"),
+            killhookd::pause::test_switch(
+                "violetfish",
+                "KILLHOOK_TRACKING",
+                "the supervisor tracks processes by watching the process table, as on macOS, when it is `observed` (D-40)",
+            )
+            .is_some_and(|value| value == "observed")
+            .then_some("--observe-processes"),
         )
         .arg("--")
         .args(&parsed.command)
@@ -997,7 +1323,8 @@ fn build_order(
         "issued_at": rfc3339(issued_ms),
         "expires_at": rfc3339(issued_ms + ORDER_LIFETIME_MS),
         "epoch": epoch,
-        "require": "confirmed",
+        // Nothing confirms a throttle, so it asks to be applied (D-185).
+        "require": if level == "throttle" { "applied" } else { "confirmed" },
     })
 }
 
@@ -1016,12 +1343,22 @@ fn identity(paths: &Paths) -> Result<Identity, Failure> {
 /// Signs a record and writes it to the audit log with its signature.
 fn sign_and_log(paths: &Paths, identity: &Identity, record: &Value) -> Result<String, Failure> {
     let jws = identity.sign(record);
+    log_signed(paths, identity, record, &jws)?;
+    Ok(jws)
+}
+
+/// Writes a signed record to the audit log, then its signature.
+fn log_signed(
+    paths: &Paths,
+    identity: &Identity,
+    record: &Value,
+    jws: &str,
+) -> std::io::Result<()> {
     audit::append(paths, record)?;
     audit::append(
         paths,
         &json!({ "type": "jws", "record": record["id"], "kid": identity.kid, "jws": jws }),
-    )?;
-    Ok(jws)
+    )
 }
 
 /// Runs an order or reset on `target` must reach: those the target covers,
@@ -1051,7 +1388,8 @@ fn print_report(report: &Value) {
 }
 
 /// Issues a hold or kill: latches the target first so nothing new can start
-/// beneath it, then applies the order to every run beneath it.
+/// beneath it, then logs the order (D-258), then applies it to every run
+/// beneath it.
 fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
     let (target, reason) = parse_order_args(args).map_err(usage)?;
     let paths = Paths::resolve()?;
@@ -1060,16 +1398,26 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
     // A hold cannot follow a kill: refused before anything is issued, and
     // the latch is left as it is (D-96).
     if level == "hold" {
-        if let Some(latch) = latch::blocking(&paths, &target)?
-            .filter(|l| matches!(l.state, NameState::Killed | NameState::Severed))
-        {
-            eprintln!(
-                "violetfish: hold refused: {target} is already killed: {} is latched as {} (order {}), and a hold cannot change that",
-                latch.name,
-                latch.state.as_str(),
-                latch.order
-            );
-            return Ok(EXIT_LATCHED);
+        if let Some(latch) = latch::blocking(&paths, &target)? {
+            match effective_state(&paths, &latch, now_ms())? {
+                NameState::Killed | NameState::Severed => {
+                    eprintln!(
+                        "violetfish: hold refused: {target} is already killed: {} is latched as {} (order {}), and a hold cannot change that",
+                        latch.name,
+                        latch.state.as_str(),
+                        latch.order
+                    );
+                    return Ok(EXIT_LATCHED);
+                }
+                NameState::Halting => {
+                    eprintln!(
+                        "violetfish: hold refused: {} is halting (order {}): {HOLD_AND_HALT}",
+                        latch.name, latch.order
+                    );
+                    return Ok(EXIT_LATCHED);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1087,7 +1435,14 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
         &identity.kid,
         epoch,
     );
-    let jws = sign_and_log(&paths, &identity, &record)?;
+    // Signed, latched, then logged (D-258): from the moment the order is
+    // in the audit log, the latch already says what it does, so the gate
+    // and the check service, which read the latch, never act as if it had
+    // not been issued. A halt is written in the same order (D-268).
+    let jws = identity.sign(&record);
+    // The latch carries the order, so that it can be repaired if the log
+    // does not take it (D-259).
+    let carried = latch::Carried::Signed(jws.clone());
 
     let mut latched = if level == "kill" {
         NameState::Killed
@@ -1101,7 +1456,15 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
         reason: reason.clone(),
         at: rfc3339(issued_ms),
     };
-    latch::set(&paths, &latch_record(latched))?;
+    latch::set_carrying(&paths, &latch_record(latched), &carried)?;
+    killhookd::pause::between_writes();
+    log_signed(&paths, &identity, &record, &jws).map_err(|e| {
+        failed(format!(
+            "{target} is latched as {}, but the order {id} could not be written to the audit log ({e}), so it was not sent to any run. The latch stays: nothing new starts beneath {target}, and the gate and the check service treat it as {}. A reset removes it",
+            latched.as_str(),
+            latched.as_str()
+        ))
+    })?;
 
     let request = json!({ "op": "order", "jws": jws });
     let runs = runs_for(&paths, &target)?;
@@ -1177,7 +1540,7 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
         // other route acted on the whole run: its name is latched too, and
         // only a reset of the run lets it continue.
         if !covers(&target, &run.name) {
-            latch::set(
+            latch::set_carrying(
                 &paths,
                 &Latch {
                     name: run.name.clone(),
@@ -1186,6 +1549,7 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
                     reason: reason.clone(),
                     at: rfc3339(issued_ms),
                 },
+                &carried,
             )?;
             eprintln!(
                 "{}: {target} is a child of this run, and only its supervisor knows which processes are the child's: the whole run was {}, and is latched as severed",
@@ -1210,7 +1574,7 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
     }
     if other_route || (residual && level == "kill") {
         latched = NameState::Severed;
-        latch::set(&paths, &latch_record(latched))?;
+        latch::set_carrying(&paths, &latch_record(latched), &carried)?;
     }
     println!("{target} is latched as {} (order {id})", latched.as_str());
     if not_applied > 0 {
@@ -1218,6 +1582,461 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
             "violetfish: the latch stops anything new from starting beneath {target}, but {not_applied} running agent(s) did NOT take the order and are still running"
         );
     }
+    Ok(status)
+}
+
+/// Why a hold and a halt cannot be in force together yet (D-178).
+const HOLD_AND_HALT: &str = "a hold and a halt together are open in the draft and not built (D-178). Send a kill to stop it now";
+
+/// The index of the audit log, read only when one of `latches` is a halt,
+/// whose deadline it holds (D-176).
+fn halts_index(paths: &Paths, latches: &[Latch]) -> Result<Index, Failure> {
+    if latches.iter().any(|l| l.state == NameState::Halting) {
+        Ok(Index::build(paths)?)
+    } else {
+        Ok(Index::default())
+    }
+}
+
+/// A halt's deadline: from its order in the log, or, until the log holds
+/// it, from the signed order its latch carries (D-268).
+fn halt_deadline(paths: &Paths, index: &Index, latch: &Latch) -> Option<u64> {
+    (latch.state == NameState::Halting)
+        .then(|| {
+            index
+                .halt_deadline(&latch.order)
+                .or_else(|| latch::carried_halt_deadline(paths, latch))
+        })
+        .flatten()
+}
+
+/// Whether `latch` is a halt whose deadline has not passed. A halt whose
+/// deadline cannot be found counts as passed (D-177).
+fn halt_in_force(paths: &Paths, index: &Index, latch: &Latch, now: u64) -> bool {
+    halt_deadline(paths, index, latch).is_some_and(|deadline| now < deadline)
+}
+
+/// A latch's state as it stands: a halt past its deadline reads as killed
+/// (D-176).
+fn effective_state(paths: &Paths, latch: &Latch, now: u64) -> Result<NameState, Failure> {
+    if latch.state != NameState::Halting {
+        return Ok(latch.state);
+    }
+    let index = halts_index(paths, std::slice::from_ref(latch))?;
+    Ok(if halt_in_force(paths, &index, latch, now) {
+        NameState::Halting
+    } else {
+        NameState::Killed
+    })
+}
+
+/// A halt's deadline: an RFC 3339 time, or `<n>ms`, `<n>s` or `<n>m` from
+/// `now`. It must be later than now: to stop at once, kill.
+fn parse_deadline(text: &str, now: u64) -> Result<u64, String> {
+    let relative = |suffix: &str, scale: u64| {
+        text.strip_suffix(suffix)
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<u64>().ok())
+            .and_then(|n| n.checked_mul(scale))
+            .map(|ms| now.saturating_add(ms))
+    };
+    let at = relative("ms", 1)
+        .or_else(|| relative("s", 1_000))
+        .or_else(|| relative("m", 60_000))
+        .or_else(|| parse_rfc3339(text));
+    match at {
+        Some(at) if at > now => Ok(at),
+        Some(_) => Err(format!(
+            "--deadline {text} is not in the future; to stop a run at once, use kill"
+        )),
+        None => Err(format!(
+            "--deadline needs an RFC 3339 time or a time from now such as 30s, 500ms or 5m, not `{text}`"
+        )),
+    }
+}
+
+/// New records appended to the audit log since `offset`, up to the last
+/// complete line.
+fn appended(paths: &Paths, offset: &mut u64) -> Vec<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(paths.audit()) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(*offset)).is_err() || file.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let complete = bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |at| at + 1);
+    *offset += complete as u64;
+    bytes[..complete]
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect()
+}
+
+/// Ends a run whose supervisor did not answer a halt, or did not end it in
+/// time, by the kill's other route (D-92, D-173).
+fn halt_other_route(
+    paths: &Paths,
+    run: &client::Run,
+    id: &str,
+    reason: &str,
+    why: &str,
+) -> Result<u8, Failure> {
+    eprintln!("{}: {why}; ending the run by another route", run.name);
+    let outcome = killhookd::unanswered::kill(paths, run, id);
+    print_report(&outcome.report);
+    for note in &outcome.notes {
+        eprintln!("{}: {note}", run.name);
+    }
+    latch::set(
+        paths,
+        &Latch {
+            name: run.name.clone(),
+            state: NameState::Severed,
+            order: id.to_string(),
+            reason: reason.to_string(),
+            at: rfc3339(now_ms()),
+        },
+    )?;
+    Ok(if outcome.left > 0 {
+        EXIT_RESIDUAL
+    } else {
+        EXIT_OTHER_ROUTE
+    })
+}
+
+/// Issues a halt (D-173): latches the target `halting`, delivers the order,
+/// and waits for each run's halt to end, by completion before the deadline
+/// or by its escalation to a kill at the deadline.
+fn halt(args: &[String]) -> Result<u8, Failure> {
+    let (target, reason) = parse_order_args(args).map_err(usage)?;
+    let issued_ms = now_ms();
+    let deadline_ms = args
+        .iter()
+        .position(|a| a == "--deadline")
+        .and_then(|i| args.get(i + 1))
+        .ok_or_else(|| "--deadline <time> is required: when the halt becomes a kill".to_string())
+        .and_then(|text| parse_deadline(text, issued_ms))
+        .map_err(usage)?;
+    let paths = Paths::resolve()?;
+    paths.ensure()?;
+
+    // Refused before anything is issued when the name's state decides it.
+    if let Some(latch) = latch::blocking(&paths, &target)? {
+        let why = match effective_state(&paths, &latch, issued_ms)? {
+            NameState::Killed | NameState::Severed => Some(format!(
+                "{target} is already killed: {} is latched as {} (order {}), and a halt cannot change that",
+                latch.name,
+                latch.state.as_str(),
+                latch.order
+            )),
+            NameState::Held => Some(format!(
+                "{} is held (order {}): {HOLD_AND_HALT}",
+                latch.name, latch.order
+            )),
+            NameState::Halting => Some(format!(
+                "{} is already halting (order {}): a second halt is open in the draft and not built (D-179). Send a kill to stop it sooner",
+                latch.name, latch.order
+            )),
+            _ => None,
+        };
+        if let Some(why) = why {
+            eprintln!("violetfish: halt refused: {why}");
+            return Ok(EXIT_LATCHED);
+        }
+    }
+    let runs = runs_for(&paths, &target)?;
+    if let Some(run) = runs.iter().find(|run| !covers(&target, &run.name)) {
+        eprintln!(
+            "violetfish: halt refused: {target} is a child of the run {}. A halt of a child alone is not built: the gate is the run's model proxy, which cannot tell a child's calls from the run's (D-170). Halt the run, or kill the child",
+            run.name
+        );
+        return Ok(EXIT_REFUSED);
+    }
+
+    let id = names::new_record_id("o");
+    let identity = identity(&paths)?;
+    let mut record = build_order(
+        &id,
+        &target,
+        "halt",
+        &reason,
+        issued_ms,
+        &identity.kid,
+        issued_ms,
+    );
+    let deadline = rfc3339(deadline_ms);
+    record["deadline"] = json!(deadline);
+    // Never earlier than the deadline, which would leave the escalation
+    // open (D-172).
+    record["expires_at"] = json!(rfc3339(deadline_ms.max(issued_ms + ORDER_LIFETIME_MS)));
+    // Signed, latched, then logged, as a hold or a kill (D-258, D-268): from
+    // the moment the order is in the audit log, nothing new begins beneath
+    // the target. The latch carries the signed order, from which the check
+    // service and `status` read the deadline until the log holds it.
+    let jws = identity.sign(&record);
+    latch::set_carrying(
+        &paths,
+        &Latch {
+            name: target.clone(),
+            state: NameState::Halting,
+            order: id.clone(),
+            reason: reason.clone(),
+            at: rfc3339(issued_ms),
+        },
+        &latch::Carried::Signed(jws.clone()),
+    )?;
+    killhookd::pause::between_writes();
+    log_signed(&paths, &identity, &record, &jws).map_err(|e| {
+        failed(format!(
+            "{target} is halting, but the order {id} could not be written to the audit log ({e}), so it was not sent to any run. The latch stays and carries the order: nothing new starts beneath {target} and the gate releases no new call; the check service answers go to calls released before it until {deadline}, and abort after it, when the name reads as killed. `vf killhook repair {target}` writes the order to the log from the latch"
+        ))
+    })?;
+
+    let request = json!({ "op": "order", "jws": jws });
+    let mut status = 0;
+    let mut reported = 0;
+    let mut waiting: Vec<client::Run> = Vec::new();
+    for run in &runs {
+        let why = match client::deliver(run, &request, RECEIVED_TIMEOUT, REPLY_TIMEOUT) {
+            client::Delivery::Answered(reply) if reply["ok"] == json!(true) => {
+                for report in reply["reports"].as_array().into_iter().flatten() {
+                    reported += 1;
+                    print_report(report);
+                    if report["result"] == "halting" {
+                        waiting.push(run.clone());
+                    } else if !report["residual"].as_array().is_some_and(Vec::is_empty) {
+                        status = worse(status, EXIT_RESIDUAL);
+                    }
+                }
+                continue;
+            }
+            client::Delivery::Answered(reply) => {
+                let error = reply["error"].as_str().unwrap_or("unknown error");
+                if reply["latched"] == json!(true) {
+                    eprintln!("{}: halt refused: {error}", run.name);
+                    status = worse(status, EXIT_LATCHED);
+                } else {
+                    eprintln!(
+                        "{}: halt NOT applied, the agent is still running: {error}",
+                        run.name
+                    );
+                    status = worse(status, EXIT_REFUSED);
+                }
+                continue;
+            }
+            client::Delivery::NotReceived(why) | client::Delivery::NoAnswer(why) => why,
+        };
+        if !client::list_runs(&paths)?
+            .iter()
+            .any(|other| other.run_id == run.run_id)
+        {
+            println!("{}: ended before the halt arrived", run.name);
+            continue;
+        }
+        // Without its supervisor the gate cannot be closed, so the halt
+        // is escalated at once (D-173).
+        reported += 1;
+        let code = halt_other_route(
+            &paths,
+            run,
+            &id,
+            &reason,
+            &format!("its supervisor did not answer the halt ({why})"),
+        )?;
+        status = worse(status, code);
+    }
+
+    for run in &waiting {
+        println!(
+            "{}: halting until {deadline}. No new call is released; calls in flight may finish. No process is asked to stop (D-174 is open): the run goes on until it ends, or until the deadline, when it is killed",
+            run.name
+        );
+    }
+    let give_up = deadline_ms + 5_000 + REPLY_TIMEOUT.as_millis() as u64;
+    let mut offset = 0;
+    while !waiting.is_empty() {
+        let listed = client::list_runs(&paths)?;
+        for record in appended(&paths, &mut offset) {
+            if record["type"] != "report" || record["order"] != json!(id) {
+                continue;
+            }
+            if record["result"] == "halting" {
+                continue;
+            }
+            if let Some(at) = waiting
+                .iter()
+                .position(|run| record["name"] == json!(run.name))
+            {
+                waiting.remove(at);
+                print_report(&record);
+                if !record["residual"].as_array().is_some_and(Vec::is_empty) {
+                    status = worse(status, EXIT_RESIDUAL);
+                }
+            }
+        }
+        let mut still = Vec::new();
+        for run in waiting.drain(..) {
+            if !listed.iter().any(|other| other.run_id == run.run_id) {
+                eprintln!(
+                    "{}: the run ended without a final report for the halt: its supervisor was lost, and the run was failed closed. `vf killhook report` shows what was written",
+                    run.name
+                );
+                status = worse(status, EXIT_OTHER_ROUTE);
+            } else if now_ms() > give_up {
+                let code = halt_other_route(
+                    &paths,
+                    &run,
+                    &id,
+                    &reason,
+                    "its supervisor has not ended the halt after its deadline",
+                )?;
+                status = worse(status, code);
+            } else {
+                still.push(run);
+            }
+        }
+        waiting = still;
+        if !waiting.is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    if reported == 0 && status == 0 {
+        println!("no running agent at or beneath {target}");
+    }
+    match latch::blocking(&paths, &target)? {
+        Some(latch) if latch.name == target && latch.state == NameState::Halting => println!(
+            "{target} is halting until {deadline} (order {id}), and reads as killed after it"
+        ),
+        Some(latch) => println!(
+            "{} is latched as {} (order {})",
+            latch.name,
+            latch.state.as_str(),
+            latch.order
+        ),
+        None => {}
+    }
+    Ok(status)
+}
+
+/// Issues a throttle (item X2, D-188): signs the order, keeps its record
+/// until its `expires_at` so that runs starting beneath the target are
+/// throttled too, and delivers it to every run the target reaches. Latches
+/// nothing: a throttle is not a latched state.
+fn throttle(args: &[String]) -> Result<u8, Failure> {
+    let (target, reason) = parse_order_args(args).map_err(usage)?;
+    let paths = Paths::resolve()?;
+    paths.ensure()?;
+
+    // A throttle cannot change a killed name: refused before anything is
+    // issued, as a hold is (D-96, D-186). A held or halting name takes it,
+    // and the higher level goes on.
+    if let Some(latch) = latch::blocking(&paths, &target)? {
+        if matches!(
+            effective_state(&paths, &latch, now_ms())?,
+            NameState::Killed | NameState::Severed
+        ) {
+            eprintln!(
+                "violetfish: throttle refused: {target} is already killed: {} is latched as {} (order {}), and a throttle cannot change that",
+                latch.name,
+                latch.state.as_str(),
+                latch.order
+            );
+            return Ok(EXIT_LATCHED);
+        }
+    }
+
+    let issued_ms = now_ms();
+    let id = names::new_record_id("o");
+    let identity = identity(&paths)?;
+    // `expires_at` is when the order may no longer be applied, not how long
+    // the throttle lasts (D-183).
+    let record = build_order(
+        &id,
+        &target,
+        "throttle",
+        &reason,
+        issued_ms,
+        &identity.kid,
+        issued_ms,
+    );
+    let jws = sign_and_log(&paths, &identity, &record)?;
+    let expires_at = record["expires_at"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    killhookd::throttle::set(
+        &paths,
+        &killhookd::throttle::Record {
+            target: target.clone(),
+            order: id.clone(),
+            reason: reason.clone(),
+            issued_at: rfc3339(issued_ms),
+            expires_at: expires_at.clone(),
+            expires_ms: issued_ms + ORDER_LIFETIME_MS,
+            jws: jws.clone(),
+        },
+    )?;
+
+    let request = json!({ "op": "order", "jws": jws });
+    let mut status = 0;
+    let mut reported = 0;
+    for run in &runs_for(&paths, &target)? {
+        let why = match client::deliver(run, &request, RECEIVED_TIMEOUT, REPLY_TIMEOUT) {
+            client::Delivery::Answered(reply) if reply["ok"] == json!(true) => {
+                let rate = reply["rate_per_minute"].as_f64();
+                for report in reply["reports"].as_array().into_iter().flatten() {
+                    reported += 1;
+                    let result = report["result"].as_str().unwrap_or("?");
+                    match rate {
+                        Some(rate) if result == "throttled" => println!(
+                            "{}  throttled  {rate} calls a minute",
+                            report["name"].as_str().unwrap_or("?")
+                        ),
+                        _ => println!(
+                            "{}  {result}: the throttle changes nothing while it is {result} (D-186)",
+                            report["name"].as_str().unwrap_or("?")
+                        ),
+                    }
+                }
+                continue;
+            }
+            client::Delivery::Answered(reply) => {
+                status = worse(status, EXIT_REFUSED);
+                eprintln!(
+                    "{}: throttle NOT applied, the agent's calls are not slowed: {}",
+                    run.name,
+                    reply["error"].as_str().unwrap_or("unknown error")
+                );
+                continue;
+            }
+            client::Delivery::NotReceived(why) | client::Delivery::NoAnswer(why) => why,
+        };
+        if !client::list_runs(&paths)?
+            .iter()
+            .any(|other| other.run_id == run.run_id)
+        {
+            println!("{}: ended before the throttle arrived", run.name);
+            continue;
+        }
+        // Only the supervisor runs the gate: a throttle has no other route
+        // (D-187).
+        status = worse(status, EXIT_REFUSED);
+        eprintln!(
+            "{}: its supervisor did not answer ({why}), and a throttle has no other route: NOT applied, the agent's calls are not slowed. Hold the run if it must stop",
+            run.name
+        );
+    }
+    if reported == 0 && status == 0 {
+        println!("no running agent at or beneath {target}");
+    }
+    println!(
+        "{target}: a run that starts beneath it before {expires_at} starts throttled (order {id}). A throttle lasts until a reset, the run's end, or a higher level"
+    );
     Ok(status)
 }
 
@@ -1260,6 +2079,7 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
         now,
     )
     .map_err(|message| failed(format!("reset refused: {message}")))?;
+    killhookd::pause::between_writes();
 
     // Each supervisor is asked first, and resumes what the reset covers
     // unless a latch above the target still covers it. The latches the
@@ -1270,16 +2090,40 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
     // run resumed by this reset can be held again by a rule while the reset
     // waits for another supervisor; that new latch is not this reset's to
     // remove.
-    let seen = latch::covered(&paths, &target)?;
+    let now = now_ms();
+    let (halting, seen): (Vec<Latch>, Vec<Latch>) = {
+        let covered = latch::covered(&paths, &target)?;
+        let index = halts_index(&paths, &covered)?;
+        covered
+            .into_iter()
+            .partition(|l| halt_in_force(&paths, &index, l, now))
+    };
+    // A reset removes latched states only, and `halting` is not one
+    // (Section 9, D-176): the halt goes on until it ends.
+    for latch in &halting {
+        println!(
+            "{} is halting (order {}), which a reset does not end: it is killed at its deadline unless it ends first",
+            latch.name, latch.order
+        );
+    }
+    // The throttle records the reset removes, seen before any supervisor is
+    // asked, as the latches are (D-188).
+    let throttles = killhookd::throttle::covered(&paths, &target, now)?;
     // Runs whose supervisor refused the reset, or did not answer: they are
     // unchanged.
     let mut refused = 0;
     let mut unknown = 0;
+    // Runs whose supervisor accepted the reset: they run again (#105).
+    let mut accepted = 0;
     for run in runs_for(&paths, &target)? {
         match client::deliver(&run, &request, RECEIVED_TIMEOUT, REPLY_TIMEOUT) {
             client::Delivery::Answered(reply) if reply["ok"] == json!(true) => {
+                accepted += 1;
                 for name in reply["resumed"].as_array().into_iter().flatten() {
                     println!("{} resumed", name.as_str().unwrap_or("?"));
+                }
+                for name in reply["unthrottled"].as_array().into_iter().flatten() {
+                    println!("{} is no longer throttled", name.as_str().unwrap_or("?"));
                 }
             }
             client::Delivery::Answered(reply) => {
@@ -1316,9 +2160,33 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
             EXIT_UNKNOWN
         });
     }
-    let cleared = latch::clear_unchanged(&paths, &seen)?;
-    if seen.is_empty() {
+    // For tests only: a test looks at the state here, or loses `vf` (D-269).
+    killhookd::pause::before_unlatch();
+    // Every supervisor asked has accepted, and the runs it resumed run. A
+    // latch that cannot be removed now still refuses their calls, and
+    // `status` shows it with this reset until another removes it (D-269).
+    let cleared = latch::clear_unchanged(&paths, &seen).map_err(|e| {
+        let names: Vec<&str> = seen.iter().map(|l| l.name.as_str()).collect();
+        let id = record["id"].as_str().unwrap_or_default();
+        let accepted = if accepted > 0 {
+            format!("every running agent accepted the reset {id}, but ")
+        } else {
+            format!("the reset {id} was logged, but ")
+        };
+        failed(format!(
+            "{accepted}the latch on {} could not be removed ({e}). Until it is, a run the reset resumed runs, but the gate refuses its calls on checked routes, and nothing new starts beneath the latch; `vf killhook status` shows the latch with this reset. `vf killhook reset {target}` again removes it",
+            names.join(", ")
+        ))
+    })?;
+    if seen.is_empty() && halting.is_empty() {
         println!("nothing was latched at or beneath {target}");
+    }
+    for record in &throttles {
+        killhookd::throttle::remove(&paths, &record.order)?;
+        println!(
+            "the throttle on {} (order {}) no longer reaches runs that start beneath it",
+            record.target, record.order
+        );
     }
     for name in &cleared {
         println!("{name} unlatched");
@@ -1326,6 +2194,7 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
     for again in latch::covered(&paths, &target)? {
         if !seen
             .iter()
+            .chain(&halting)
             .any(|s| s.name == again.name && s.order == again.order)
         {
             println!(
@@ -1372,16 +2241,67 @@ fn status(args: &[String]) -> Result<u8, Failure> {
         .into_iter()
         .filter(|l| in_scope(&l.name))
         .collect();
+    // Throttle orders that runs starting beneath them would still be
+    // applied (D-188).
+    let throttles: Vec<killhookd::throttle::Record> = killhookd::throttle::list(&paths, now_ms())?
+        .into_iter()
+        .filter(|t| in_scope(&t.target))
+        .collect();
+    // A halt's deadline is read from its order in the audit log (D-176),
+    // or from its latch until the log holds the order (D-268).
+    let index = halts_index(&paths, &latches)?;
+    let deadline = |l: &Latch| halt_deadline(&paths, &index, l).map(rfc3339);
+    // A latch whose order never reached the audit log (D-258, D-259).
+    let (logged, ended) = if latches.is_empty() {
+        Default::default()
+    } else {
+        logged_and_ended(&paths)?
+    };
+    let unlogged = |l: &Latch| l.order != "unknown" && !logged.contains(&l.order);
+    // A killed or severed latch is a claim, and its order's final report
+    // the proof: one with no such report shows as its own state (D-267).
+    let unreported = |l: &Latch| {
+        matches!(l.state, NameState::Killed | NameState::Severed)
+            && l.order != "unknown"
+            && !ended.contains(&l.order)
+    };
+    // A latch a reset its runs accepted did not remove (#105, D-269). A
+    // halt in force is left out: a reset does not end it (D-176).
+    let unfinished = {
+        let now = now_ms();
+        let removable: Vec<&Latch> = latches
+            .iter()
+            .filter(|l| !halt_in_force(&paths, &index, l, now))
+            .collect();
+        unfinished_resets(&paths, &removable)?
+    };
 
     if as_json {
         let latches: Vec<Value> = latches
             .iter()
             .map(|l| {
-                json!({ "name": l.name, "state": l.state.as_str(), "order": l.order,
-                        "reason": l.reason, "at": l.at })
+                let mut entry = json!({ "name": l.name, "state": l.state.as_str(),
+                                        "order": l.order, "reason": l.reason, "at": l.at });
+                if let Some(deadline) = deadline(l) {
+                    entry["deadline"] = json!(deadline);
+                }
+                if unlogged(l) {
+                    entry["order_logged"] = json!(false);
+                }
+                if unreported(l) {
+                    entry["reported"] = json!(false);
+                }
+                if let Some((id, resumed)) = unfinished.get(&l.name) {
+                    entry["unfinished_reset"] = json!({ "id": id, "resumed": resumed });
+                }
+                entry
             })
             .collect();
-        println!("{}", json!({ "runs": runs, "latches": latches }));
+        let throttles: Vec<Value> = throttles.iter().map(|t| t.to_json()).collect();
+        println!(
+            "{}",
+            json!({ "runs": runs, "latches": latches, "throttles": throttles })
+        );
         return Ok(0);
     }
     if runs.is_empty() {
@@ -1389,14 +2309,30 @@ fn status(args: &[String]) -> Result<u8, Failure> {
     }
     for run in &runs {
         let processes = run["pids"].as_array().map(Vec::len);
+        let state = match run["halt"]["deadline"].as_str() {
+            Some(deadline) => format!("halting until {deadline}"),
+            None => run["state"].as_str().unwrap_or("?").to_string(),
+        };
         println!(
             "{}  {}  {}  processes: {}  started {}",
             run["name"].as_str().unwrap_or("?"),
-            run["state"].as_str().unwrap_or("?"),
+            state,
             run["containment"].as_str().unwrap_or("?"),
             processes.map_or("?".to_string(), |n| n.to_string()),
             run["started_at"].as_str().unwrap_or("?"),
         );
+        if let Some(throttle) = run["model"]["throttle"].as_object() {
+            println!(
+                "  throttled: {} calls a minute (order {}), {} calls waiting, at most {}",
+                throttle
+                    .get("rate_per_minute")
+                    .and_then(Value::as_f64)
+                    .map_or("?".to_string(), |rate| rate.to_string()),
+                throttle.get("order").and_then(Value::as_str).unwrap_or("?"),
+                throttle.get("waiting").and_then(Value::as_u64).unwrap_or(0),
+                throttle.get("queue").and_then(Value::as_u64).unwrap_or(0),
+            );
+        }
         if let Some(model) = run["model"].as_object() {
             let count = |key: &str| model.get(key).and_then(Value::as_u64).unwrap_or(0);
             println!(
@@ -1425,15 +2361,297 @@ fn status(args: &[String]) -> Result<u8, Failure> {
         }
     }
     for latch in &latches {
+        let state = match deadline(latch) {
+            Some(deadline) if halt_in_force(&paths, &index, latch, now_ms()) => {
+                format!("halting until {deadline}")
+            }
+            Some(deadline) => format!("halting until {deadline}, passed: killed"),
+            None if unreported(latch) => format!("{}, no report", latch.state.as_str()),
+            None => latch.state.as_str().to_string(),
+        };
         println!(
-            "latched: {}  {}  order {}  reason: {}",
-            latch.name,
-            latch.state.as_str(),
-            latch.order,
-            latch.reason
+            "latched: {}  {state}  order {}  reason: {}",
+            latch.name, latch.order, latch.reason
+        );
+        if unreported(latch) {
+            println!(
+                "  the latch says {}, and no final report of order {} is in the audit log: the latch claims the stop, and nothing proves it",
+                latch.state.as_str(),
+                latch.order
+            );
+        }
+        if let Some((id, resumed)) = unfinished.get(&latch.name) {
+            let resumed = if resumed.is_empty() {
+                "no run resumed".to_string()
+            } else {
+                format!("{} resumed", resumed.join(", "))
+            };
+            println!(
+                "  reset {id} covers this latch and was accepted, but the latch stays: {resumed}, and the gate refuses its calls on checked routes, and nothing new starts beneath it. The reset did not finish, or a run refused it. `vf killhook reset {}` removes the latch",
+                latch.name
+            );
+        }
+        if unlogged(latch) {
+            let missing = format!(
+                "{} is latched as {} by order {}, which is not in the audit log",
+                latch.name,
+                latch.state.as_str(),
+                latch.order
+            );
+            match latch::carried(&paths, &latch.name) {
+                Some(_) => println!(
+                    "  {missing}: vf killhook repair {} writes it there from the latch",
+                    latch.name
+                ),
+                None => println!(
+                    "  {missing}, and the latch does not carry it, so it cannot be repaired. A reset removes the latch"
+                ),
+            }
+        }
+    }
+    for throttle in &throttles {
+        println!(
+            "throttle: {}  order {}  new runs beneath it start throttled until {}  reason: {}",
+            throttle.target, throttle.order, throttle.expires_at, throttle.reason
         );
     }
     Ok(0)
+}
+
+/// The ids of the orders in the audit log.
+fn logged_orders(paths: &Paths) -> Result<std::collections::HashSet<String>, Failure> {
+    Ok(logged_and_ended(paths)?.0)
+}
+
+/// Order ids, as `logged_and_ended` gives them.
+type OrderIds = std::collections::HashSet<String>;
+
+/// The ids of the orders in the audit log, and of the orders a final
+/// report in it ends: one whose result is `killed` or `severed` (D-267).
+/// A halt's `halting` report, written when it is accepted, ends nothing.
+fn logged_and_ended(paths: &Paths) -> Result<(OrderIds, OrderIds), Failure> {
+    let mut logged = OrderIds::new();
+    let mut ended = OrderIds::new();
+    for record in audit::read_all(paths)? {
+        match record["type"].as_str() {
+            Some("order") => {
+                if let Some(id) = record["id"].as_str() {
+                    logged.insert(id.to_string());
+                }
+            }
+            Some("report") if record["result"] == "killed" || record["result"] == "severed" => {
+                if let Some(id) = record["order"].as_str() {
+                    ended.insert(id.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((logged, ended))
+}
+
+/// A reset in the audit log, and what the runs that accepted it resumed
+/// (#105, D-269).
+struct LoggedReset {
+    id: String,
+    target: String,
+    issued: Option<u64>,
+    /// Whether a run accepted it: its supervisor wrote a `resumed` entry.
+    accepted: bool,
+    /// The names those runs resumed.
+    resumed: Vec<String>,
+}
+
+/// For each latch a reset should have removed after a run accepted it, that
+/// reset's id and the names its runs resumed (D-269). The supervisor that
+/// accepts a reset writes a `resumed` entry naming it; `vf` removes the
+/// latches only after every supervisor asked has accepted (D-95). So a
+/// latch the reset covers, written before the reset was issued, that is
+/// still there was left by a reset that did not finish, or that another
+/// run refused. A latch written after is a new one, such as a rule's hold
+/// on a run the reset resumed (D-95), and is not shown with it. Of several
+/// such resets, the last in the log is given.
+fn unfinished_resets(
+    paths: &Paths,
+    latches: &[&Latch],
+) -> Result<BTreeMap<String, (String, Vec<String>)>, Failure> {
+    let mut found = BTreeMap::new();
+    if latches.is_empty() {
+        return Ok(found);
+    }
+    let mut resets: Vec<LoggedReset> = Vec::new();
+    for record in audit::read_all(paths)? {
+        let text = |key: &str| record[key].as_str().map(str::to_string);
+        match record["type"].as_str() {
+            Some("reset") => {
+                if let (Some(id), Some(target)) = (text("id"), text("target")) {
+                    resets.push(LoggedReset {
+                        id,
+                        target,
+                        issued: record["issued_at"].as_str().and_then(parse_rfc3339),
+                        accepted: false,
+                        resumed: Vec::new(),
+                    });
+                }
+            }
+            Some("resumed") => {
+                let Some(id) = text("reset") else { continue };
+                let Some(reset) = resets.iter_mut().rev().find(|r| r.id == id) else {
+                    continue;
+                };
+                reset.accepted = true;
+                reset.resumed.extend(
+                    record["names"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string),
+                );
+            }
+            _ => {}
+        }
+    }
+    for latch in latches {
+        let Some(set) = parse_rfc3339(&latch.at) else {
+            continue;
+        };
+        let Some(reset) = resets.iter().rev().find(|r| {
+            r.accepted
+                && covers(&r.target, &latch.name)
+                && r.issued.is_some_and(|issued| set <= issued)
+        }) else {
+            continue;
+        };
+        let mut resumed = reset.resumed.clone();
+        resumed.sort();
+        resumed.dedup();
+        found.insert(latch.name.clone(), (reset.id.clone(), resumed));
+    }
+    Ok(found)
+}
+
+/// The levels of order that can have left a latch in each state (D-259):
+/// a hold `held`; a kill `killed`; a halt `halting`, then `killed` or
+/// `severed` when it ends; the other route, or the anchor's kill,
+/// `severed`.
+fn levels_for(state: NameState) -> &'static [&'static str] {
+    match state {
+        NameState::Held => &["hold"],
+        NameState::Killed => &["kill", "halt"],
+        NameState::Severed => &["kill", "hold", "halt"],
+        NameState::Halting => &["halt"],
+        _ => &[],
+    }
+}
+
+/// `repair <name or prefix>` (D-259): writes to the audit log the order of
+/// each latch at or beneath the target whose order is not there, from the
+/// order the latch carries, and marks it as repaired. A signed order must
+/// verify under a key enrolled for `stop`; a record without a signature
+/// must have been issued by a rule. Either must be the latch's order, fit
+/// its name and its state. Writes nothing for a latch it refuses.
+fn repair(args: &[String]) -> Result<u8, Failure> {
+    let [target] = args else {
+        return Err(usage("repair takes one name or prefix"));
+    };
+    if !is_anl_prefix(target) {
+        return Err(usage(format!("`{target}` is not a valid name or prefix")));
+    }
+    let paths = Paths::resolve()?;
+    let logged = logged_orders(&paths)?;
+    let mut status = 0;
+    let mut repaired = 0;
+    for latch in latch::list(&paths)?
+        .into_iter()
+        .filter(|latch| covers(target, &latch.name))
+    {
+        if latch.order == "unknown" || logged.contains(&latch.order) {
+            continue;
+        }
+        match repair_one(&paths, &latch) {
+            Ok(()) => {
+                repaired += 1;
+                println!(
+                    "{}: order {} written to the audit log from its latch, marked as repaired",
+                    latch.name, latch.order
+                );
+            }
+            Err(why) => {
+                status = 1;
+                eprintln!("violetfish: {}: repair refused: {why}", latch.name);
+            }
+        }
+    }
+    if repaired == 0 && status == 0 {
+        println!("nothing to repair at or beneath {target}");
+    }
+    Ok(status)
+}
+
+fn repair_one(paths: &Paths, latch: &Latch) -> Result<(), String> {
+    let carried = latch::carried(paths, &latch.name).ok_or(
+        "the latch does not carry its order, so it cannot be repaired; a reset removes the latch",
+    )?;
+    let (record, signed) = match &carried {
+        latch::Carried::Signed(jws) => {
+            let verified = sign::verify(paths, jws, Role::Stop)?;
+            (verified.payload, Some((verified.kid, jws.as_str())))
+        }
+        latch::Carried::Record(record) => {
+            if record["issued_by"]["type"] != "rule" {
+                return Err(
+                    "the carried record has no signature and was not issued by a rule".to_string(),
+                );
+            }
+            (record.clone(), None)
+        }
+    };
+    let text = |key: &str| record[key].as_str().unwrap_or("?");
+    if record["type"] != "order" {
+        return Err("the carried record is not an order".to_string());
+    }
+    if record["id"].as_str() != Some(latch.order.as_str()) {
+        return Err(format!(
+            "the carried order {} is not the latch's order {}",
+            text("id"),
+            latch.order
+        ));
+    }
+    let target = text("target");
+    let fits = match signed {
+        // The other route latches a run whose child was the target.
+        Some(_) => covers(target, &latch.name) || covers(&latch.name, target),
+        None => target == latch.name,
+    };
+    if !fits {
+        return Err(format!(
+            "the order's target {target} does not fit the latch on {}",
+            latch.name
+        ));
+    }
+    if !levels_for(latch.state).contains(&text("level")) {
+        return Err(format!(
+            "the order's level {} does not fit a latch {}",
+            text("level"),
+            latch.state.as_str()
+        ));
+    }
+    let write =
+        |entry: &Value| audit::append(paths, entry).map_err(|e| format!("the audit log: {e}"));
+    write(&record)?;
+    if let Some((kid, jws)) = &signed {
+        write(&json!({ "type": "jws", "record": latch.order, "kid": kid, "jws": jws }))?;
+    }
+    write(&json!({
+        "type": "order_repaired",
+        "order": latch.order,
+        "latch": latch.name,
+        "latch_state": latch.state.as_str(),
+        "latch_at": latch.at,
+        "signed": signed.is_some(),
+        "at": rfc3339(now_ms()),
+    }))
 }
 
 /// Prints every report of one order: the order named, or else the order of
@@ -1461,7 +2679,7 @@ fn calls(args: &[String]) -> Result<u8, Failure> {
     let paths = Paths::resolve()?;
     let index = killhookd::calls::Index::build(&paths)?;
     if as_json {
-        println!("{}", index.listing(target));
+        println!("{}", index.listing_with_positions(target));
         return Ok(0);
     }
     let released = index.released(target);
@@ -1486,20 +2704,159 @@ fn calls(args: &[String]) -> Result<u8, Failure> {
         let outcome = call
             .outcome
             .map_or("unknown", killhookd::calls::outcome_name);
+        // A leased call's renewals are its checks after step 1 (D-201,
+        // D-84); an abort ended it.
+        let lease = match (&call.last_verdict, call.class.as_str()) {
+            (Some(v), "leased") if v.verdict == 2 => format!(
+                "  ended: abort, reason {} at step {}",
+                v.reason.map_or("none".to_string(), |r| r.to_string()),
+                v.step
+            ),
+            (Some(v), "leased") => format!(
+                "  renewed {} times, last at {}",
+                v.step.saturating_sub(1),
+                v.at
+            ),
+            _ => String::new(),
+        };
         println!(
-            "{}  {}  {}  released {}  last verdict: {verdict}  outcome: {outcome}",
+            "{}  {}  {}  released {}  last verdict: {verdict}  outcome: {outcome}{lease}",
             call.call_id, call.name, call.class, call.released_at
         );
     }
     Ok(0)
 }
 
-/// Runs the commit check's check address until stopped (D-78, D-110).
-fn check_service(args: &[String]) -> Result<u8, Failure> {
-    let listen = match args {
-        [option, address] if option == "--listen" => address,
-        _ => return Err(usage("`check-service` takes --listen 127.0.0.1:<port>")),
+/// Prints every entry of the audit log with the byte position at which its
+/// line starts, its sequence number (D-261).
+fn log(args: &[String]) -> Result<u8, Failure> {
+    use std::io::Write;
+    let mut as_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            option if option.starts_with('-') => {
+                return Err(usage(format!("`log` has no option `{option}`")))
+            }
+            _ => return Err(usage("`log` takes no name: it prints the whole log")),
+        }
+    }
+    let paths = Paths::resolve()?;
+    let entries = audit::read_positioned(&paths)?;
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    for (position, entry) in entries {
+        let line = if as_json {
+            json!({ "position": position, "entry": entry }).to_string()
+        } else {
+            log_line(position, &entry)
+        };
+        // A reader that stopped reading, such as `head`, ends the listing.
+        if writeln!(out, "{line}").is_err() {
+            return Ok(0);
+        }
+    }
+    let _ = out.flush();
+    Ok(0)
+}
+
+/// One entry of the log as `log` prints it without `--json`: its position,
+/// its type, and the first of its identifier, its name and its time that it
+/// has of each.
+fn log_line(position: u64, entry: &Value) -> String {
+    let Some(members) = entry.as_object() else {
+        return format!("{position}  {entry}");
     };
+    let first = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| members.get(*key).and_then(Value::as_str))
+    };
+    let mut line = format!("{position}  {}", first(&["type"]).unwrap_or("-"));
+    for keys in [
+        &["id", "call_id", "record", "order"][..],
+        &["name", "target"],
+        &["at", "reported_at", "issued_at"],
+    ] {
+        if let Some(value) = first(keys) {
+            line.push_str("  ");
+            line.push_str(value);
+        }
+    }
+    line
+}
+
+/// Runs the commit check's check address until stopped (D-78, D-110).
+/// Parses `--undo-credential-env NAME@<host>:<port>` (D-206): a variable
+/// name, then the receiving system's origin.
+fn parse_undo_credential(spec: &str) -> Result<(String, String), String> {
+    let refused =
+        || format!("--undo-credential-env {spec}: expected <NAME>@<host>:<port>, NAME a variable");
+    let (name, origin) = spec.split_once('@').ok_or_else(refused)?;
+    let valid_name = name
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let (host, port) = origin.rsplit_once(':').ok_or_else(refused)?;
+    let port_ok = port.parse::<u16>().is_ok_and(|port| port > 0);
+    if !valid_name || host.is_empty() || !port_ok {
+        return Err(refused());
+    }
+    Ok((name.to_string(), origin.to_string()))
+}
+
+fn check_service(args: &[String]) -> Result<u8, Failure> {
+    let mut listen: Option<&String> = None;
+    let mut credentials: Vec<(String, String)> = Vec::new();
+    let mut poll_ms = killhookd::check::DEFAULT_UNDO_POLL_MS;
+    let mut wait_ms = killhookd::check::DEFAULT_UNDO_WAIT_MS;
+    let milliseconds = |option: &str, value: &str| {
+        value
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| *ms >= 1)
+            .ok_or_else(|| {
+                usage(format!(
+                    "{option} needs a number of milliseconds, at least 1"
+                ))
+            })
+    };
+    let mut rest = args.iter();
+    while let Some(option) = rest.next() {
+        let value = rest
+            .next()
+            .ok_or_else(|| usage(format!("{option} needs a value")))?;
+        match option.as_str() {
+            "--listen" if listen.is_none() => listen = Some(value),
+            "--undo-credential-env" => {
+                let (name, origin) = parse_undo_credential(value).map_err(usage)?;
+                if credentials.iter().any(|(given, _)| *given == origin) {
+                    return Err(usage(format!(
+                        "--undo-credential-env: {origin} given twice"
+                    )));
+                }
+                // Read from the environment, never from the command line,
+                // and never printed (D-206).
+                let credential = std::env::var(&name)
+                    .ok()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "--undo-credential-env: the variable {name} is not set, or is empty"
+                        ))
+                    })?;
+                credentials.push((origin, credential));
+            }
+            "--undo-poll" => poll_ms = milliseconds(option, value)?,
+            "--undo-wait" => wait_ms = milliseconds(option, value)?,
+            _ => {
+                return Err(usage(
+                    "`check-service` takes --listen 127.0.0.1:<port>, and --undo-credential-env <NAME>@<host>:<port>, --undo-poll <ms>, --undo-wait <ms>",
+                ))
+            }
+        }
+    }
+    let listen = listen.ok_or_else(|| usage("`check-service` takes --listen 127.0.0.1:<port>"))?;
     let listen: std::net::SocketAddr = listen
         .parse()
         .map_err(|_| usage(format!("`{listen}` is not an address and port")))?;
@@ -1508,9 +2865,32 @@ fn check_service(args: &[String]) -> Result<u8, Failure> {
             "`{listen}` is not a loopback address: the check service listens on loopback only"
         )));
     }
+    // `run --check` refuses a check service whose port `listen()` alone can
+    // take; the service does not know whether a checked run will use it
+    // (D-222). Port 0 is always the system's choice from that range.
+    if let Ok((low, high)) = killhookd::scope::ephemeral_range() {
+        if listen.port() == 0 {
+            eprintln!(
+                "violetfish: warning: the check service's port will be chosen by the system from its ephemeral port range ({low}-{high}); run --check will refuse it: give --listen a port below {low} (D-222)"
+            );
+        } else if in_range(listen.port(), (low, high)) {
+            eprintln!(
+                "violetfish: warning: the check service's port {} is in this system's ephemeral port range ({low}-{high}): a contained agent can take it while the check service is stopped, so `run --check` will refuse it (D-222)",
+                listen.port()
+            );
+        }
+    }
     let paths = Paths::resolve()?;
     paths.ensure()?;
-    killhookd::check::serve(&paths, listen)?;
+    killhookd::check::serve(
+        &paths,
+        listen,
+        killhookd::check::UndoConfig {
+            credentials,
+            poll_ms,
+            wait_ms,
+        },
+    )?;
     Ok(0)
 }
 
@@ -1743,10 +3123,14 @@ fn killhook(args: &[String]) -> Result<u8, Failure> {
         "run" => run(rest),
         "child" => child(rest),
         "status" => status(rest),
+        "throttle" => throttle(rest),
         "hold" | "kill" => order(operation, rest),
+        "halt" => halt(rest),
         "reset" => reset(rest),
+        "repair" => repair(rest),
         "report" => report(rest),
         "calls" => calls(rest),
+        "log" => log(rest),
         "check-service" => check_service(rest),
         other => Err(usage(format!("unknown operation `{other}`"))),
     }
@@ -1768,7 +3152,14 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             Ok(0)
         }
-        Some("killhook") => killhook(&args[1..]),
+        Some("killhook") => {
+            // For tests only (D-257). Not read before `__supervise`: there
+            // the run's environment may come from the anchor (D-60), and the
+            // supervisor reads the switch once it has it.
+            killhookd::pause::read_at_start("violetfish");
+            killhookd::pause::read_unlatch_at_start("violetfish");
+            killhook(&args[1..])
+        }
         Some("keys") => keys(&args[1..]),
         // Internal: run as the supervisor when no separate killhookd is installed.
         Some("__supervise") => {
@@ -1802,6 +3193,121 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// D-191, D-196: `--mcp` needs `--check` on the same route, and goes to
+    /// the supervisor with `--mcp-drain`, which needs `--mcp`.
+    #[test]
+    fn mcp_needs_check_on_its_route_and_goes_to_the_supervisor() {
+        let with = |more: &[&str]| {
+            let mut list = vec![
+                "--upstream",
+                "tools=http://127.0.0.1:9999",
+                "--key-env",
+                "K@tools",
+            ];
+            list.extend_from_slice(more);
+            list.extend_from_slice(&["--", "sh"]);
+            parse_run(&args(&list))
+        };
+        let error = with(&["--mcp", "tools"]).unwrap_err();
+        assert!(error.contains("--mcp tools needs --check tools"), "{error}");
+        let error = with(&["--check", "tools=final", "--mcp-drain", "9"]).unwrap_err();
+        assert!(error.contains("--mcp-drain needs --mcp"), "{error}");
+        for bad in ["0", "-1", "soon"] {
+            let error = with(&["--mcp", "tools", "--mcp-drain", bad]).unwrap_err();
+            assert!(error.contains("--mcp-drain"), "{bad}: {error}");
+        }
+        let error = with(&["--mcp", "Tools"]).unwrap_err();
+        assert!(error.contains("--mcp Tools"), "{error}");
+        if cfg!(target_os = "linux") {
+            let parsed = with(&[
+                "--check",
+                "tools=final",
+                "--mcp",
+                "tools",
+                "--mcp-drain",
+                "1000",
+            ])
+            .unwrap();
+            let proxy = parsed.proxy_args.join(" ");
+            assert!(proxy.contains("--mcp tools"), "{proxy}");
+            assert!(proxy.contains("--mcp-drain 1000"), "{proxy}");
+            let error =
+                with(&["--check", "tools=final", "--mcp", "tools", "--mcp", "tools"]).unwrap_err();
+            assert!(error.contains("--mcp tools: given twice"), "{error}");
+        }
+    }
+
+    /// X4 (D-200, D-204): `--check <route>=leased` is accepted;
+    /// `compensable` needs `--undo` on the same route, `--undo` needs a
+    /// route checked as compensable, and both go to the supervisor.
+    #[test]
+    fn leased_is_accepted_and_compensable_needs_an_undo_on_its_route() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let with = |more: &[&str]| {
+            let mut list = vec![
+                "--upstream",
+                "recv=http://127.0.0.1:7171",
+                "--key-env",
+                "K@recv",
+            ];
+            list.extend_from_slice(more);
+            list.extend_from_slice(&["--", "sh"]);
+            parse_run(&args(&list))
+        };
+        let undo = "recv=POST /undo/{call_id}";
+        let parsed = with(&["--check", "recv=leased"]).unwrap();
+        assert!(
+            parsed.proxy_args.join(" ").contains("--check recv=leased"),
+            "{:?}",
+            parsed.proxy_args
+        );
+        let error = with(&["--check", "recv=compensable"]).unwrap_err();
+        assert!(
+            error.contains("--check recv=compensable needs --undo recv="),
+            "{error}"
+        );
+        let parsed = with(&["--check", "recv=compensable", "--undo", undo]).unwrap();
+        let at = parsed
+            .proxy_args
+            .iter()
+            .position(|arg| arg == "--undo")
+            .expect("--undo goes to the supervisor");
+        assert_eq!(parsed.proxy_args[at + 1], undo);
+        assert!(parsed
+            .proxy_args
+            .join(" ")
+            .contains("--check recv=compensable"));
+        for checked in [&["--check", "recv=final"][..], &[][..]] {
+            let mut more = checked.to_vec();
+            more.extend_from_slice(&["--undo", undo]);
+            let error = with(&more).unwrap_err();
+            assert!(
+                error.contains("--undo recv: route `recv` is not checked as compensable"),
+                "{more:?}: {error}"
+            );
+        }
+        let error = with(&[
+            "--check",
+            "recv=compensable",
+            "--undo",
+            "recv=GET /undo/{call_id}",
+        ])
+        .unwrap_err();
+        assert!(error.contains("--undo"), "{error}");
+        let error = with(&[
+            "--check",
+            "recv=compensable",
+            "--undo",
+            undo,
+            "--undo",
+            undo,
+        ])
+        .unwrap_err();
+        assert!(error.contains("--undo recv: given twice"), "{error}");
     }
 
     #[test]
@@ -2059,6 +3565,119 @@ mod tests {
             "sh"
         ]))
         .is_err());
+    }
+
+    /// D-221, D-223: `--allow-bind` takes ports 1 to 65535, repeatable,
+    /// and is refused for the port of a route on a loopback address.
+    #[test]
+    fn allow_bind_parses_and_is_refused_for_a_loopback_routes_port() {
+        let parsed = parse_run(&args(&[
+            "--allow-bind",
+            "8000",
+            "--allow-bind",
+            "5173",
+            "--",
+            "sh",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.allow_binds, [8000, 5173]);
+        assert!(parse_run(&args(&["--", "sh"]))
+            .unwrap()
+            .allow_binds
+            .is_empty());
+        for bad in ["0", "65536", "-1", "http", "8000-8010", ""] {
+            assert!(
+                parse_run(&args(&["--allow-bind", bad, "--", "sh"])).is_err(),
+                "{bad}"
+            );
+        }
+        // Not a guard against itself: --allow-all-ports leaves it alone.
+        assert!(parse_run(&args(&[
+            "--allow-all-ports",
+            "--allow-bind",
+            "8000",
+            "--",
+            "sh"
+        ]))
+        .is_ok());
+        for host in ["127.0.0.1", "127.9.9.9", "localhost", "LOCALHOST", "[::1]"] {
+            let route = format!("local=http://{host}:7071");
+            let refused = parse_run(&args(&[
+                "--upstream",
+                &route,
+                "--allow-bind",
+                "7071",
+                "--",
+                "sh",
+            ]));
+            assert_eq!(
+                refused,
+                Err("--allow-bind 7071: that is the port of route `local` (D-223)".to_string()),
+                "{host}"
+            );
+        }
+        // Another port of the route's host, and the same port elsewhere.
+        for route in ["local=http://127.0.0.1:7072", "far=http://192.0.2.7:7071"] {
+            assert!(
+                parse_run(&args(&[
+                    "--upstream",
+                    route,
+                    "--allow-bind",
+                    "7071",
+                    "--",
+                    "sh"
+                ]))
+                .is_ok(),
+                "{route}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_hosts_of_urls() {
+        for (url, expected) in [
+            ("http://127.0.0.1:8080", Some(true)),
+            ("http://127.1.2.3:8080/v1", Some(true)),
+            ("http://localhost:11434", Some(true)),
+            ("http://[::1]:9931", Some(true)),
+            ("https://user@127.0.0.1:8443/", Some(true)),
+            ("https://api.example.com", Some(false)),
+            ("http://192.0.2.7:8080", Some(false)),
+            ("http://[2001:db8::1]:80", Some(false)),
+            ("not a url", None),
+        ] {
+            assert_eq!(url_is_loopback(url), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn an_ipv4_mapped_loopback_host_is_loopback() {
+        assert_eq!(
+            url_is_loopback("http://[::ffff:127.0.0.1]:7071"),
+            Some(true)
+        );
+        assert_eq!(
+            url_is_loopback("http://[::ffff:192.0.2.7]:7071"),
+            Some(false)
+        );
+    }
+
+    /// D-222: a port is in the range when it lies between the two bounds,
+    /// both included; port 0 is always the system's choice from it.
+    #[test]
+    fn ports_in_the_ephemeral_range() {
+        let range = (32768, 60999);
+        for (port, inside) in [
+            (0, true),
+            (32767, false),
+            (32768, true),
+            (41201, true),
+            (60999, true),
+            (61000, false),
+            (8000, false),
+        ] {
+            assert_eq!(in_range(port, range), inside, "{port}");
+        }
     }
 
     #[test]

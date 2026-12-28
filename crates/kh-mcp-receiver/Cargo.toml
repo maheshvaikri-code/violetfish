@@ -1,0 +1,34 @@
+[package]
+name = "kh-mcp-receiver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The reference receiving MCP server for the KillHook call token in MCP _meta"
+
+# No KillHook crate is a dependency, not even killhook-proto (D-198, as
+# D-82 for kh-receiver). The wire records, D-73's digest, the HTTP reader
+# and the options it shares with kh-receiver come from kh-receiver's
+# library, so that the two receivers cannot disagree on them. No HTTP or
+# MCP crate: it speaks the subset of MCP 2026-07-28 Streamable HTTP that
+# tests need, by hand.
+[dependencies]
+# The call token, check, verdict and outcome records, D-73's digest, the
+# HTTP/1.1 reader and writer, the check client, the times and the options
+# kh-mcp-receiver shares with it (D-198, D-240).
+kh-receiver = { path = "../kh-receiver" }
+# Reads the JSON-RPC requests and writes the answers and the event log.
+# The version the workspace already locks.
+serde_json = "1.0.154"
+# SHA-256 in hexadecimal for `body_sha256` on `received` (D-159, D-240).
+# Default features off, as in kh-receiver. The version the workspace
+# already locks.
+sha2 = { version = "0.11.3", default-features = false }
+
+[dev-dependencies]
+# Signs call tokens and verdicts in the tests' stub Warden, as in
+# kh-receiver's tests. The version the workspace already locks.
+ed25519-dalek = "3.0.0"
+# Reads CLOCK_MONOTONIC in the tests, to check each event's monotonic_ns
+# against the test's own readings (D-240). The version the workspace
+# already locks.
+libc = "0.2.191"

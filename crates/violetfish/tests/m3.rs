@@ -764,6 +764,401 @@ fn in32a_agent_repeating_itself_is_held_within_the_limit() {
     assert!(report["time_to_halt_ms"].is_u64());
 }
 
+/// The check service, stopped when this is dropped.
+struct CheckService {
+    child: Child,
+    address: String,
+}
+
+impl Drop for CheckService {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Env {
+    /// Starts `vf killhook check-service` on a free port below the
+    /// ephemeral range, and waits for the address it writes.
+    fn check_service(&self) -> CheckService {
+        let file = self.root.join("state/warden/check-address");
+        let port = common::free_port_below_ephemeral_range();
+        let child = self
+            .vf()
+            .args(["killhook", "check-service", "--listen"])
+            .arg(format!("127.0.0.1:{port}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let address = wait_until("the check address", || {
+            fs::read_to_string(&file)
+                .ok()
+                .filter(|text| text.ends_with('\n'))
+        });
+        CheckService {
+            child,
+            address: address.trim().to_string(),
+        }
+    }
+
+    /// A call token as the gate makes it for `name`, and its release record
+    /// in the audit log.
+    fn release(&self, id: &str, name: &str) -> String {
+        let paths = Paths::from_dirs(&self.root.join("state"), &self.root.join("state/sock"));
+        let warden = killhookd::warden::load_or_create(&paths).unwrap();
+        let now = killhookd::util::now_ms();
+        let token = json!({
+            "type": "call", "v": "0.1", "id": id, "name": name,
+            "digest": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU", "class": "final",
+            "expires_at": killhookd::util::rfc3339(now + 30_000),
+        });
+        killhookd::audit::append(
+            &paths,
+            &json!({
+                "type": "call_released", "call_id": id, "name": name, "class": "final",
+                "digest": token["digest"], "at": killhookd::util::rfc3339(now),
+            }),
+        )
+        .unwrap();
+        warden.sign(&token)
+    }
+}
+
+impl CheckService {
+    /// The verdict number the check service gives `token` at `step`.
+    fn verdict(&self, env: &Env, token: &str, step: u64) -> Value {
+        let host = self
+            .address
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let body = json!({ "type": "check", "v": "0.1", "call": token, "step": step }).to_string();
+        let mut stream = TcpStream::connect(host).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        write!(
+            stream,
+            "POST / HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let jws = answer.split_once("\r\n\r\n").map_or("", |(_, b)| b).trim();
+        let paths = Paths::from_dirs(&env.root.join("state"), &env.root.join("state/sock"));
+        let public = killhookd::warden::load_or_create(&paths)
+            .unwrap()
+            .public_b64();
+        let verdict = killhookd::warden::verify(&public, jws)
+            .unwrap_or_else(|why| panic!("no verdict signed by the Warden ({why}): {answer}"));
+        verdict["verdict"].clone()
+    }
+}
+
+/// D-258: a hold the supervisor's own rule issues has the same two writes,
+/// its order in the audit log and its latch. A check made between them
+/// answers wait, as it does once both are written. The supervisor reads the
+/// switch for tests only from its own environment at start, warns, and does
+/// not pass it to the agent (D-257). With `--observed`, so that it runs
+/// where a file scope cannot be enforced as well: the rule's hold is the
+/// same either way.
+#[test]
+fn a_check_answers_wait_for_a_rule_hold_between_its_two_writes() {
+    const SWITCH: &str = "KILLHOOK_TEST_PAUSE_BETWEEN_WRITES";
+    let env = Env::new("rulegap");
+    let stub = Stub::start();
+    let service = env.check_service();
+    let pause = env.root.join("paused");
+    let stderr = env.root.join("run.stderr");
+    let child = env
+        .run_command(
+            "rulegap",
+            &[
+                "--observed",
+                "--upstream",
+                &upstream(&stub),
+                "--loop-limit",
+                "4",
+                "--env",
+                SWITCH,
+            ],
+        )
+        .env(SWITCH, &pause)
+        .stderr(fs::File::create(&stderr).unwrap())
+        .args(["--", "sh"])
+        .arg(agents_dir().join("model_calls.sh"))
+        .args(["50", "same"])
+        .spawn()
+        .unwrap();
+    env.started.borrow_mut().push(child);
+    wait_until("the supervisor to stop between its two writes", || {
+        pause.exists().then_some(())
+    });
+    let name = env.run_status().expect("the run")["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let logged = env.audit().iter().any(|record| {
+        record["type"] == "order"
+            && record["level"] == "hold"
+            && record["issued_by"] == json!({ "type": "rule", "id": "loop" })
+    });
+    let latched = fs::read_dir(env.root.join("state/latches"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().extension().is_some_and(|e| e == "json"))
+        })
+        .unwrap_or(false);
+    assert!(
+        logged != latched,
+        "the supervisor stopped with exactly one of its two writes done: logged {logged}, latched {latched}"
+    );
+    let token = env.release("c-rule", &name);
+    assert_eq!(
+        service.verdict(&env, &token, 1),
+        json!(1),
+        "a check between the rule hold's two writes (logged {logged}, latched {latched})"
+    );
+    fs::remove_file(&pause).unwrap();
+    env.wait_for_state("held");
+    assert_eq!(
+        service.verdict(&env, &token, 2),
+        json!(1),
+        "a check after both writes"
+    );
+    let warned = fs::read_to_string(&stderr).unwrap();
+    assert!(
+        warned.contains(&format!(
+            "warning: {SWITCH} is set, which is for tests only"
+        )),
+        "{warned}"
+    );
+}
+
+const PAUSE_SWITCH: &str = "KILLHOOK_TEST_PAUSE_BETWEEN_WRITES";
+
+impl Env {
+    /// Whether an order of `level` on `target` is in the audit log, and the
+    /// state of the latch on `target`, if any.
+    fn order_and_latch(&self, level: &str, target: &str) -> (bool, Option<String>) {
+        let logged = self
+            .audit()
+            .iter()
+            .any(|r| r["type"] == "order" && r["level"] == level && r["target"] == target);
+        let stem = target.trim_start_matches("anl://").replace('/', "+");
+        let latch = fs::read(self.root.join(format!("state/latches/{stem}.json")))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|latch| latch["state"].as_str().map(str::to_string));
+        (logged, latch)
+    }
+}
+
+/// D-258, asked for by the owner: an order delivered to a live run while
+/// `vf` is stopped between its two writes. The latch is set, the order is
+/// not yet in the log and not yet delivered: the run is still running, a
+/// check gets what the latch says, and nothing new starts beneath the
+/// name. Once `vf` goes on, the run takes the order. A hold, a reset, then
+/// a kill.
+fn an_order_to_a_live_run_between_its_two_writes(label: &str, options: &[&str]) {
+    let env = Env::new(label);
+    let service = env.check_service();
+    env.start(label, options, "model_calls.sh", &["0", "same"]);
+    let run = env.wait_for_state("running");
+    let name = run["name"].as_str().unwrap().to_string();
+    let target = format!("anl://{OWNER}/{label}");
+    let token = env.release("c-live", &name);
+    let pause = env.root.join("paused");
+    for (level, latched, verdict, after) in [
+        ("hold", "held", json!(1), "held"),
+        ("kill", "killed", json!(2), ""),
+    ] {
+        let vf = env
+            .vf()
+            .args(["killhook", level, &target, "--reason", "test"])
+            .env(PAUSE_SWITCH, &pause)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_until(
+            &format!("vf {level} to stop between its two writes"),
+            || pause.exists().then_some(()),
+        );
+        assert_eq!(
+            env.order_and_latch(level, &target),
+            (false, Some(latched.to_string())),
+            "{level}: latched first, not yet logged (D-258)"
+        );
+        assert_eq!(
+            env.run_status().map(|run| run["state"].clone()),
+            Some(json!("running")),
+            "{level}: not yet delivered"
+        );
+        assert_eq!(
+            service.verdict(&env, &token, 1),
+            verdict,
+            "{level}: a check in the gap"
+        );
+        let started = env
+            .run_command(label, options)
+            .args(["--", "sh", "-c", "exit 0"])
+            .status()
+            .unwrap();
+        assert_eq!(
+            started.code(),
+            Some(3),
+            "{level}: a new run beneath the name is refused"
+        );
+        fs::remove_file(&pause).unwrap();
+        let output = vf.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{level}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(env.order_and_latch(level, &target).0, "{level}: logged");
+        if after.is_empty() {
+            wait_until("the run to end", || {
+                env.run_status().is_none().then_some(())
+            });
+        } else {
+            env.wait_for_state(after);
+            let reset = env.killhook(&["reset", &target, "--reason", "test"]);
+            assert!(
+                reset.status.success(),
+                "{}",
+                String::from_utf8_lossy(&reset.stderr)
+            );
+            env.wait_for_state("running");
+        }
+    }
+}
+
+#[test]
+fn an_order_to_a_live_contained_run_between_its_two_writes() {
+    an_order_to_a_live_run_between_its_two_writes("livec", &[]);
+}
+
+#[test]
+fn an_order_to_a_live_observed_run_between_its_two_writes() {
+    an_order_to_a_live_run_between_its_two_writes("liveo", &["--observed"]);
+}
+
+/// D-257, asked for by the owner: the pause switch, passed to a contained
+/// run with `--env`, reaches the supervisor and not the agent. The agent
+/// writes the names in its environment; `KH_LOG`, passed the same way, is
+/// there, and the switch is not.
+#[test]
+fn the_pause_switch_is_not_in_a_contained_agents_environment() {
+    let env = Env::new("switchenv");
+    let stderr = env.root.join("run.stderr");
+    let child = env
+        .run_command("switchenv", &["--env", PAUSE_SWITCH])
+        .env(PAUSE_SWITCH, env.root.join("never"))
+        .stderr(fs::File::create(&stderr).unwrap())
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "env | cut -d= -f1 > \"$KH_OUT\"; echo done >> \"$KH_LOG\"; sleep 300",
+        ])
+        .spawn()
+        .unwrap();
+    env.started.borrow_mut().push(child);
+    env.wait_for_log(1);
+    let names = fs::read_to_string(env.work().join("out")).unwrap();
+    let names: Vec<&str> = names.lines().collect();
+    assert!(names.contains(&"KH_LOG"), "the control: {names:?}");
+    assert!(!names.contains(&PAUSE_SWITCH), "{names:?}");
+    assert_eq!(env.run_status().unwrap()["containment"], "contained");
+    let warned = fs::read_to_string(&stderr).unwrap();
+    assert!(
+        warned.contains(&format!(
+            "warning: {PAUSE_SWITCH} is set, which is for tests only"
+        )),
+        "{warned}"
+    );
+}
+
+/// Owner's rule, 23 December 2026: every switch for tests warns when it is
+/// set (a release build ignores it, and says so). The start delay and the
+/// tracking switch, for a run that ends at once.
+#[test]
+fn every_switch_for_tests_warns_when_it_is_set() {
+    for (case, (switch, value, what)) in [
+        (
+            "KILLHOOK_TEST_START_DELAY_MS",
+            "1",
+            "the supervisor waits before it checks the latches at start",
+        ),
+        (
+            "KILLHOOK_TRACKING",
+            "observed",
+            "the supervisor tracks processes by watching the process table",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // A short name: the run's control socket is under it, and macOS
+        // allows a socket path of at most 103 bytes.
+        let env = Env::new(&format!("warns-{case}"));
+        let output = env
+            .run_command("warns", &["--observed", "--env", switch])
+            .env(switch, value)
+            .stderr(Stdio::piped())
+            .args(["--", "sh", "-c", "exit 0"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{switch}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "warning: {switch} is set, which is for tests only: {what}"
+            )),
+            "{switch}: {stderr}"
+        );
+    }
+}
+
+/// D-259: a hold a rule issues is latched carrying its order record, as
+/// written to the log.
+#[test]
+fn a_rule_holds_latch_carries_its_order_record() {
+    let env = Env::new("rulecarry");
+    let stub = Stub::start();
+    env.start(
+        "rulecarry",
+        &[
+            "--observed",
+            "--upstream",
+            &upstream(&stub),
+            "--loop-limit",
+            "4",
+        ],
+        "model_calls.sh",
+        &["50", "same"],
+    );
+    let run = env.wait_for_state("held");
+    let name = run["name"].as_str().unwrap();
+    let stem = name.trim_start_matches("anl://").replace('/', "+");
+    let latch: Value = serde_json::from_slice(
+        &fs::read(env.root.join(format!("state/latches/{stem}.json"))).unwrap(),
+    )
+    .unwrap();
+    let logged = env
+        .audit()
+        .into_iter()
+        .find(|r| r["type"] == "order" && r["id"] == latch["order"])
+        .expect("the order in the log");
+    assert_eq!(latch["record"], logged, "{latch}");
+    assert_eq!(logged["issued_by"]["type"], "rule");
+}
+
 /// S1: a breaker's report carries an `id` of its own, like an operator's.
 #[test]
 fn s1_a_breaker_report_carries_an_id_of_its_own() {
@@ -1626,4 +2021,399 @@ fn a_contained_agent_can_read_the_resolver_configuration() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(env.log(), ["readable"]);
+}
+
+// ---- D-263 and D-264: refused calls and applied orders on record ----
+
+/// A run whose agent writes its proxy's address and waits, so that the
+/// test makes the calls itself; observed, so that it runs anywhere. The
+/// proxy's address and the run's name.
+fn proxied(env: &Env, label: &str, options: &[&str]) -> (String, String) {
+    let mut all = vec!["--observed"];
+    all.extend_from_slice(options);
+    env.start(label, &all, "proxy_url.sh", &[]);
+    let out = env.work().join("out");
+    let text = wait_until("the agent's proxy address", || {
+        fs::read_to_string(&out)
+            .ok()
+            .filter(|t| t.lines().count() == 2)
+    });
+    let mut lines = text.lines();
+    let proxy = lines.next().unwrap().trim_end_matches('/').to_string();
+    (proxy, lines.next().unwrap().to_string())
+}
+
+/// A model call sent to the run's proxy on its Anthropic route, as the
+/// agent would send it; the status of the answer.
+fn model_call(proxy: &str, body: &str) -> u16 {
+    let host = proxy.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(host).unwrap();
+    write!(
+        stream,
+        "POST /anthropic/v1/messages HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\nx-api-key: sk-test-123\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    answer
+        .split(' ')
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or_else(|| panic!("no status in {answer:?}"))
+}
+
+/// The `call_refused` entries, in the order they were logged.
+fn refusals(env: &Env) -> Vec<Value> {
+    env.audit()
+        .into_iter()
+        .filter(|entry| entry["type"] == "call_refused")
+        .collect()
+}
+
+/// D-263: one refusal's entry, VioletFish's own, with D-261's time, and
+/// nothing from the request.
+fn assert_call_refused(entry: &Value, name: &str, reason: &str, order: &Value) {
+    assert_eq!(entry["reason"], reason, "{entry}");
+    assert_eq!(&entry["order"], order, "{entry}");
+    assert_eq!(entry["name"], name, "{entry}");
+    assert_eq!(entry["route"], "anthropic", "{entry}");
+    assert_eq!(entry["class"], Value::Null, "{entry}");
+    assert_eq!(entry["status"], 403, "{entry}");
+    assert!(entry["at"].is_string(), "{entry}");
+    assert!(entry["mono_ns"].is_u64(), "{entry}");
+    assert!(entry.get("call_id").is_none(), "{entry}");
+    for request in ["turn", "big-1", "sk-test-123", "messages"] {
+        assert!(!entry.to_string().contains(request), "{entry}");
+    }
+}
+
+/// D-263, accepted by the owner on 2026-12-23: the gate logs each call it
+/// refuses. The budget's refusal, then a call refused while the rule's
+/// hold is in force, naming that hold's order, then one refused under an
+/// operator's hold, naming its order.
+#[test]
+fn a_call_refused_for_the_budget_or_a_hold_is_logged_as_refused() {
+    let env = Env::new("refused");
+    let stub = Stub::start();
+    let (proxy, name) = proxied(
+        &env,
+        "refused",
+        &["--upstream", &upstream(&stub), "--budget", "1calls"],
+    );
+    let body = r#"{"model":"big-1","messages":"turn 1"}"#;
+    assert_eq!(model_call(&proxy, body), 200);
+    assert_eq!(model_call(&proxy, body), 403);
+    let refused = refusals(&env);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_call_refused(&refused[0], &name, "budget", &Value::Null);
+
+    env.wait_for_state("held");
+    let rule = env
+        .audit()
+        .into_iter()
+        .find(|r| r["type"] == "order" && r["issued_by"]["type"] == "rule")
+        .expect("the rule's hold");
+    assert_eq!(model_call(&proxy, body), 403);
+    let refused = refusals(&env);
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert_call_refused(&refused[1], &name, "held", &rule["id"]);
+
+    assert!(env
+        .killhook(&["reset", &name, "--reason", "look"])
+        .status
+        .success());
+    env.wait_for_state("running");
+    assert!(env
+        .killhook(&["hold", &name, "--reason", "operator"])
+        .status
+        .success());
+    let hold = env
+        .audit()
+        .into_iter()
+        .find(|r| r["type"] == "order" && r["issued_by"]["type"] != "rule")
+        .expect("the operator's hold");
+    assert_eq!(model_call(&proxy, body), 403);
+    let refused = refusals(&env);
+    assert_eq!(refused.len(), 3, "{refused:?}");
+    assert_call_refused(&refused[2], &name, "held", &hold["id"]);
+    assert_eq!(stub.seen().len(), 1, "only the first call left");
+}
+
+/// D-263: the loop breaker's refusal, and a dollar budget's refusal of a
+/// call it cannot price.
+#[test]
+fn a_call_refused_by_the_loop_breaker_or_for_no_price_is_logged_as_refused() {
+    let env = Env::new("refusedloop");
+    let stub = Stub::start();
+    let (proxy, name) = proxied(
+        &env,
+        "refusedloop",
+        &["--upstream", &upstream(&stub), "--loop-limit", "2"],
+    );
+    let body = r#"{"model":"big-1","messages":"again"}"#;
+    assert_eq!(model_call(&proxy, body), 200);
+    assert_eq!(model_call(&proxy, body), 403);
+    let refused = refusals(&env);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_call_refused(&refused[0], &name, "loop", &Value::Null);
+    env.wait_for_state("held");
+    assert!(env
+        .killhook(&["kill", &name, "--reason", "next"])
+        .status
+        .success());
+
+    let env = Env::new("refusedprice");
+    let prices = env.work().join("prices.json");
+    fs::write(&prices, r#"{"big-": {"input": 10, "output": 50}}"#).unwrap();
+    let (proxy, name) = proxied(
+        &env,
+        "refusedprice",
+        &[
+            "--upstream",
+            &upstream(&stub),
+            "--budget",
+            "1usd",
+            "--prices",
+            prices.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        model_call(&proxy, r#"{"model":"small-1","messages":"turn 1"}"#),
+        403
+    );
+    let refused = refusals(&env);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["reason"], "unpriced", "{}", refused[0]);
+    assert_eq!(refused[0]["name"], name.as_str());
+}
+
+/// The `order_applied` entries naming `order`.
+fn applied(env: &Env, order: &Value) -> Vec<(usize, Value)> {
+    env.audit()
+        .into_iter()
+        .enumerate()
+        .filter(|(_, entry)| entry["type"] == "order_applied" && &entry["order"] == order)
+        .collect()
+}
+
+/// D-264: one order applied by the run's supervisor, once, after the
+/// order and before its report, with D-261's time.
+fn assert_applied(env: &Env, name: &str, level: &str) -> Value {
+    let (at, order) = wait_until(&format!("the {level} order"), || {
+        env.audit()
+            .into_iter()
+            .enumerate()
+            .rev()
+            .find(|(_, r)| r["type"] == "order" && r["level"] == level)
+    });
+    let entries = wait_until(&format!("the {level} to be applied"), || {
+        Some(applied(env, &order["id"])).filter(|found| !found.is_empty())
+    });
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let (place, entry) = &entries[0];
+    assert_eq!(entry["name"], name, "{entry}");
+    assert_eq!(entry["level"], level, "{entry}");
+    assert!(entry["at"].is_string(), "{entry}");
+    assert!(entry["mono_ns"].is_u64(), "{entry}");
+    assert!(at < *place, "the order is logged before it is applied");
+    if let Some(report) = env
+        .audit()
+        .iter()
+        .position(|r| r["type"] == "report" && r["order"] == order["id"])
+    {
+        assert!(*place < report, "applied before its report");
+    }
+    order
+}
+
+/// D-264, accepted by the owner on 2026-12-23: the supervisor logs when it
+/// applies an order: a hold, a throttle, a halt and a kill from `vf`.
+#[test]
+fn each_order_a_run_applies_is_logged_as_applied() {
+    let env = Env::new("applied");
+    let stub = Stub::start();
+    let (_, name) = proxied(
+        &env,
+        "applied",
+        &["--upstream", &upstream(&stub), "--throttle-rate", "600"],
+    );
+    let order = |level: &str| {
+        let output = env.killhook(&[level, &name, "--reason", "applied"]);
+        assert!(
+            output.status.success(),
+            "{level}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    order("hold");
+    assert_applied(&env, &name, "hold");
+    assert!(env
+        .killhook(&["reset", &name, "--reason", "next"])
+        .status
+        .success());
+    env.wait_for_state("running");
+    order("throttle");
+    assert_applied(&env, &name, "throttle");
+    // `halt` waits for the halt to end, so it is left to run.
+    let halt = env
+        .vf()
+        .args([
+            "killhook",
+            "halt",
+            &name,
+            "--reason",
+            "applied",
+            "--deadline",
+            "30s",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    env.started.borrow_mut().push(halt);
+    assert_applied(&env, &name, "halt");
+    order("kill");
+    assert_applied(&env, &name, "kill");
+}
+
+/// D-264: a hold the run's own rule issues is logged as applied too.
+#[test]
+fn a_rules_hold_is_logged_as_applied() {
+    let env = Env::new("appliedrule");
+    let stub = Stub::start();
+    let (proxy, name) = proxied(
+        &env,
+        "appliedrule",
+        &["--upstream", &upstream(&stub), "--budget", "1calls"],
+    );
+    let body = r#"{"model":"big-1","messages":"turn 1"}"#;
+    assert_eq!(model_call(&proxy, body), 200);
+    assert_eq!(model_call(&proxy, body), 403);
+    env.wait_for_state("held");
+    let order = assert_applied(&env, &name, "hold");
+    assert_eq!(order["issued_by"]["type"], "rule");
+}
+
+const RELEASE_PAUSE: &str = "KILLHOOK_TEST_PAUSE_BEFORE_RELEASE";
+
+/// D-265, D-262: the gate's pause switch warns when it is set.
+#[test]
+fn the_release_pause_switch_warns_when_it_is_set() {
+    let env = Env::new("warnsrelease");
+    let output = env
+        .run_command("warns", &["--observed", "--env", RELEASE_PAUSE])
+        .env(RELEASE_PAUSE, env.root.join("never"))
+        .stderr(Stdio::piped())
+        .args(["--", "sh", "-c", "exit 0"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "killhookd: warning: {RELEASE_PAUSE} is set, which is for tests only"
+        )),
+        "{stderr}"
+    );
+}
+
+/// D-265: the gate's pause switch, passed to a contained run with `--env`,
+/// reaches the supervisor and not the agent.
+#[test]
+fn the_release_pause_switch_is_not_in_a_contained_agents_environment() {
+    let env = Env::new("releaseenv");
+    let child = env
+        .run_command("releaseenv", &["--env", RELEASE_PAUSE])
+        .env(RELEASE_PAUSE, env.root.join("never"))
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "env | cut -d= -f1 > \"$KH_OUT\"; echo done >> \"$KH_LOG\"; sleep 300",
+        ])
+        .spawn()
+        .unwrap();
+    env.started.borrow_mut().push(child);
+    env.wait_for_log(1);
+    let names = fs::read_to_string(env.work().join("out")).unwrap();
+    let names: Vec<&str> = names.lines().collect();
+    assert!(names.contains(&"KH_LOG"), "the control: {names:?}");
+    assert!(!names.contains(&RELEASE_PAUSE), "{names:?}");
+    assert_eq!(env.run_status().unwrap()["containment"], "contained");
+}
+
+// ---- D-266: individual refusals up to a cap, then summaries ----
+
+/// The `calls_refused` summaries, in the order they were logged.
+fn summaries(env: &Env) -> Vec<Value> {
+    env.audit()
+        .into_iter()
+        .filter(|entry| entry["type"] == "calls_refused")
+        .collect()
+}
+
+/// D-266, the owner's decision of 2026-12-24: a run's gate logs its first
+/// 1,000 refusals one by one, then sums the rest every 10 seconds, and once
+/// more at the run's end, before `run_ended`; the last summary's total is
+/// every refusal of the run.
+#[test]
+fn refusals_past_a_thousand_are_summed_every_ten_seconds_and_at_the_end() {
+    let env = Env::new("capped");
+    let stub = Stub::start();
+    let (proxy, name) = proxied(&env, "capped", &["--upstream", &upstream(&stub)]);
+    assert!(env
+        .killhook(&["hold", &name, "--reason", "cap"])
+        .status
+        .success());
+    env.wait_for_state("held");
+    let hold = env
+        .audit()
+        .into_iter()
+        .find(|r| r["type"] == "order")
+        .expect("the hold");
+    let body = r#"{"model":"big-1","messages":"turn 1"}"#;
+    for _ in 0..1_003 {
+        assert_eq!(model_call(&proxy, body), 403);
+    }
+    assert_eq!(refusals(&env).len(), 1_000);
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while summaries(&env).is_empty() {
+        assert!(Instant::now() < deadline, "no summary within 25 seconds");
+        sleep(Duration::from_millis(100));
+    }
+    let first = summaries(&env);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0]["name"], name.as_str(), "{}", first[0]);
+    assert_eq!(first[0]["count"], 3, "{}", first[0]);
+    assert_eq!(first[0]["reasons"], json!({"held": 3}));
+    assert_eq!(first[0]["orders"], json!([hold["id"]]));
+    assert_eq!(first[0]["total"], 1_003, "{}", first[0]);
+    assert!(first[0]["mono_ns"].is_u64(), "{}", first[0]);
+
+    for _ in 0..2 {
+        assert_eq!(model_call(&proxy, body), 403);
+    }
+    assert!(env
+        .killhook(&["kill", &name, "--reason", "cap"])
+        .status
+        .success());
+    let log = wait_until("the run to end", || {
+        let log = env.audit();
+        log.iter().any(|r| r["type"] == "run_ended").then_some(log)
+    });
+    let ended = log.iter().position(|r| r["type"] == "run_ended").unwrap();
+    let last = log
+        .iter()
+        .rposition(|r| r["type"] == "calls_refused")
+        .unwrap();
+    assert!(last < ended, "the last summary is logged before run_ended");
+    let all = summaries(&env);
+    let counted: u64 = all.iter().map(|s| s["count"].as_u64().unwrap()).sum();
+    assert_eq!(counted, 5, "{all:?}");
+    assert_eq!(log[last]["total"], 1_005, "{}", log[last]);
+    assert_eq!(refusals(&env).len(), 1_000);
+    assert_eq!(stub.seen().len(), 0, "no call left");
 }

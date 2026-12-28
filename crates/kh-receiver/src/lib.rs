@@ -7,7 +7,9 @@
 //! decisions D-72 to D-74, D-83 and D-84.
 
 pub mod b64;
+pub mod check;
 pub mod config;
+pub mod ephemeral;
 pub mod http;
 pub mod receiver;
 pub mod time;

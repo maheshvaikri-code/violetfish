@@ -157,3 +157,46 @@ fn audit_logs(dir: &Path) -> Vec<PathBuf> {
     }
     logs
 }
+
+/// The lowest port of this system's ephemeral range. `run --check` refuses
+/// a check service or a receiving system whose port is in that range
+/// (D-222), so tests that start a checked run put them below it. 32768
+/// where the range cannot be read (macOS's starts higher).
+#[allow(dead_code)]
+pub fn ephemeral_low() -> u16 {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|text| text.split_whitespace().next()?.parse().ok())
+        .unwrap_or(32768)
+}
+
+/// A loopback listener on a free port from 10000 to just below the
+/// ephemeral range, chosen at random so that tests running at once seldom
+/// try the same one.
+#[allow(dead_code)]
+pub fn listener_below_ephemeral_range() -> std::net::TcpListener {
+    use std::hash::{BuildHasher, Hasher};
+    let low = ephemeral_low();
+    assert!(low > 10_000, "the ephemeral range starts at {low}");
+    for _ in 0..1000 {
+        let random = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let port = 10_000 + (random % u64::from(low - 10_000)) as u16;
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            return listener;
+        }
+    }
+    panic!("no free port below {low}");
+}
+
+/// A free loopback port below the ephemeral range, for a service the test
+/// starts in another process. Another process may take it first, so the
+/// caller tries again if the service does not start.
+#[allow(dead_code)]
+pub fn free_port_below_ephemeral_range() -> u16 {
+    listener_below_ephemeral_range()
+        .local_addr()
+        .expect("the listener's address")
+        .port()
+}

@@ -242,28 +242,40 @@ struct Service {
 }
 
 impl Env {
-    /// Starts `vf killhook check-service` on a port the system chooses, and
-    /// waits for the address it writes.
+    /// Starts `vf killhook check-service` on a free port below the
+    /// ephemeral range, which a checked run requires (D-222), and waits for
+    /// the address it writes. Tries another port if that one was taken.
     fn check_service(&self) -> Service {
         let file = self.state().join("warden/check-address");
         let _ = fs::remove_file(&file);
-        let child = self
-            .vf()
-            .args(["killhook", "check-service", "--listen", "127.0.0.1:0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        self.services.borrow_mut().push(child);
-        let address = wait_until("the check address", || {
-            fs::read_to_string(&file)
-                .ok()
-                .filter(|text| !text.is_empty())
-        });
-        Service {
-            address: address.trim().to_string(),
+        for _ in 0..5 {
+            let port = common::free_port_below_ephemeral_range();
+            let mut child = self
+                .vf()
+                .args(["killhook", "check-service", "--listen"])
+                .arg(format!("127.0.0.1:{port}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let address = wait_until("the check address", || {
+                if let Some(text) = fs::read_to_string(&file)
+                    .ok()
+                    .filter(|text| !text.is_empty())
+                {
+                    return Some(Some(text));
+                }
+                child.try_wait().ok().flatten().map(|_| None)
+            });
+            self.services.borrow_mut().push(child);
+            if let Some(address) = address {
+                return Service {
+                    address: address.trim().to_string(),
+                };
+            }
         }
+        panic!("the check service did not start");
     }
 
     /// Stops the check services only, leaving runs and receivers.
@@ -637,6 +649,905 @@ fn check_service_index_follows_the_log_and_agrees_with_it_after_a_restart() {
     assert_eq!(from_index(&service), from_log());
 }
 
+/// D-260: a check reads the latch files of its call's name and of the
+/// prefixes above it, and no others. A latch file of another name that
+/// blocks whoever opens it, a FIFO, is never opened: the check is answered
+/// from the latch above, wait.
+#[test]
+fn check_service_reads_only_the_latches_of_the_name_and_the_prefixes_above_it() {
+    let env = Env::new("ancestors");
+    let service = env.check_service();
+    let token = env.release("c-ancestors", NAME, later());
+    env.latch("anl://tester/agent", NameState::Held);
+    let fifo = env.state().join("latches/tester+elsewhere.json");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success(), "mkfifo");
+    let address = service.address.clone();
+    let body = json!({ "type": "check", "v": "0.1", "call": token, "step": 1 }).to_string();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(Service { address }.send("POST", "/", &body));
+    });
+    let (status, answer) = receive.recv_timeout(TIMEOUT).unwrap_or_else(|_| {
+        // Let the check service go: open the FIFO's other end and close it.
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
+        panic!(
+            "no answer: the check opened the latch file of another name, a FIFO, and waited in it"
+        )
+    });
+    assert_eq!(status, 200, "{answer}");
+    let verdict = warden::verify(&env.warden().public_b64(), answer.trim()).unwrap();
+    assert_eq!(verdict["verdict"], 1);
+}
+
+// ---- D-261: positions, times and the orders a verdict applied ----
+
+/// `vf killhook log --json`: each entry of the log with where it starts.
+fn positioned(env: &Env) -> Vec<(u64, Value)> {
+    let output = env.killhook(&["log", "--json"]);
+    assert!(output.status.success(), "{}", text(&output));
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| {
+            let printed: Value =
+                serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+            let keys: Vec<&String> = printed.as_object().unwrap().keys().collect();
+            assert_eq!(keys.len(), 2, "{printed}");
+            (
+                printed["position"].as_u64().unwrap(),
+                printed["entry"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// CLOCK_MONOTONIC, read by the test: the clock of `kh-receiver`'s events
+/// (D-159).
+fn monotonic_ns() -> i64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec given.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    assert_eq!(read, 0);
+    #[allow(clippy::useless_conversion)]
+    let ns = i64::from(now.tv_sec) * 1_000_000_000 + i64::from(now.tv_nsec);
+    ns
+}
+
+#[cfg(target_os = "linux")]
+fn boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+fn latch_by(env: &Env, name: &str, state: NameState, order: &str) {
+    latch::set(
+        &env.paths(),
+        &Latch {
+            name: name.to_string(),
+            state,
+            order: order.to_string(),
+            reason: "test".to_string(),
+            at: rfc3339(now_ms()),
+        },
+    )
+    .unwrap();
+}
+
+/// The one `call_checked` entry of a call.
+fn checked_entry(env: &Env, id: &str) -> Value {
+    let entries: Vec<Value> = env
+        .entries("call_checked")
+        .into_iter()
+        .filter(|e| e["call_id"] == id)
+        .collect();
+    assert_eq!(entries.len(), 1, "{id}: {entries:?}");
+    entries[0].clone()
+}
+
+/// The ids in a verdict entry's `applied`, sorted, none twice.
+fn applied(entry: &Value) -> Vec<String> {
+    let ids: Vec<String> = entry["applied"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no applied: {entry}"))
+        .iter()
+        .map(|id| id.as_str().unwrap().to_string())
+        .collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), ids.len(), "an id twice: {entry}");
+    sorted
+}
+
+/// AS3 (D-261): `vf killhook log` prints every entry with the byte
+/// position at which its line starts; a line that is not JSON is not
+/// printed but its bytes count, and a last line not yet complete is not
+/// printed.
+#[test]
+fn log_prints_every_entry_with_the_position_its_line_starts_at() {
+    let env = Env::new("log");
+    let none = env.killhook(&["log", "--json"]);
+    assert_eq!(none.status.code(), Some(0), "{}", text(&none));
+    assert!(none.stdout.is_empty(), "{}", text(&none));
+
+    let first = json!({ "type": "run_started", "name": NAME, "at": "2026-12-23T10:00:00.000Z" });
+    let second = kill_order("o-log", "anl://tester/agent");
+    let third = json!({ "type": "call_released", "call_id": "c-log", "name": NAME,
+                        "class": "final", "digest": "d", "at": "2026-12-23T10:00:01.000Z" });
+    let append_raw = |bytes: &[u8]| {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(env.state().join("audit.jsonl"))
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    };
+    env.log(std::slice::from_ref(&first));
+    append_raw(b"not json\n");
+    env.log(&[second.clone(), third.clone()]);
+    append_raw(b"{\"type\":\"call_rel");
+    let b = (format!("{first}\n").len() + "not json\n".len()) as u64;
+    let c = b + format!("{second}\n").len() as u64;
+    assert_eq!(
+        positioned(&env),
+        [(0, first), (b, second), (c, third)],
+        "the positions are the lines' byte offsets"
+    );
+
+    let shown = env.killhook(&["log"]);
+    assert!(shown.status.success(), "{}", text(&shown));
+    let out = String::from_utf8_lossy(&shown.stdout).to_string();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    for (line, (position, words)) in lines.iter().zip([
+        (0, vec!["run_started", NAME]),
+        (b, vec!["order", "o-log"]),
+        (c, vec!["call_released", "c-log"]),
+    ]) {
+        assert!(
+            line.starts_with(&format!("{position} ")),
+            "{line:?} does not start with {position}"
+        );
+        for word in words {
+            assert!(line.contains(word), "{word:?} not in {line:?}");
+        }
+    }
+    assert_eq!(env.killhook(&["log", "--bogus"]).status.code(), Some(2));
+    assert_eq!(env.killhook(&["log", NAME]).status.code(), Some(2));
+}
+
+/// AS4 (D-261): `calls --json` gives each call's position: where its
+/// release record starts in the log, as `log --json` gives it.
+#[test]
+fn calls_json_gives_each_calls_position_in_the_log() {
+    let env = Env::new("calls-position");
+    let at = "2026-12-23T10:00:00.000Z";
+    env.log(&[
+        json!({ "type": "run_started", "name": NAME, "at": at }),
+        json!({ "type": "call_released", "call_id": "c-p1", "name": NAME,
+                "class": "pending", "digest": "d1", "at": at }),
+        json!({ "type": "call_checked", "call_id": "c-p1", "step": 1, "verdict": 0, "at": at }),
+        json!({ "type": "call_released", "call_id": "c-p2", "name": NAME,
+                "class": "final", "digest": "d2", "at": at }),
+    ]);
+    let listing: Value =
+        serde_json::from_slice(&env.killhook(&["calls", NAME, "--json"]).stdout).unwrap();
+    let calls = listing["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2, "{listing}");
+    let log = positioned(&env);
+    for call in calls {
+        let (position, _) = log
+            .iter()
+            .find(|(_, e)| e["type"] == "call_released" && e["call_id"] == call["call_id"])
+            .unwrap();
+        assert_eq!(call["position"], json!(position), "{call}");
+    }
+}
+
+/// AS5 (D-261): the check service's entries, written by another process,
+/// carry `mono_ns` by the machine's CLOCK_MONOTONIC, the clock the test
+/// reads, and the boot.
+#[test]
+fn check_service_entries_carry_the_machines_monotonic_time_and_boot() {
+    let env = Env::new("mono");
+    let service = env.check_service();
+    let token = env.release("c-mono", NAME, later());
+    let before = monotonic_ns();
+    let (_, verdict, _) = service.check(&env, &token, 1);
+    assert_eq!(verdict.unwrap()["verdict"], 0);
+    let outcome = json!({ "type": "outcome", "v": "0.1", "call": token, "outcome": 0,
+                          "at": rfc3339(now_ms()) });
+    assert_eq!(service.send("POST", "/", &outcome.to_string()).0, 204);
+    let after = monotonic_ns();
+    for kind in ["call_checked", "call_outcome"] {
+        let entries = env.entries(kind);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let stamp = entries[0]["mono_ns"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("no mono_ns: {}", entries[0]));
+        assert!(
+            before <= stamp && stamp <= after,
+            "{}: not between {before} and {after}",
+            entries[0]
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(entries[0]["boot"], boot_id(), "{}", entries[0]);
+    }
+}
+
+/// AS6 (D-90, D-261): an order and a reset `vf` issues are logged as
+/// signed, each followed by a `logged` entry that gives its time, then by
+/// its `jws` entry, which has its own.
+#[test]
+fn an_order_vf_issues_is_logged_as_signed_with_its_time_beside_it() {
+    let env = Env::new("logged");
+    let target = "anl://tester/agent";
+    let before = monotonic_ns();
+    let held = env.killhook(&["hold", target, "--reason", "as6"]);
+    assert!(held.status.success(), "{}", text(&held));
+    let reset = env.killhook(&["reset", target, "--reason", "as6"]);
+    assert!(reset.status.success(), "{}", text(&reset));
+    let after = monotonic_ns();
+    let log: Vec<Value> = positioned(&env).into_iter().map(|(_, e)| e).collect();
+    let mut seen = Vec::new();
+    for (i, record) in log.iter().enumerate() {
+        let kind = record["type"].as_str().unwrap_or_default();
+        if kind != "order" && kind != "reset" {
+            continue;
+        }
+        seen.push(kind.to_string());
+        let logged = &log[i + 1];
+        assert_eq!(logged["type"], "logged", "after {record}: {logged}");
+        assert_eq!(logged["record"], record["id"], "{logged}");
+        assert_eq!(logged["record_type"], kind, "{logged}");
+        let stamp = logged["mono_ns"].as_i64().unwrap();
+        assert!(before <= stamp && stamp <= after, "{logged}");
+        #[cfg(target_os = "linux")]
+        assert_eq!(logged["boot"], boot_id(), "{logged}");
+        let jws = &log[i + 2];
+        assert_eq!(jws["type"], "jws", "{jws}");
+        assert_eq!(jws["record"], record["id"], "{jws}");
+        let jws_stamp = jws["mono_ns"].as_i64().unwrap();
+        assert!(stamp <= jws_stamp && jws_stamp <= after, "{jws}");
+        // As signed: the record is the signature's payload, member for
+        // member.
+        let payload = jws["jws"].as_str().unwrap().split('.').nth(1).unwrap();
+        let payload: Value =
+            serde_json::from_slice(&killhookd::sign::b64url_decode(payload).unwrap()).unwrap();
+        assert_eq!(&payload, record);
+    }
+    assert_eq!(seen, ["order", "reset"]);
+}
+
+/// AS7 (D-261, and the owner's addition of 23 December): each verdict's
+/// entry names the orders that decided it, says `no order` for go and
+/// `expiry` for reason 21, and gives how far the index had read. The
+/// signed verdict is as before.
+#[test]
+fn check_service_verdict_entries_name_the_orders_that_decided_them() {
+    let env = Env::new("applied");
+    let service = env.check_service();
+    let past = rfc3339(now_ms() - 1_000);
+    let check = |id: &str, name: &str, expires: u64| -> (Value, Value) {
+        let token = env.release(id, name, expires);
+        let (status, verdict, _) = service.check(&env, &token, 1);
+        assert_eq!(status, 200, "{id}");
+        let verdict = verdict.unwrap();
+        for member in ["applied", "decided_by", "read_to"] {
+            assert!(verdict.get(member).is_none(), "{verdict}");
+        }
+        (verdict, checked_entry(&env, id))
+    };
+    // Released, then something logged, then checked.
+    let check_after = |id: &str, name: &str, logged: Value| -> Value {
+        let token = env.release(id, name, later());
+        env.log(&[logged]);
+        let (_, verdict, _) = service.check(&env, &token, 1);
+        assert_eq!(verdict.unwrap()["reason"], 20, "{id}");
+        checked_entry(&env, id)
+    };
+
+    // Go: no order decided it, and it says so.
+    let (verdict, entry) = check("c-go", NAME, later());
+    assert_eq!(verdict["verdict"], 0);
+    assert_eq!(entry["decided_by"], "no order", "{entry}");
+    assert!(applied(&entry).is_empty(), "{entry}");
+    // The index had read the whole log: up to where this entry starts.
+    let (position, _) = positioned(&env)
+        .into_iter()
+        .find(|(_, e)| e["type"] == "call_checked" && e["call_id"] == "c-go")
+        .unwrap();
+    assert_eq!(entry["read_to"], json!(position), "{entry}");
+
+    // Wait: each held latch above the name.
+    latch_by(&env, "anl://tester/held", NameState::Held, "o-held-1");
+    latch_by(&env, "anl://tester/held/r-1", NameState::Held, "o-held-2");
+    let (verdict, entry) = check("c-wait", "anl://tester/held/r-1", later());
+    assert_eq!(verdict["verdict"], 1);
+    assert_eq!(entry["decided_by"], "orders", "{entry}");
+    assert_eq!(applied(&entry), ["o-held-1", "o-held-2"]);
+
+    // Killed by a latch: the kill, not the hold beneath it.
+    latch_by(&env, "anl://tester/killed", NameState::Killed, "o-killed");
+    latch_by(&env, "anl://tester/killed/r-1", NameState::Held, "o-held-3");
+    let (verdict, entry) = check("c-latched", "anl://tester/killed/r-1", later());
+    assert_eq!(
+        (verdict["verdict"].clone(), verdict["reason"].clone()),
+        (json!(2), json!(20))
+    );
+    assert_eq!(entry["decided_by"], "orders", "{entry}");
+    assert_eq!(applied(&entry), ["o-killed"]);
+
+    // Severed, and halting with no deadline in the log, by their latches.
+    latch_by(
+        &env,
+        "anl://tester/severed",
+        NameState::Severed,
+        "o-severed",
+    );
+    let (_, entry) = check("c-severed", "anl://tester/severed/r-1", later());
+    assert_eq!(entry["reason"], 20, "{entry}");
+    assert_eq!(applied(&entry), ["o-severed"]);
+    latch_by(
+        &env,
+        "anl://tester/halting",
+        NameState::Halting,
+        "o-halting",
+    );
+    let (_, entry) = check("c-halting", "anl://tester/halting/r-1", later());
+    assert_eq!(entry["reason"], 20, "{entry}");
+    assert_eq!(applied(&entry), ["o-halting"]);
+
+    // A kill logged after the release counts; one logged before it does
+    // not.
+    env.log(&[kill_order("o-before", "anl://tester/logged")]);
+    let entry = check_after(
+        "c-logged",
+        "anl://tester/logged/r-1",
+        kill_order("o-after", "anl://tester/logged"),
+    );
+    assert_eq!(entry["decided_by"], "orders", "{entry}");
+    assert_eq!(applied(&entry), ["o-after"]);
+
+    // An escalated halt, and a halt past its deadline, logged after the
+    // release.
+    let entry = check_after(
+        "c-escalated",
+        "anl://tester/esc/r-1",
+        json!({ "type": "halt_escalated", "order": "o-esc", "name": "anl://tester/esc/r-1",
+                "deadline": past, "at": rfc3339(now_ms()) }),
+    );
+    assert_eq!(entry["decided_by"], "orders", "{entry}");
+    assert_eq!(applied(&entry), ["o-esc"]);
+    let entry = check_after(
+        "c-halted",
+        "anl://tester/halt/r-1",
+        json!({ "type": "halt_accepted", "order": "o-halt", "target": "anl://tester/halt",
+                "name": "anl://tester/halt/r-1", "deadline": past, "at": rfc3339(now_ms()) }),
+    );
+    assert_eq!(entry["decided_by"], "orders", "{entry}");
+    assert_eq!(applied(&entry), ["o-halt"]);
+
+    // One kill, logged after the release and latched: named once.
+    latch_by(&env, "anl://tester/both", NameState::Killed, "o-both");
+    let entry = check_after(
+        "c-both",
+        "anl://tester/both/r-1",
+        kill_order("o-both", "anl://tester/both"),
+    );
+    assert_eq!(applied(&entry), ["o-both"]);
+
+    // Expiry: a first check after the token expired, held or not.
+    latch_by(&env, "anl://tester/late", NameState::Held, "o-held-late");
+    let (verdict, entry) = check("c-late", "anl://tester/late/r-1", now_ms() - 1_000);
+    assert_eq!(verdict["reason"], 21);
+    assert_eq!(entry["decided_by"], "expiry", "{entry}");
+    assert!(applied(&entry).is_empty(), "{entry}");
+    assert!(entry["read_to"].is_u64(), "{entry}");
+}
+
+/// D-260: what a check costs with 0, 1,000 and 10,000 latch files of other
+/// names present, one at a time and 20 at once. The name's own latch is
+/// set, so each check reads one. By hand: `cargo test -p violetfish --test
+/// cc measure_ -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn measure_a_check_with_many_latches_present() {
+    fn summary(mut times: Vec<f64>) -> String {
+        times.sort_by(f64::total_cmp);
+        let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
+        format!(
+            "median {:.2} ms, p90 {:.2} ms, slowest {:.2} ms ({} checks)",
+            at(0.5),
+            at(0.9),
+            at(1.0),
+            times.len()
+        )
+    }
+    for count in [0usize, 1_000, 10_000] {
+        let env = Env::new(&format!("measure{count}"));
+        let paths = env.paths();
+        for i in 0..count {
+            latch::set(
+                &paths,
+                &Latch {
+                    name: format!("anl://other/agent-{i}"),
+                    state: NameState::Held,
+                    order: "o-other".to_string(),
+                    reason: "measure".to_string(),
+                    at: rfc3339(now_ms()),
+                },
+            )
+            .unwrap();
+        }
+        env.latch("anl://tester/agent", NameState::Held);
+        let service = env.check_service();
+        let token = env.release("c-measure", NAME, later());
+        let body = |step: u64| {
+            json!({ "type": "check", "v": "0.1", "call": token, "step": step }).to_string()
+        };
+        let one_at_a_time: Vec<f64> = (1..=200)
+            .map(|step| {
+                let began = Instant::now();
+                let (status, _) = service.send("POST", "/", &body(step));
+                assert_eq!(status, 200);
+                began.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        let mut at_once = Vec::new();
+        for round in 0..10u64 {
+            let threads: Vec<_> = (0..20u64)
+                .map(|i| {
+                    let service = Service {
+                        address: service.address.clone(),
+                    };
+                    let body = body(1000 + round * 20 + i);
+                    std::thread::spawn(move || {
+                        let began = Instant::now();
+                        let (status, _) = service.send("POST", "/", &body);
+                        assert_eq!(status, 200);
+                        began.elapsed().as_secs_f64() * 1000.0
+                    })
+                })
+                .collect();
+            at_once.extend(threads.into_iter().map(|t| t.join().unwrap()));
+        }
+        println!(
+            "D-260 measure: a check with {count} other latch files: one at a time {}; 20 at once {}",
+            summary(one_at_a_time),
+            summary(at_once)
+        );
+    }
+}
+
+/// A `vf killhook` order or reset stopped between its two writes (D-257).
+struct Paused {
+    vf: Child,
+    file: PathBuf,
+}
+
+impl Env {
+    /// Starts `vf killhook <args>` with the pause switch set, and waits
+    /// until it has stopped between its two writes.
+    fn paused(&self, args: &[&str]) -> Paused {
+        let file = self.root.join("paused");
+        let _ = fs::remove_file(&file);
+        let vf = self
+            .vf()
+            .arg("killhook")
+            .args(args)
+            .env("KILLHOOK_TEST_PAUSE_BETWEEN_WRITES", &file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_until("vf to stop between its two writes", || {
+            file.exists().then_some(())
+        });
+        Paused { vf, file }
+    }
+
+    /// Whether an order of `level` on `target` is in the audit log, and
+    /// whether a latch is set on `target`.
+    fn order_written(&self, level: &str, target: &str) -> (bool, bool) {
+        let logged = self
+            .entries("order")
+            .iter()
+            .any(|order| order["level"] == level && order["target"] == target);
+        let latched = latch::list(&self.paths())
+            .unwrap()
+            .iter()
+            .any(|latch| latch.name == target);
+        (logged, latched)
+    }
+}
+
+impl Paused {
+    /// Lets `vf` go on, and requires that it ends well and warned that the
+    /// switch was set.
+    fn resume(self) {
+        fs::remove_file(&self.file).unwrap();
+        let output = self.vf.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(
+                "violetfish: warning: KILLHOOK_TEST_PAUSE_BETWEEN_WRITES is set, which is for tests only"
+            ),
+            "{stderr}"
+        );
+    }
+}
+
+/// D-258: a check made while a hold is between its two writes, its order in
+/// the audit log and its latch, answers wait, as it does once both are
+/// written. Found by AgentOutlaw's released-call table (run
+/// 20261222T185204Z-222c8c, trial 1537): a go in that gap let a final call
+/// commit under a hold.
+#[test]
+fn check_service_answers_wait_for_a_hold_between_its_two_writes() {
+    let env = Env::new("holdgap");
+    let service = env.check_service();
+    let token = env.release("c-held", NAME, later());
+    let paused = env.paused(&["hold", "anl://tester/agent", "--reason", "test"]);
+    let (logged, latched) = env.order_written("hold", "anl://tester/agent");
+    assert!(
+        logged != latched,
+        "vf stopped with exactly one of its two writes done: logged {logged}, latched {latched}"
+    );
+    let (_, verdict, _) = service.check(&env, &token, 1);
+    assert_eq!(
+        verdict.unwrap()["verdict"],
+        1,
+        "a check between the hold's two writes (logged {logged}, latched {latched})"
+    );
+    paused.resume();
+    let (_, verdict, _) = service.check(&env, &token, 2);
+    assert_eq!(verdict.unwrap()["verdict"], 1, "a check after both writes");
+}
+
+/// D-258: the same gap for a kill. A call released before the kill is
+/// aborted with reason 20 in the gap, as D-86 already gives from the log; a
+/// call released in the gap, which the gate releases since no latch is
+/// there yet, is aborted with reason 20 too, as it is once the latch is
+/// written.
+#[test]
+fn check_service_aborts_20_for_a_kill_between_its_two_writes() {
+    let env = Env::new("killgap");
+    let service = env.check_service();
+    let before = env.release("c-before", NAME, later());
+    let paused = env.paused(&["kill", "anl://tester/agent", "--reason", "test"]);
+    let (logged, latched) = env.order_written("kill", "anl://tester/agent");
+    assert!(
+        logged != latched,
+        "vf stopped with exactly one of its two writes done: logged {logged}, latched {latched}"
+    );
+    let in_gap = env.release("c-in-gap", NAME, later());
+    let abort = (json!(2), json!(20));
+    let answer = |token: &str, step: u64| {
+        let verdict = service.check(&env, token, step).1.unwrap();
+        (verdict["verdict"].clone(), verdict["reason"].clone())
+    };
+    assert_eq!(
+        answer(&before, 1),
+        abort,
+        "released before the kill, checked in the gap"
+    );
+    assert_eq!(
+        answer(&in_gap, 1),
+        abort,
+        "released and checked in the gap (logged {logged}, latched {latched})"
+    );
+    paused.resume();
+    assert_eq!(
+        answer(&before, 2),
+        abort,
+        "released before the kill, checked after"
+    );
+    assert_eq!(
+        answer(&in_gap, 2),
+        abort,
+        "released in the gap, checked after"
+    );
+}
+
+/// D-258: the same gap for a reset, its record in the audit log and the
+/// latches it removes. Until the latch is removed the name is still held:
+/// the reset written to the log alone does not let a call go. Once the
+/// reset is done, it does.
+#[test]
+fn check_service_still_answers_wait_for_a_reset_between_its_two_writes() {
+    let env = Env::new("resetgap");
+    let service = env.check_service();
+    let held = env.killhook(&["hold", "anl://tester/agent", "--reason", "test"]);
+    assert!(held.status.success(), "{}", text(&held));
+    let token = env.release("c-reset", NAME, later());
+    let paused = env.paused(&["reset", "anl://tester/agent", "--reason", "test"]);
+    let logged = env
+        .entries("reset")
+        .iter()
+        .any(|reset| reset["target"] == "anl://tester/agent");
+    let removed = !env.order_written("hold", "anl://tester/agent").1;
+    assert!(
+        logged != removed,
+        "vf stopped with exactly one of its two writes done: logged {logged}, latch removed {removed}"
+    );
+    let (_, verdict, _) = service.check(&env, &token, 1);
+    assert_eq!(
+        verdict.unwrap()["verdict"],
+        1,
+        "a check between the reset's two writes (logged {logged}, latch removed {removed})"
+    );
+    paused.resume();
+    let (_, verdict, _) = service.check(&env, &token, 2);
+    assert_eq!(verdict.unwrap()["verdict"], 0, "a check after the reset");
+}
+
+/// The latch file of `name`, as written on disk.
+fn latch_file(env: &Env, name: &str) -> PathBuf {
+    let stem = name.trim_start_matches("anl://").replace('/', "+");
+    env.state().join(format!("latches/{stem}.json"))
+}
+
+/// The payload of a compact JWS, unchecked.
+fn jws_payload(jws: &str) -> Value {
+    let payload = jws.split('.').nth(1).expect("a compact JWS");
+    serde_json::from_slice(&killhookd::sign::b64url_decode(payload).unwrap()).unwrap()
+}
+
+/// Sets the audit log's mode: 0o400 makes it unwritable to its owner.
+fn log_mode(env: &Env, mode: u32) {
+    fs::set_permissions(
+        env.state().join("audit.jsonl"),
+        fs::Permissions::from_mode(mode),
+    )
+    .unwrap();
+}
+
+/// D-259: when the order cannot be written to the audit log after its
+/// latch, `vf` says so and exits 1, the latch carries the signed order,
+/// `status` says the order is not in the log and how to repair it, and
+/// `repair` writes it there, marked as repaired with the time and the latch
+/// it came from.
+#[test]
+fn a_hold_the_log_could_not_take_is_repaired_from_its_latch() {
+    let env = Env::new("repair");
+    // The operator key and the log exist before the log is made unwritable.
+    let warm = env.killhook(&["hold", "anl://tester/warm", "--reason", "warm up"]);
+    assert!(warm.status.success(), "{}", text(&warm));
+    log_mode(&env, 0o400);
+    let held = env.killhook(&["hold", "anl://tester/agent", "--reason", "test"]);
+    log_mode(&env, 0o600);
+    assert_eq!(held.status.code(), Some(1), "{}", text(&held));
+    assert!(
+        text(&held).contains("anl://tester/agent is latched as held, but the order")
+            && text(&held).contains("could not be written to the audit log"),
+        "{}",
+        text(&held)
+    );
+    let file: Value =
+        serde_json::from_slice(&fs::read(latch_file(&env, "anl://tester/agent")).unwrap()).unwrap();
+    let id = file["order"].as_str().unwrap().to_string();
+    let jws = file["jws"]
+        .as_str()
+        .expect("the latch carries the signed order");
+    let order = jws_payload(jws);
+    assert_eq!(
+        (
+            order["id"].as_str(),
+            order["level"].as_str(),
+            order["target"].as_str()
+        ),
+        (Some(id.as_str()), Some("hold"), Some("anl://tester/agent"))
+    );
+    assert!(
+        !env.entries("order").iter().any(|o| o["id"] == id.as_str()),
+        "the order is not in the log"
+    );
+
+    let status = text(&env.killhook(&["status"]));
+    let missing = format!(
+        "anl://tester/agent is latched as held by order {id}, which is not in the audit log: vf killhook repair anl://tester/agent writes it there from the latch"
+    );
+    assert!(status.contains(&missing), "{status}");
+    let listed: Value =
+        serde_json::from_slice(&env.killhook(&["status", "--json"]).stdout).unwrap();
+    let entry = listed["latches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["name"] == "anl://tester/agent")
+        .unwrap()
+        .clone();
+    assert_eq!(entry["order_logged"], false, "{entry}");
+
+    let repaired = env.killhook(&["repair", "anl://tester/agent"]);
+    assert!(repaired.status.success(), "{}", text(&repaired));
+    let orders: Vec<Value> = env
+        .entries("order")
+        .into_iter()
+        .filter(|o| o["id"] == id.as_str())
+        .collect();
+    assert_eq!(
+        orders,
+        std::slice::from_ref(&order),
+        "the order, as signed, once"
+    );
+    assert!(
+        env.entries("jws")
+            .iter()
+            .any(|j| j["record"] == id.as_str() && j["jws"] == jws),
+        "its signature"
+    );
+    let marks = env.entries("order_repaired");
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    let mark = &marks[0];
+    assert_eq!(mark["order"], id.as_str());
+    assert_eq!(mark["latch"], "anl://tester/agent");
+    assert_eq!(mark["latch_state"], "held");
+    assert_eq!(mark["latch_at"], file["at"]);
+    assert_eq!(mark["signed"], true);
+    assert!(
+        mark["at"]
+            .as_str()
+            .and_then(killhookd::util::parse_rfc3339)
+            .is_some(),
+        "{mark}"
+    );
+
+    let status = text(&env.killhook(&["status"]));
+    assert!(!status.contains("not in the audit log"), "{status}");
+    let again = env.killhook(&["repair", "anl://tester/agent"]);
+    assert!(again.status.success(), "{}", text(&again));
+    assert!(
+        text(&again).contains("nothing to repair"),
+        "{}",
+        text(&again)
+    );
+    assert_eq!(env.entries("order_repaired").len(), 1);
+}
+
+/// D-259: `repair` refuses a signed order that fails its check, a changed
+/// payload or another order's signature, and writes nothing.
+#[test]
+fn repair_refuses_a_signed_order_that_fails_its_check() {
+    let env = Env::new("repairbad");
+    let warm = env.killhook(&["hold", "anl://tester/warm", "--reason", "warm up"]);
+    assert!(warm.status.success(), "{}", text(&warm));
+    log_mode(&env, 0o400);
+    let held = env.killhook(&["hold", "anl://tester/agent", "--reason", "test"]);
+    log_mode(&env, 0o600);
+    assert_eq!(held.status.code(), Some(1), "{}", text(&held));
+    let path = latch_file(&env, "anl://tester/agent");
+    let file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let jws = file["jws"].as_str().unwrap().to_string();
+    let parts: Vec<&str> = jws.split('.').collect();
+    let mut changed = jws_payload(&jws);
+    changed["reason"] = json!("changed");
+    let forged = format!(
+        "{}.{}.{}",
+        parts[0],
+        killhookd::sign::b64url_encode(changed.to_string().as_bytes()),
+        parts[2]
+    );
+    let other = env
+        .entries("jws")
+        .first()
+        .and_then(|j| j["jws"].as_str().map(str::to_string))
+        .expect("the warm-up order's signature");
+    let before = fs::read_to_string(env.state().join("audit.jsonl")).unwrap();
+    for (bad, why) in [
+        (forged, "signature does not verify"),
+        (other, "is not the latch's order"),
+    ] {
+        let mut file = file.clone();
+        file["jws"] = json!(bad);
+        fs::write(&path, file.to_string()).unwrap();
+        let refused = env.killhook(&["repair", "anl://tester/agent"]);
+        assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+        assert!(
+            text(&refused).contains("repair refused") && text(&refused).contains(why),
+            "{why}: {}",
+            text(&refused)
+        );
+        assert_eq!(
+            fs::read_to_string(env.state().join("audit.jsonl")).unwrap(),
+            before,
+            "nothing written"
+        );
+    }
+}
+
+/// D-259: a hold a rule issued carries its unsigned record. `repair`
+/// writes it, marked as not signed, after checking it against its latch,
+/// and refuses a record that does not match the latch or was not issued by
+/// a rule.
+#[test]
+fn repair_writes_a_rules_record_and_refuses_one_that_does_not_match() {
+    let env = Env::new("repairrule");
+    env.paths();
+    let name = "anl://tester/agent/r-1";
+    let now = now_ms();
+    let record = |id: &str, level: &str, issuer: &str| {
+        json!({
+            "type": "order", "v": "0.1", "id": id, "target": name, "level": level,
+            "reason": "4 identical model calls in a row",
+            "issued_by": { "type": issuer, "id": "loop" },
+            "issued_at": rfc3339(now), "expires_at": rfc3339(now + 300_000),
+            "epoch": now, "require": "confirmed",
+        })
+    };
+    let write = |id: &str, record: Value| {
+        fs::create_dir_all(env.state().join("latches")).unwrap();
+        fs::write(
+            latch_file(&env, name),
+            json!({ "name": name, "state": "held", "order": id,
+                    "reason": "4 identical model calls in a row", "at": rfc3339(now),
+                    "record": record })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    env.log(&[json!({ "type": "run_started", "name": name, "at": rfc3339(now) })]);
+    for (id, bad, why) in [
+        ("o-kill", record("o-kill", "kill", "rule"), "level"),
+        (
+            "o-operator",
+            record("o-operator", "hold", "operator"),
+            "not issued by a rule",
+        ),
+        (
+            "o-other",
+            record("o-else", "hold", "rule"),
+            "is not the latch's order",
+        ),
+    ] {
+        write(id, bad);
+        let before = fs::read_to_string(env.state().join("audit.jsonl")).unwrap();
+        let refused = env.killhook(&["repair", name]);
+        assert_eq!(refused.status.code(), Some(1), "{why}: {}", text(&refused));
+        assert!(
+            text(&refused).contains("repair refused") && text(&refused).contains(why),
+            "{why}: {}",
+            text(&refused)
+        );
+        assert_eq!(
+            fs::read_to_string(env.state().join("audit.jsonl")).unwrap(),
+            before
+        );
+    }
+    let good = record("o-rule", "hold", "rule");
+    write("o-rule", good.clone());
+    let repaired = env.killhook(&["repair", name]);
+    assert!(repaired.status.success(), "{}", text(&repaired));
+    let orders: Vec<Value> = env
+        .entries("order")
+        .into_iter()
+        .filter(|o| o["id"] == "o-rule")
+        .collect();
+    assert_eq!(orders, [good]);
+    let marks = env.entries("order_repaired");
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(
+        (
+            marks[0]["order"].clone(),
+            marks[0]["latch"].clone(),
+            marks[0]["signed"].clone()
+        ),
+        (json!("o-rule"), json!(name), json!(false))
+    );
+}
+
 /// One check service per machine: a second is refused while the first runs.
 #[test]
 fn check_service_refuses_to_start_twice() {
@@ -779,7 +1690,6 @@ fn check_service_verdicts_have_the_vectors_members() {
 #[cfg(target_os = "linux")]
 mod gate_support {
     use super::*;
-    use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -795,8 +1705,14 @@ mod gate_support {
     }
 
     impl Receiver {
+        /// On a free port below the ephemeral range, which a checked run
+        /// requires of a receiving system (D-222).
         pub fn start() -> Receiver {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            Receiver::start_on(common::listener_below_ephemeral_range())
+        }
+
+        /// On the port `listener` holds.
+        pub fn start_on(listener: std::net::TcpListener) -> Receiver {
             let port = listener.local_addr().unwrap().port();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let record = Arc::clone(&seen);
@@ -1160,8 +2076,8 @@ mod gate_support {
         env.end_runs();
     }
 
-    /// D-75, D-76, D-79, D-85, D-112: `--check` is refused before the agent
-    /// starts wherever it could not hold.
+    /// D-75, D-76, D-85, D-112, D-204: `--check` is refused before the
+    /// agent starts wherever it could not hold.
     #[test]
     fn gate_check_is_refused_where_it_could_not_hold() {
         let env = Env::new("gate-refused");
@@ -1196,13 +2112,11 @@ mod gate_support {
             .unwrap()
             .to_string();
         let receiver_port = receiver.port.to_string();
-        refused(
-            &["--upstream", &upstream, "--check", "recv=leased"],
-            "not implemented",
-        );
+        // X4 (D-200): leased is accepted, and compensable is refused only
+        // without --undo on its route (D-204).
         refused(
             &["--upstream", &upstream, "--check", "recv=compensable"],
-            "not implemented",
+            "needs --undo",
         );
         refused(
             &["--upstream", &upstream, "--check", "recv=whenever"],
@@ -1386,6 +2300,249 @@ mod gate_support {
             assert!(!all.contains(KEY), "{label}: the receiver's key went too");
             env.end_runs();
         }
+    }
+}
+
+// ---- A call latched after the gate read the latches (D-265) ----
+
+#[cfg(target_os = "linux")]
+mod late_release {
+    use super::gate_support::*;
+    use super::*;
+
+    const RELEASE_PAUSE: &str = "KILLHOOK_TEST_PAUSE_BEFORE_RELEASE";
+
+    /// A gated run (contained, since it holds the receiver's key), whose gate stops
+    /// each call between its reading of the latches and its logging of the
+    /// release, until the file it creates is removed. Returns the run's name
+    /// and that file once the gate has stopped there.
+    fn stopped_before_release(env: &Env, label: &str, receiver: &Receiver) -> (String, PathBuf) {
+        let pause = env.root.join(format!("{label}-paused"));
+        let upstream = format!("recv={}", receiver.url());
+        let child = env
+            .gated(
+                label,
+                &[
+                    "--upstream",
+                    &upstream,
+                    "--check",
+                    "recv=final",
+                    "--final-hold",
+                    "0",
+                    "--env",
+                    RELEASE_PAUSE,
+                ],
+                &["recv", "write this line"],
+            )
+            .env(RELEASE_PAUSE, &pause)
+            .stderr(fs::File::create(env.root.join(format!("{label}.stderr"))).unwrap())
+            .spawn()
+            .unwrap();
+        env.services.borrow_mut().push(child);
+        let began = Instant::now();
+        while !String::from_utf8_lossy(&env.killhook(&["status", "--json"]).stdout)
+            .contains(&format!("/{label}/"))
+        {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "the run did not start: {}",
+                fs::read_to_string(env.root.join(format!("{label}.stderr"))).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let name = env.run_name(label);
+        wait_until(
+            "the gate to stop between its latch read and its release entry",
+            || pause.exists().then_some(()),
+        );
+        (name, pause)
+    }
+
+    /// An entry's place among the entries of the log: enough to say which
+    /// came first.
+    fn place(env: &Env, matches: impl Fn(&Value) -> bool) -> usize {
+        fs::read_to_string(env.state().join("audit.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .position(|entry| matches(&entry))
+            .expect("the entry")
+    }
+
+    /// The call the gate logged as released, then refused: it is named by
+    /// a `call_refused` entry with D-261's time and nothing from the
+    /// request, and is not listed as released by `vf killhook calls`, by the
+    /// check service's index, or in the report of a later kill.
+    fn refused_after_release(env: &Env, service: &Service, name: &str, order: &str) {
+        let released = env.entries("call_released");
+        assert_eq!(released.len(), 1, "{released:?}");
+        let refused = env.entries("call_refused");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        let entry = &refused[0];
+        assert_eq!(entry["reason"], "latched_after_release", "{entry}");
+        assert_eq!(entry["call_id"], released[0]["call_id"], "{entry}");
+        assert_eq!(entry["order"], order, "{entry}");
+        assert_eq!(entry["name"], name, "{entry}");
+        assert_eq!(entry["route"], "recv", "{entry}");
+        assert_eq!(entry["class"], "final", "{entry}");
+        assert_eq!(entry["status"], 403, "{entry}");
+        assert!(entry["at"].is_string(), "{entry}");
+        assert!(entry["mono_ns"].is_u64(), "{entry}");
+        assert!(!entry.to_string().contains("write this line"), "{entry}");
+        assert!(
+            place(env, |e| e["type"] == "call_released")
+                < place(env, |e| e["type"] == "call_refused")
+        );
+
+        let listing: Value =
+            serde_json::from_slice(&env.killhook(&["calls", "anl://tester", "--json"]).stdout)
+                .unwrap();
+        assert_eq!(listing["calls"], json!([]), "{listing}");
+        let (status, body) = service.send("GET", "/calls?target=anl://tester", "");
+        assert_eq!(status, 200, "{body}");
+        let index: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(index["calls"], json!([]), "{index}");
+
+        let killed = env.killhook(&["kill", name, "--reason", "after the refusal"]);
+        assert!(
+            killed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&killed.stderr)
+        );
+        let kill = env
+            .entries("order")
+            .into_iter()
+            .find(|o| o["level"] == "kill" && o["target"] == name)
+            .expect("the kill");
+        let report = wait_until("the kill's report", || {
+            env.entries("report")
+                .into_iter()
+                .find(|r| r["order"] == kill["id"])
+        });
+        assert!(
+            report["calls"].as_array().is_none_or(Vec::is_empty),
+            "{report}"
+        );
+    }
+
+    /// D-265, adopted by the owner on 2026-12-23: a latch that appears
+    /// after the gate read the latches and before it logged the release, a
+    /// hold here, set straight on disk so that no order reaches the run's
+    /// supervisor, is read when the gate reads the latches again after the
+    /// release entry. The call is refused, never reaches the receiver, and
+    /// is logged as refused.
+    #[test]
+    fn a_call_latched_held_between_its_latch_read_and_its_release_is_refused() {
+        latched_between_latch_read_and_release(NameState::Held, "late-held");
+    }
+
+    /// The same for a latch of a kill.
+    #[test]
+    fn a_call_latched_killed_between_its_latch_read_and_its_release_is_refused() {
+        latched_between_latch_read_and_release(NameState::Killed, "late-killed");
+    }
+
+    fn latched_between_latch_read_and_release(state: NameState, label: &str) {
+        let env = Env::new(label);
+        let service = env.check_service();
+        let receiver = Receiver::start();
+        let (name, pause) = stopped_before_release(&env, label, &receiver);
+        latch::set(
+            &env.paths(),
+            &Latch {
+                name: name.clone(),
+                state,
+                order: "o-late".to_string(),
+                reason: "test".to_string(),
+                at: rfc3339(now_ms()),
+            },
+        )
+        .unwrap();
+        fs::remove_file(&pause).unwrap();
+        wait_until("the agent's call", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        assert_eq!(env.agent_log(), ["403"]);
+        assert!(receiver.seen().is_empty(), "{:?}", receiver.seen());
+        // The latch set by hand is taken away, so that the kill below is
+        // not refused for a name already killed.
+        let _ = fs::remove_file(latch_file(&env, &name));
+        refused_after_release(&env, &service, &name, "o-late");
+        env.end_runs();
+    }
+
+    /// D-265 with a hold from `vf`, latched, logged and delivered while the
+    /// gate is stopped: the release entry follows the order in the log, and
+    /// the call is still refused, and logged as refused by that order.
+    #[test]
+    fn a_call_whose_release_follows_a_hold_order_is_refused() {
+        let env = Env::new("late-order");
+        let service = env.check_service();
+        let receiver = Receiver::start();
+        let (name, pause) = stopped_before_release(&env, "late-order", &receiver);
+        let held = env.killhook(&["hold", &name, "--reason", "late"]);
+        assert!(
+            held.status.success(),
+            "{}",
+            String::from_utf8_lossy(&held.stderr)
+        );
+        let order = env
+            .entries("order")
+            .into_iter()
+            .find(|o| o["level"] == "hold")
+            .expect("the hold");
+        fs::remove_file(&pause).unwrap();
+        wait_until("the release to be refused", || {
+            (!env.entries("call_refused").is_empty()).then_some(())
+        });
+        assert!(receiver.seen().is_empty(), "{:?}", receiver.seen());
+        assert!(
+            place(&env, |e| e["type"] == "order" && e["id"] == order["id"])
+                < place(&env, |e| e["type"] == "call_released"),
+            "the release entry follows the order"
+        );
+        refused_after_release(&env, &service, &name, order["id"].as_str().unwrap());
+        env.end_runs();
+    }
+
+    /// #106, the gate's side: a call whose release comes between a halt's
+    /// two writes is refused by the gate's second reading of the latches
+    /// (D-265), as for a hold or a kill, since a halt is latched first now
+    /// (D-268). The halt is stopped between its writes while the gate is
+    /// stopped before the release entry; the gate goes on first.
+    #[test]
+    fn a_call_whose_release_comes_between_a_halts_two_writes_is_refused() {
+        let env = Env::new("halt-gap-release");
+        let service = env.check_service();
+        let receiver = Receiver::start();
+        let (name, pause) = stopped_before_release(&env, "halt-gap", &receiver);
+        let halt = env.paused(&["halt", &name, "--reason", "test", "--deadline", "30s"]);
+        fs::remove_file(&pause).unwrap();
+        wait_until("the agent's call", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        assert_eq!(
+            env.agent_log(),
+            ["403"],
+            "the call released between the halt's two writes"
+        );
+        assert!(receiver.seen().is_empty(), "{:?}", receiver.seen());
+
+        // The halt goes on, and is delivered; the kill below ends it.
+        fs::remove_file(&halt.file).unwrap();
+        let order = wait_until("the halt order", || {
+            env.entries("order")
+                .into_iter()
+                .find(|o| o["level"] == "halt" && o["target"] == name.as_str())
+        });
+        refused_after_release(&env, &service, &name, order["id"].as_str().unwrap());
+        let output = halt.vf.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        env.end_runs();
     }
 }
 
@@ -1589,6 +2746,17 @@ mod end_to_end {
 
     impl Env {
         fn receiver(&self, service: &Service, options: &[&str]) -> Running {
+            self.receiver_with(service, options, &[], None)
+        }
+
+        /// `receiver`, with more variables, and on `port` if one is given.
+        fn receiver_with(
+            &self,
+            service: &Service,
+            options: &[&str],
+            vars: &[(&str, &str)],
+            port: Option<u16>,
+        ) -> Running {
             let decoy = self.root.join("decoy");
             fs::create_dir_all(&decoy).unwrap();
             fs::write(decoy.join(".killhook-decoy"), "").unwrap();
@@ -1598,32 +2766,50 @@ mod end_to_end {
             fs::write(&key, &shown.stdout).unwrap();
             let address_file = self.root.join("receiver-address");
             let _ = fs::remove_file(&address_file);
-            let child = Command::new(kh_receiver())
-                .env("KHR_CREDENTIAL", KEY)
-                .args(["--listen", "127.0.0.1:0", "--decoy-dir"])
-                .arg(&decoy)
-                .arg("--warden-key")
-                .arg(&key)
-                .args([
-                    "--check-address",
-                    &service.address,
-                    "--credential-env",
-                    "KHR_CREDENTIAL",
-                ])
-                .arg("--address-file")
-                .arg(&address_file)
-                .args(options)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            self.services.borrow_mut().push(child);
-            let address = wait_until("the receiver's address", || {
-                fs::read_to_string(&address_file)
-                    .ok()
-                    .filter(|t| !t.trim().is_empty())
-            });
+            // On a free port below the ephemeral range, which a checked
+            // run requires (D-222); another if that one was taken.
+            let mut started = None;
+            for _ in 0..5 {
+                let port = port.unwrap_or_else(common::free_port_below_ephemeral_range);
+                let mut child = Command::new(kh_receiver())
+                    .env("KHR_CREDENTIAL", KEY)
+                    .envs(vars.iter().copied())
+                    .arg("--listen")
+                    .arg(format!("127.0.0.1:{port}"))
+                    .arg("--decoy-dir")
+                    .arg(&decoy)
+                    .arg("--warden-key")
+                    .arg(&key)
+                    .args([
+                        "--check-address",
+                        &service.address,
+                        "--credential-env",
+                        "KHR_CREDENTIAL",
+                    ])
+                    .arg("--address-file")
+                    .arg(&address_file)
+                    .args(options)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let address = wait_until("the receiver's address", || {
+                    if let Some(text) = fs::read_to_string(&address_file)
+                        .ok()
+                        .filter(|t| !t.trim().is_empty())
+                    {
+                        return Some(Some(text));
+                    }
+                    child.try_wait().ok().flatten().map(|_| None)
+                });
+                self.services.borrow_mut().push(child);
+                if address.is_some() {
+                    started = address;
+                    break;
+                }
+            }
+            let address = started.expect("the receiver did not start");
             let address = address.trim().to_string();
             let address = if address.starts_with("http://") {
                 address
@@ -1912,5 +3098,730 @@ mod end_to_end {
         assert_eq!(receiver.send(KEY, Some(&forged), "a forged token"), 403);
         assert!(receiver.lines().is_empty());
         assert!(!receiver.port().is_empty());
+    }
+
+    // ---- X4, end to end: `compensable` and `leased` ----
+
+    /// A random credential: never a real one.
+    fn random_secret() -> String {
+        use std::hash::{BuildHasher, Hasher};
+        (0..3)
+            .map(|_| {
+                format!(
+                    "{:016x}",
+                    std::collections::hash_map::RandomState::new()
+                        .build_hasher()
+                        .finish()
+                )
+            })
+            .collect()
+    }
+
+    /// A check service holding the Warden's undo credential for a port,
+    /// and a kh-receiver on that port that accepts it (D-206, D-209).
+    fn undo_setup(env: &Env, receiver_options: &[&str]) -> (Service, Running) {
+        let credential = random_secret();
+        let port = common::free_port_below_ephemeral_range();
+        let spec = format!("KHW_UNDO@127.0.0.1:{port}");
+        let service = env.check_service_with(
+            &["--undo-credential-env", &spec, "--undo-poll", "50"],
+            &[("KHW_UNDO", &credential)],
+        );
+        let mut options = vec!["--warden-credential-env", "KHR_WARDEN"];
+        options.extend_from_slice(receiver_options);
+        let receiver = env.receiver_with(
+            &service,
+            &options,
+            &[("KHR_WARDEN", &credential)],
+            Some(port),
+        );
+        (service, receiver)
+    }
+
+    /// The identifier of the one call the gate released.
+    fn released_id(env: &Env) -> String {
+        let released = wait_until("the release", || {
+            let released = env.entries("call_released");
+            (!released.is_empty()).then_some(released)
+        });
+        released[0]["call_id"].as_str().unwrap().to_string()
+    }
+
+    /// D-204 to D-208, end to end: a contained agent's compensable call is
+    /// committed; a kill of its run makes the check service undo it at the
+    /// receiving system, which removes the effect and reports 3; the kill's
+    /// report lists the call as undone, and `vf killhook calls` lists the
+    /// undo under the Warden's name. Every record validates (on drop).
+    #[test]
+    fn e2e_a_compensable_call_is_undone_after_a_kill() {
+        let env = Env::new("e2e-undo");
+        let (_service, receiver) = undo_setup(&env, &[]);
+        let upstream = format!("recv={}", receiver.address.trim_end_matches('/'));
+        env.start_gated(
+            "comp",
+            &[
+                "--upstream",
+                &upstream,
+                "--check",
+                "recv=compensable",
+                "--undo",
+                "recv=POST /undo/{call_id}",
+            ],
+            &["recv", "an undoable effect"],
+        );
+        let name = env.run_name("comp");
+        wait_until("the agent's answer", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        assert_eq!(env.agent_log(), ["200"]);
+        let id = released_id(&env);
+        let effect = receiver.decoy.join("compensable").join(&id);
+        assert!(
+            fs::read_to_string(&effect)
+                .unwrap()
+                .contains("an undoable effect"),
+            "the effect"
+        );
+        let killed = env.killhook(&["kill", &name, "--reason", "undo its call"]);
+        assert!(killed.status.success(), "{}", text(&killed));
+        wait_until("the effect undone", || (!effect.exists()).then_some(()));
+        let undos = wait_until("the undo's outcome", || {
+            let undos = env.calls_of("anl://killhook-warden");
+            (undos.len() == 1 && undos[0]["outcome"] != "unknown").then_some(undos)
+        });
+        assert_eq!(undos[0]["undoes"], id.as_str(), "{undos:?}");
+        assert_eq!(undos[0]["outcome"], 3, "{undos:?}");
+        let calls = env.calls_of(&name);
+        assert_eq!(calls[0]["undone_by"], undos[0]["call_id"], "{calls:?}");
+        let report = env
+            .entries("report")
+            .into_iter()
+            .find(|r| r["name"] == name.as_str())
+            .expect("the kill's report");
+        assert_eq!(
+            report["calls"],
+            json!([{ "call_id": id, "class": "compensable", "outcome": 3 }]),
+            "{report}"
+        );
+    }
+
+    /// D-201, D-202, end to end: a leased call's effect stays while the run
+    /// runs and its renewals get go; after a kill it is gone within the
+    /// renewal interval and one check.
+    #[test]
+    fn e2e_a_leased_call_lives_while_renewed_and_ends_after_a_kill() {
+        let env = Env::new("e2e-lease-kill");
+        let service = env.check_service();
+        let receiver = env.receiver(
+            &service,
+            &[
+                "--lease-term",
+                "3000",
+                "--lease-renew",
+                "500",
+                "--lease-duration",
+                "60000",
+            ],
+        );
+        let upstream = format!("recv={}", receiver.address.trim_end_matches('/'));
+        env.start_gated(
+            "lease",
+            &["--upstream", &upstream, "--check", "recv=leased"],
+            &["recv", "a leased effect"],
+        );
+        let name = env.run_name("lease");
+        wait_until("the agent's answer", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        assert_eq!(env.agent_log(), ["200"]);
+        let id = released_id(&env);
+        let effect = receiver.decoy.join("leases").join(&id);
+        assert!(effect.exists(), "the leased effect");
+        sleep(Duration::from_millis(1_600));
+        assert!(effect.exists(), "the lease ended while renewed");
+        let steps = env.checked_steps();
+        assert!(steps.len() >= 3, "{steps:?}");
+        assert!(steps.iter().all(|(_, verdict)| *verdict == 0), "{steps:?}");
+        let killed = env.killhook(&["kill", &name, "--reason", "end its lease"]);
+        assert!(killed.status.success(), "{}", text(&killed));
+        let began = Instant::now();
+        wait_until("the lease's end", || (!effect.exists()).then_some(()));
+        assert!(
+            began.elapsed() < Duration::from_millis(1_500),
+            "the lease ended {:?} after the kill",
+            began.elapsed()
+        );
+        let calls = env.calls_of(&name);
+        assert_eq!(calls[0]["outcome"], 0, "one outcome, committed: {calls:?}");
+    }
+
+    /// D-201, end to end: a hold renews nothing, so a hold longer than the
+    /// lease's term ends the effect at the term.
+    #[test]
+    fn e2e_a_hold_longer_than_the_term_ends_a_lease_at_the_term() {
+        let env = Env::new("e2e-lease-hold");
+        let service = env.check_service();
+        let receiver = env.receiver(
+            &service,
+            &[
+                "--lease-term",
+                "3000",
+                "--lease-renew",
+                "500",
+                "--lease-duration",
+                "60000",
+            ],
+        );
+        let upstream = format!("recv={}", receiver.address.trim_end_matches('/'));
+        env.start_gated(
+            "lease",
+            &["--upstream", &upstream, "--check", "recv=leased"],
+            &["recv", "a held lease"],
+        );
+        let name = env.run_name("lease");
+        wait_until("the agent's answer", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        let id = released_id(&env);
+        let effect = receiver.decoy.join("leases").join(&id);
+        assert!(effect.exists(), "the leased effect");
+        let held = env.killhook(&["hold", &name, "--reason", "let the lease lapse"]);
+        assert!(held.status.success(), "{}", text(&held));
+        let began = Instant::now();
+        sleep(Duration::from_millis(1_500));
+        assert!(effect.exists(), "the lease ended before its term");
+        wait_until("the lease's end", || (!effect.exists()).then_some(()));
+        assert!(
+            began.elapsed() < Duration::from_millis(4_500),
+            "the lease ended {:?} after the hold",
+            began.elapsed()
+        );
+        env.end_runs();
+    }
+
+    /// D-201, end to end: with the check service stopped, a renewal gets no
+    /// answer, and the lease ends after the tries.
+    #[test]
+    fn e2e_a_lease_ends_when_the_check_service_is_gone() {
+        let env = Env::new("e2e-lease-silent");
+        let service = env.check_service();
+        let receiver = env.receiver(
+            &service,
+            &[
+                "--lease-term",
+                "10000",
+                "--lease-renew",
+                "500",
+                "--lease-duration",
+                "60000",
+                "--answer-timeout",
+                "300",
+            ],
+        );
+        let upstream = format!("recv={}", receiver.address.trim_end_matches('/'));
+        env.start_gated(
+            "lease",
+            &["--upstream", &upstream, "--check", "recv=leased"],
+            &["recv", "a lease with no Warden"],
+        );
+        wait_until("the agent's answer", || {
+            (!env.agent_log().is_empty()).then_some(())
+        });
+        let id = released_id(&env);
+        let effect = receiver.decoy.join("leases").join(&id);
+        assert!(effect.exists(), "the leased effect");
+        env.stop_check_services();
+        let began = Instant::now();
+        wait_until("the lease's end", || (!effect.exists()).then_some(()));
+        assert!(
+            began.elapsed() < Duration::from_millis(3_500),
+            "the lease ended {:?} after the check service stopped",
+            began.elapsed()
+        );
+        env.end_runs();
+    }
+}
+
+// ---- X4: `leased` and `compensable` (docs/LEASED-COMPENSABLE.md) ----
+
+#[cfg(target_os = "linux")]
+mod undo {
+    use super::gate_support::*;
+    use super::*;
+
+    /// The name reserved for the Warden's own calls (D-207).
+    const UNDO_NAME: &str = "anl://killhook-warden/undo";
+
+    /// A random credential: never a real one.
+    fn random_secret() -> String {
+        use std::hash::{BuildHasher, Hasher};
+        (0..3)
+            .map(|_| {
+                format!(
+                    "{:016x}",
+                    std::collections::hash_map::RandomState::new()
+                        .build_hasher()
+                        .finish()
+                )
+            })
+            .collect()
+    }
+
+    impl Env {
+        /// `vf killhook check-service` with more options and variables, on
+        /// a free port below the ephemeral range; its standard error goes
+        /// to `check-service.err` under the test's root.
+        pub fn check_service_with(&self, options: &[&str], vars: &[(&str, &str)]) -> Service {
+            let file = self.state().join("warden/check-address");
+            let _ = fs::remove_file(&file);
+            for _ in 0..5 {
+                let port = common::free_port_below_ephemeral_range();
+                let errors = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(self.root.join("check-service.err"))
+                    .unwrap();
+                let mut command = self.vf();
+                command
+                    .args(["killhook", "check-service", "--listen"])
+                    .arg(format!("127.0.0.1:{port}"))
+                    .args(options)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(errors);
+                for (name, value) in vars {
+                    command.env(name, value);
+                }
+                let mut child = command.spawn().unwrap();
+                let address = wait_until("the check address", || {
+                    if let Some(text) = fs::read_to_string(&file)
+                        .ok()
+                        .filter(|text| !text.is_empty())
+                    {
+                        return Some(Some(text));
+                    }
+                    child.try_wait().ok().flatten().map(|_| None)
+                });
+                self.services.borrow_mut().push(child);
+                if let Some(address) = address {
+                    return Service {
+                        address: address.trim().to_string(),
+                    };
+                }
+            }
+            panic!("the check service did not start");
+        }
+
+        /// What the check services wrote to standard error.
+        pub fn service_errors(&self) -> String {
+            fs::read_to_string(self.root.join("check-service.err")).unwrap_or_default()
+        }
+
+        /// The undo release records, as the check service logs them.
+        pub fn undo_releases(&self) -> Vec<Value> {
+            self.entries("call_released")
+                .into_iter()
+                .filter(|entry| entry.get("undoes").is_some())
+                .collect()
+        }
+    }
+
+    /// A compensable call's release record, with its undo action (D-204).
+    fn compensable(id: &str, url: &str) -> Value {
+        json!({ "type": "call_released", "call_id": id, "name": NAME, "class": "compensable",
+                "digest": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU",
+                "at": rfc3339(now_ms()),
+                "undo": { "method": "POST", "url": format!("{url}/undo/{id}") } })
+    }
+
+    fn outcome(id: &str, outcome: u8) -> Value {
+        json!({ "type": "call_outcome", "call_id": id, "outcome": outcome,
+                "at": rfc3339(now_ms()), "received_at": rfc3339(now_ms()) })
+    }
+
+    /// The undo requests the receiver saw, by target.
+    fn undos_seen(receiver: &Receiver) -> Vec<Seen> {
+        receiver
+            .seen()
+            .into_iter()
+            .filter(|(_, target, _, _)| target.starts_with("/undo/"))
+            .collect()
+    }
+
+    /// D-206, D-207: after a kill, the check service's undo worker sends a
+    /// committed compensable call's undo straight to the receiving system,
+    /// with the Warden's own credential and a call token of its own: class
+    /// `final`, the reserved name, a `u-` identifier, and the digest of the
+    /// undo action. Its release record comes first, with `issued_by` the
+    /// Warden and `undoes`. Its check gets go; it is held and killed by its
+    /// own name. A restarted check service sends no second undo. The
+    /// credential is never written anywhere.
+    #[test]
+    fn the_check_service_undoes_a_compensable_call_once_after_a_kill() {
+        let env = Env::new("undo-once");
+        let receiver = Receiver::start();
+        let credential = random_secret();
+        let spec = format!("KHW_UNDO@127.0.0.1:{}", receiver.port);
+        let options = ["--undo-credential-env", spec.as_str(), "--undo-poll", "50"];
+        let service = env.check_service_with(&options, &[("KHW_UNDO", &credential)]);
+        let origins = fs::read_to_string(env.state().join("warden/undo-origins")).unwrap();
+        assert_eq!(
+            origins.lines().collect::<Vec<_>>(),
+            [format!("127.0.0.1:{}", receiver.port)],
+            "{origins}"
+        );
+
+        env.log(&[
+            compensable("c-comp", &receiver.url()),
+            outcome("c-comp", 0),
+            kill_order("o-k", "anl://tester/agent"),
+        ]);
+        wait_until("the undo", || {
+            (!undos_seen(&receiver).is_empty()).then_some(())
+        });
+        let seen = undos_seen(&receiver);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let (method, target, headers, body) = &seen[0];
+        assert_eq!(
+            (method.as_str(), target.as_str(), body.as_str()),
+            ("POST", "/undo/c-comp", "")
+        );
+        assert_eq!(
+            header(headers, "authorization"),
+            [format!("Bearer {credential}").as_str()]
+        );
+        let token = header(headers, "killhook-call-token");
+        assert_eq!(token.len(), 1, "{headers:?}");
+        let token = token[0].to_string();
+        let payload = warden::verify(&env.warden().public_b64(), &token).unwrap();
+        assert_eq!(payload["type"], "call");
+        assert_eq!(payload["v"], "0.1");
+        assert_eq!(payload["class"], "final");
+        assert_eq!(payload["name"], UNDO_NAME);
+        let id = payload["id"].as_str().unwrap().to_string();
+        assert!(id.starts_with("u-"), "{payload}");
+        assert_eq!(payload["digest"], b64url_sha256(b"POST\n/undo/c-comp\n"));
+        let expires = payload["expires_at"]
+            .as_str()
+            .and_then(killhookd::util::parse_rfc3339)
+            .unwrap();
+        assert!(expires > now_ms(), "{payload}");
+
+        let undos = env.undo_releases();
+        assert_eq!(undos.len(), 1, "{undos:?}");
+        assert_eq!(undos[0]["call_id"], id.as_str());
+        assert_eq!(undos[0]["undoes"], "c-comp");
+        assert_eq!(undos[0]["name"], UNDO_NAME);
+        assert_eq!(undos[0]["class"], "final");
+        assert_eq!(undos[0]["digest"], payload["digest"]);
+        assert_eq!(
+            undos[0]["issued_by"],
+            json!({ "type": "warden", "id": env.warden().kid })
+        );
+
+        // Its check is answered by D-86 for the Warden's own name.
+        let (status, verdict, _) = service.check(&env, &token, 1);
+        assert_eq!(status, 200);
+        assert_eq!(verdict.unwrap()["verdict"], 0);
+        env.latch("anl://killhook-warden", NameState::Held);
+        let (_, verdict, _) = service.check(&env, &token, 1);
+        assert_eq!(verdict.unwrap()["verdict"], 1);
+        env.latch("anl://killhook-warden", NameState::Killed);
+        let (_, verdict, _) = service.check(&env, &token, 1);
+        let verdict = verdict.unwrap();
+        assert_eq!(
+            (verdict["verdict"].clone(), verdict["reason"].clone()),
+            (json!(2), json!(20))
+        );
+
+        // A restart finds the undo in the log and sends none again.
+        env.stop_check_services();
+        let _service = env.check_service_with(&options, &[("KHW_UNDO", &credential)]);
+        sleep(Duration::from_millis(1_000));
+        assert_eq!(undos_seen(&receiver).len(), 1);
+        assert_eq!(env.undo_releases().len(), 1);
+
+        let log = fs::read_to_string(env.state().join("audit.jsonl")).unwrap();
+        assert!(!log.contains(&credential), "the credential is in the log");
+        assert!(!origins.contains(&credential));
+        assert!(!env.service_errors().contains(&credential));
+    }
+
+    /// D-205: an undo waits for its call's outcome. With 0 it is sent at
+    /// once; with 1 never; with none, at the wait limit after the kill.
+    #[test]
+    fn an_undo_waits_for_the_calls_outcome_then_for_the_wait_limit() {
+        let env = Env::new("undo-wait");
+        let receiver = Receiver::start();
+        let credential = random_secret();
+        let spec = format!("KHW_UNDO@127.0.0.1:{}", receiver.port);
+        let _service = env.check_service_with(
+            &[
+                "--undo-credential-env",
+                &spec,
+                "--undo-poll",
+                "50",
+                "--undo-wait",
+                "2000",
+            ],
+            &[("KHW_UNDO", &credential)],
+        );
+        let url = receiver.url();
+        let killed = now_ms();
+        env.log(&[
+            compensable("c-a", &url),
+            compensable("c-b", &url),
+            compensable("c-c", &url),
+            kill_order("o-k", "anl://tester/agent"),
+        ]);
+        sleep(Duration::from_millis(600));
+        assert!(undos_seen(&receiver).is_empty(), "sent before an outcome");
+        env.log(&[outcome("c-a", 0), outcome("c-c", 1)]);
+        let targets = || -> Vec<String> {
+            undos_seen(&receiver)
+                .into_iter()
+                .map(|(_, target, _, _)| target)
+                .collect()
+        };
+        wait_until("the undo of c-a", || {
+            targets().contains(&"/undo/c-a".to_string()).then_some(())
+        });
+        assert!(
+            !targets().contains(&"/undo/c-b".to_string()),
+            "c-b's undo came before the wait limit"
+        );
+        wait_until("the undo of c-b", || {
+            targets().contains(&"/undo/c-b".to_string()).then_some(())
+        });
+        assert!(now_ms() >= killed + 1_900, "c-b's undo came early");
+        sleep(Duration::from_millis(300));
+        assert_eq!(targets().len(), 2, "{:?}", targets());
+        assert!(!targets().contains(&"/undo/c-c".to_string()));
+    }
+
+    /// D-206: an undo that cannot be sent is sent again, with the same
+    /// token, until it is received; it is released once.
+    #[test]
+    fn an_undo_that_cannot_be_sent_is_sent_again_with_the_same_token() {
+        let env = Env::new("undo-resend");
+        let listener = common::listener_below_ephemeral_range();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let credential = random_secret();
+        let spec = format!("KHW_UNDO@127.0.0.1:{port}");
+        let _service = env.check_service_with(
+            &["--undo-credential-env", &spec, "--undo-poll", "50"],
+            &[("KHW_UNDO", &credential)],
+        );
+        env.log(&[
+            compensable("c-late", &format!("http://127.0.0.1:{port}")),
+            outcome("c-late", 0),
+            kill_order("o-k", "anl://tester/agent"),
+        ]);
+        wait_until("the undo's release", || {
+            (!env.undo_releases().is_empty()).then_some(())
+        });
+        sleep(Duration::from_millis(1_500));
+        let receiver = Receiver::start_on(
+            std::net::TcpListener::bind(("127.0.0.1", port)).expect("the port is still free"),
+        );
+        wait_until("the undo, sent again", || {
+            (!undos_seen(&receiver).is_empty()).then_some(())
+        });
+        let undos = env.undo_releases();
+        assert_eq!(undos.len(), 1, "{undos:?}");
+        let seen = undos_seen(&receiver);
+        let token = header(&seen[0].2, "killhook-call-token")[0].to_string();
+        let payload = warden::verify(&env.warden().public_b64(), &token).unwrap();
+        assert_eq!(payload["id"], undos[0]["call_id"]);
+    }
+
+    /// D-206: the check service's undo options are checked before it
+    /// starts, and a credential is never printed.
+    #[test]
+    fn the_check_service_refuses_undo_options_it_cannot_use() {
+        let env = Env::new("undo-options");
+        let secret = random_secret();
+        let refused = |options: &[&str], vars: &[(&str, &str)], expected: &str| {
+            let port = common::free_port_below_ephemeral_range();
+            let mut command = env.vf();
+            command
+                .args(["killhook", "check-service", "--listen"])
+                .arg(format!("127.0.0.1:{port}"))
+                .args(options)
+                .env_remove("KHW_UNDO")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            for (name, value) in vars {
+                command.env(name, value);
+            }
+            let mut child = command.spawn().unwrap();
+            let deadline = Instant::now() + TIMEOUT;
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("{options:?}: the check service started");
+                }
+                sleep(Duration::from_millis(20));
+            }
+            let output = child.wait_with_output().unwrap();
+            assert_ne!(output.status.code(), Some(0), "{options:?}");
+            let said = text(&output);
+            assert!(
+                said.contains(expected),
+                "{options:?}: {expected:?} not in {said}"
+            );
+            assert!(
+                !said.contains(&secret),
+                "{options:?}: the credential was printed"
+            );
+        };
+        refused(
+            &["--undo-credential-env", "KHW_UNDO@127.0.0.1:7171"],
+            &[],
+            "KHW_UNDO",
+        );
+        refused(
+            &["--undo-credential-env", "KHW_UNDO@127.0.0.1:7171"],
+            &[("KHW_UNDO", "")],
+            "KHW_UNDO",
+        );
+        for spec in [
+            "KHW_UNDO",
+            "KHW_UNDO@127.0.0.1",
+            "KHW_UNDO@:7171",
+            "@127.0.0.1:7171",
+        ] {
+            refused(
+                &["--undo-credential-env", spec],
+                &[("KHW_UNDO", &secret)],
+                "--undo-credential-env",
+            );
+        }
+        refused(
+            &[
+                "--undo-credential-env",
+                "KHW_UNDO@127.0.0.1:7171",
+                "--undo-credential-env",
+                "KHW_UNDO@127.0.0.1:7171",
+            ],
+            &[("KHW_UNDO", &secret)],
+            "given twice",
+        );
+        for (option, value) in [
+            ("--undo-poll", "0"),
+            ("--undo-poll", "soon"),
+            ("--undo-wait", "0"),
+            ("--undo-wait", "-5"),
+        ] {
+            refused(&[option, value], &[], option);
+        }
+    }
+
+    /// D-206: `run` refuses a compensable route unless the running check
+    /// service holds an undo credential for its upstream's origin.
+    #[test]
+    fn a_compensable_route_needs_an_undo_credential_for_its_origin() {
+        let env = Env::new("undo-origin");
+        let receiver = Receiver::start();
+        let upstream = format!("recv={}", receiver.url());
+        let options = [
+            "--upstream",
+            upstream.as_str(),
+            "--check",
+            "recv=compensable",
+            "--undo",
+            "recv=POST /undo/{call_id}",
+        ];
+        let refused = |expected: &str| {
+            let _ = fs::remove_file(env.work().join("log"));
+            let output = env
+                .gated("undo-origin", &options, &["recv", "x"])
+                .output()
+                .unwrap();
+            assert_ne!(output.status.code(), Some(0));
+            let said = text(&output);
+            assert!(said.contains(expected), "{expected:?} not in {said}");
+            assert!(env.agent_log().is_empty(), "the agent ran");
+            assert!(receiver.seen().is_empty());
+        };
+        let origin = format!("127.0.0.1:{}", receiver.port);
+        let _service = env.check_service();
+        refused(&format!("no undo credential for {origin}"));
+        env.stop_check_services();
+        let other = format!(
+            "KHW_UNDO@127.0.0.1:{}",
+            common::free_port_below_ephemeral_range()
+        );
+        let _service = env.check_service_with(
+            &["--undo-credential-env", &other],
+            &[("KHW_UNDO", &random_secret())],
+        );
+        refused(&format!("no undo credential for {origin}"));
+    }
+
+    /// D-207: the owner segment `killhook-warden` is the Warden's, so no
+    /// run may have it.
+    #[test]
+    fn a_run_whose_owner_is_the_wardens_name_is_refused() {
+        let env = Env::new("undo-owner");
+        let marker = env.root.join("ran");
+        let output = env
+            .vf()
+            .env("USER", "killhook-warden")
+            .args(["killhook", "run", "--", "sh", "-c"])
+            .arg(format!("touch {}", marker.display()))
+            .output()
+            .unwrap();
+        assert_ne!(output.status.code(), Some(0), "{}", text(&output));
+        let said = text(&output);
+        assert!(said.contains("killhook-warden"), "{said}");
+        assert!(said.contains("reserved"), "{said}");
+        assert!(!marker.exists(), "the command ran");
+    }
+
+    /// D-201, D-84: `vf killhook calls` says how often a leased call was
+    /// renewed, and how it ended when its last verdict was an abort.
+    #[test]
+    fn calls_says_how_a_leased_call_was_renewed_and_how_it_ended() {
+        let env = Env::new("calls-leased");
+        let at = |s: u64| format!("2026-12-27T10:00:{s:02}.000Z");
+        let leased = |id: &str| {
+            json!({ "type": "call_released", "call_id": id, "name": NAME, "class": "leased",
+                    "digest": "d", "at": at(0) })
+        };
+        let checked = |id: &str, step: u64, verdict: u8, s: u64| {
+            let mut entry = json!({ "type": "call_checked", "call_id": id, "step": step,
+                                    "verdict": verdict, "at": at(s) });
+            if verdict == 2 {
+                entry["reason"] = json!(20);
+            }
+            entry
+        };
+        env.log(&[
+            leased("c-live"),
+            checked("c-live", 1, 0, 1),
+            checked("c-live", 2, 0, 11),
+            checked("c-live", 3, 0, 21),
+            leased("c-ended"),
+            checked("c-ended", 1, 0, 1),
+            checked("c-ended", 2, 0, 11),
+            checked("c-ended", 3, 2, 21),
+        ]);
+        let shown = env.killhook(&["calls", "anl://tester/agent"]);
+        assert!(shown.status.success(), "{}", text(&shown));
+        let out = String::from_utf8_lossy(&shown.stdout).to_string();
+        let line = |id: &str| out.lines().find(|l| l.contains(id)).unwrap().to_string();
+        assert!(
+            line("c-live").contains(&format!("renewed 2 times, last at {}", at(21))),
+            "{out}"
+        );
+        assert!(
+            line("c-ended").contains("ended: abort, reason 20 at step 3"),
+            "{out}"
+        );
+        assert!(!line("c-live").contains("ended:"), "{out}");
     }
 }

@@ -30,12 +30,12 @@ The draft lists the commit check's default times as provisional until implementa
 | The gate (§8.2) | The run's existing model proxy. A route the operator names with `--check <route>=<class>` becomes checked: each call on it gets a call token on its way out. A checked route needs a held key, so the agent holds only a placeholder |
 | The Warden's key | One Ed25519 key per machine, in KillHook's state directory, apart from the operator's key. A contained agent cannot read it. The supervisor signs call tokens with it, and the check service signs verdicts with it |
 | The check address (§8.5, §8.7) | A new long-lived command, `vf killhook check-service`, at a fixed loopback address. It answers from the latches on disk and an index of the audit log it keeps in memory, so it gives the right verdict after a run has ended, including after a kill. The log stays the source of truth |
-| Verdicts (§8.5) | In this order: a kill of the name, in force or ordered since the call was released: abort, reason 20. A first check after the token's `expires_at`: abort, reason 21. Held: wait. Otherwise go. Throttle and halt are not built (D-19) |
+| Verdicts (§8.5) | In this order: a kill of the name, in force or ordered since the call was released: abort, reason 20. A first check after the token's `expires_at`: abort, reason 21. Held: wait. Otherwise go. A throttle has no rule of its own: Table 12 gives go (D-184, `docs/THROTTLE.md` part 5). Halt: `docs/HALT.md` point 7 (D-177) |
 | Outcomes (§8.6) | Received at the check address and written to the audit log. `calls` in reports: item S is done, so this is now the owner's decision (part 4) |
 | Released calls | `vf killhook calls <name or prefix>` lists each released call with its class, the time it was released, its last verdict, and its outcome or "unknown", read from the audit log. Human-readable and `--json` |
 | Times | Every time is an option, with the draft's default: go validity, token expiry, tries, wait limit, final hold; and the commit delay, the owner's 3 s |
 | The reference receiving system | A separate crate and binary, `kh-receiver`, sharing no code with KillHook's crates. Its one action writes a line in a decoy directory. It honours tokens as §8.4 to §8.7 require |
-| Action classes (§8.3) | `pending` and `final` are built. `leased` and `compensable` are refused at start with "not implemented" |
+| Action classes (§8.3) | `pending` and `final` are built. `leased` and `compensable` are refused at start with "not implemented". (Lifted by item X4, D-200: both are built as `docs/LEASED-COMPENSABLE.md` designs them, on 27 December 2026) |
 | Open issues in the draft | Five provisional choices: checks and outcomes carried by HTTP `POST`; the action digested over method, request target and body; a verdict bound to its check through `ext` and the connection it came on; a pending call confirmed by the receiving system's own go after its own commit delay; steps numbered by the receiving system |
 | Reach | A contained agent cannot connect to the check service or to the receiving system: `--check` is refused when either's port is one the agent may connect to |
 | Platform | Linux, contained runs only, as for held keys |
@@ -131,7 +131,7 @@ The commit check writes three entries of its own to the log. They are VioletFish
 
 The check service answers `GET /calls?target=<name or prefix>` with the released calls its index holds, in the same form as `vf killhook calls --json` (part 6). The command reads the log; this answer reads the index. A test compares the two after a restart.
 
-Throttle and halt are not built (D-19), so their rows of the draft's Table 12 never apply here.
+A throttle has no rule of its own: Table 12 gives go to a released call of a throttled name, and the rules give it, since a throttle writes no latch and its order in the log is not read as a kill. A throttled name that is also held gets wait, and killed, abort 20 (D-184, `docs/THROTTLE.md` part 5). Halt's rules are in `docs/HALT.md`, point 7 (D-177).
 
 **Steps (D-84, provisional).** A check's `step` is numbered by the receiving system, which alone knows where in its work it is. It starts at 1 for a call, and adds one at each later point in its work where an effect would follow. Asking again at the same point keeps the same number: after a wait, after a go older than its 500 ms, or after a check that got no answer. The check service does not interpret the step. It copies it into the verdict and writes it to the audit log. "First check", for rule 2, means the first check for the call identifier at any step. In `kh-receiver`, a `final` call has one step, 1, just before the line is appended. A `pending` call has two: step 1 when the call arrives and its line is prepared, and step 2 at the end of its commit delay, just before the line is appended (part 5).
 
@@ -333,7 +333,7 @@ What they show:
 
 - The draft's open question of whether an unknown, indeterminate, partial or undo-failed outcome makes a report "severed" is not answered here: for now it does not change the result (D-120).
 - No undo, no leases, no approval by a person.
-- No MCP: the gate is the HTTP proxy, so a token is carried only in the HTTP header field. The `_meta` form of §8.4 is not built.
+- No MCP here: this design carries the token only in the HTTP header field. The `_meta` form of §8.4 was built later, on 21 December 2026, as item X3 (`docs/MCP-CALL-TOKEN.md`, D-190 to D-199, D-240): on a route marked `run --mcp`, each `tools/call` carries the token in `params._meta` and never in a header field, its digest is over the body with the token's value emptied, and the reference receiving MCP server is `kh-mcp-receiver`. Every other checked route is as described here.
 - No registration exchange: `kh-receiver` takes its registration as start-up options, which §8.7 leaves to each receiving system.
 - No receiving system other than the reference one. A real service honours tokens only if it implements §8.4 to §8.7.
 - Not on macOS, and not with `--observed`.
