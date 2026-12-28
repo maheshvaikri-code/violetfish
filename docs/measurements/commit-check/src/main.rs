@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cc-measure --vf <violetfish> --kh-receiver <kh-receiver> --agents <tests/agents>
-//!            [--n <samples>] [--parts checks,log,orders,gate,window,receipt]
+//!            [--n <samples>] [--parts checks,log,orders,gate,window,receipt,lease,undo]
 //!            [--latches 0,1000,10000]
 //! ```
 //!
@@ -117,6 +117,12 @@ impl Env {
     /// Starts the check service and returns its address and the time its
     /// index took to build, as it reports it.
     fn check_service(&mut self) -> (String, u64) {
+        self.check_service_with(&[], &[])
+    }
+
+    /// The same, with more options and variables: for `undo`, the Warden's
+    /// undo credential.
+    fn check_service_with(&mut self, options: &[&str], vars: &[(&str, &str)]) -> (String, u64) {
         let file = warden::dir(&self.paths()).join("check-address");
         let _ = fs::remove_file(&file);
         let log = self
@@ -128,6 +134,8 @@ impl Env {
         let child = self
             .vf()
             .args(["killhook", "check-service", "--listen", &listen])
+            .args(options)
+            .envs(vars.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap())
@@ -814,6 +822,19 @@ fn part_window(args: &Args) {
 /// for the baseline, the plain one, and writing its events with
 /// CLOCK_MONOTONIC (D-159). Returns its address.
 fn start_receiver(env: &mut Env, receiver: &Path, check_address: &str) -> String {
+    start_receiver_with(env, receiver, check_address, &[], &[], None)
+}
+
+/// The same, with more options and variables, and on `port` if one is
+/// given.
+fn start_receiver_with(
+    env: &mut Env,
+    receiver: &Path,
+    check_address: &str,
+    options: &[&str],
+    vars: &[(&str, &str)],
+    port: Option<u16>,
+) -> String {
     let paths = env.paths();
     let decoy = env.root.join("decoy");
     fs::create_dir_all(&decoy).unwrap();
@@ -825,10 +846,14 @@ fn start_receiver(env: &mut Env, receiver: &Path, check_address: &str) -> String
     )
     .unwrap();
     let address_file = env.root.join("receiver-address");
-    let listen = format!("127.0.0.1:{}", port_below_ephemeral_range());
+    let listen = format!(
+        "127.0.0.1:{}",
+        port.unwrap_or_else(port_below_ephemeral_range)
+    );
     let child = Command::new(receiver)
         .env("KHR_CREDENTIAL", credential())
         .env("KHR_PLAIN", plain_credential())
+        .envs(vars.iter().copied())
         .args(["--listen", &listen, "--decoy-dir"])
         .arg(&decoy)
         .arg("--warden-key")
@@ -845,6 +870,7 @@ fn start_receiver(env: &mut Env, receiver: &Path, check_address: &str) -> String
         .arg(env.root.join("events.jsonl"))
         .arg("--address-file")
         .arg(&address_file)
+        .args(options)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -964,8 +990,16 @@ fn part_receipt(args: &Args) {
 /// The `issued_at` of the operator's kill of `name`, in milliseconds since
 /// the epoch, from the audit log.
 fn kill_issued_ms(audit: &[Value], name: &str) -> Option<u64> {
-    let _ = (audit, name);
-    None
+    audit
+        .iter()
+        .rev()
+        .find(|r| {
+            r["type"] == "order"
+                && r["level"] == "kill"
+                && r["target"] == name
+                && r["issued_by"]["type"] == "operator"
+        })
+        .and_then(|r| r["issued_at"].as_str().and_then(parse_rfc3339))
 }
 
 /// A leased call's end after its run's kill: why the receiver ended it, as
@@ -977,8 +1011,20 @@ fn lease_end_after_kill(
     name: &str,
     call_id: &str,
 ) -> Option<(String, f64)> {
-    let _ = (audit, events, name, call_id);
-    None
+    let kill = kill_issued_ms(audit, name)?;
+    let ended = events
+        .iter()
+        .find(|e| e["event"] == "lease_ended" && e["call_id"] == call_id)?;
+    let why = ended["why"].as_str()?.to_string();
+    let us = ended["unix_us"].as_u64()?;
+    Some((why, us_after(us, kill)))
+}
+
+/// Milliseconds from `ms` to `us`, a time in microseconds, both since the
+/// epoch: subtracted as integers, since a time since the epoch in
+/// milliseconds as a float keeps only about a quarter of a microsecond.
+fn us_after(us: u64, ms: u64) -> f64 {
+    (us as i64 - ms as i64 * 1000) as f64 / 1000.0
 }
 
 /// The undo of a compensable call after its run's kill, each time in
@@ -1002,8 +1048,222 @@ fn undo_after_kill(
     name: &str,
     call_id: &str,
 ) -> Option<UndoTimes> {
-    let _ = (audit, events, name, call_id);
-    None
+    let kill = kill_issued_ms(audit, name)?;
+    let released = audit
+        .iter()
+        .find(|r| r["type"] == "call_released" && r["undoes"] == call_id)?;
+    let undo = released["call_id"].as_str()?;
+    let released_at = released["at"].as_str().and_then(parse_rfc3339)?;
+    let outcome = audit
+        .iter()
+        .find(|r| r["type"] == "call_outcome" && r["call_id"] == undo)?;
+    let outcome_at = outcome["received_at"].as_str().and_then(parse_rfc3339)?;
+    let removed = events
+        .iter()
+        .find(|e| e["event"] == "undone" && e["call_id"] == undo)?["unix_us"]
+        .as_u64()?;
+    Some(UndoTimes {
+        released_ms: (released_at as i64 - kill as i64) as f64,
+        removed_ms: us_after(removed, kill),
+        outcome_ms: (outcome_at as i64 - kill as i64) as f64,
+        outcome: outcome["outcome"].as_u64()?,
+    })
+}
+
+/// kh-receiver's event log.
+fn receiver_events(env: &Env) -> Vec<Value> {
+    fs::read_to_string(env.root.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// A run of `checked_call.sh` through the gate on `options`, one call; the
+/// run's name and the call's identifier, once the agent has its answer.
+fn one_checked_call(env: &mut Env, args: &Args, label: &str, options: &[&str]) -> (String, String) {
+    let _ = fs::remove_file(env.root.join("work/log"));
+    let script = args.agents.join("checked_call.sh");
+    let name = env.run(
+        label,
+        options,
+        &args.agents,
+        &[
+            "sh",
+            script.to_str().unwrap(),
+            "recv",
+            &format!("effect {label}"),
+        ],
+    );
+    let answer = wait("the agent's answer", Duration::from_secs(30), || {
+        env.agent_log().first().cloned()
+    });
+    assert_eq!(answer, "200", "{label}: the call");
+    let call = wait("the release", Duration::from_secs(30), || {
+        env.audit()
+            .iter()
+            .find(|r| r["type"] == "call_released" && r["name"] == name.as_str())
+            .and_then(|r| r["call_id"].as_str().map(str::to_string))
+    });
+    (name, call)
+}
+
+/// Kills `name` after `delay`, as the operator.
+fn kill_after(env: &Env, name: &str, delay: Duration) {
+    thread::sleep(delay);
+    let killed = env.killhook(&["kill", name, "--reason", "measure"]);
+    assert!(killed.status.success(), "the kill of {name}");
+}
+
+/// A leased call's end after its run's kill (D-201): a leased call through
+/// the gate to kh-receiver, renewed every `--lease-renew`, and a kill at a
+/// point spread over the interval. From the kill's `issued_at` to the
+/// receiver's `lease_ended` event, which comes at the next renewal's abort.
+fn part_lease(args: &Args) {
+    for renew in [100u64, 1000] {
+        let mut env = Env::new(&args.vf, "lease");
+        let (address, _) = env.check_service();
+        let renew_text = renew.to_string();
+        let receiver = start_receiver_with(
+            &mut env,
+            &args.receiver,
+            &address,
+            &[
+                "--lease-renew",
+                &renew_text,
+                "--lease-term",
+                "3000",
+                "--lease-duration",
+                "3600000",
+            ],
+            &[],
+            None,
+        );
+        let upstream = format!("recv=http://{receiver}");
+        let mut samples = Vec::new();
+        for i in 0..args.n {
+            let (name, call) = one_checked_call(
+                &mut env,
+                args,
+                &format!("lease{renew}-{i}"),
+                &[
+                    "--key-env",
+                    "RECEIVER_KEY@recv",
+                    "--upstream",
+                    &upstream,
+                    "--check",
+                    "recv=leased",
+                ],
+            );
+            kill_after(&env, &name, Duration::from_millis((i as u64 * 137) % renew));
+            let (why, ms) = wait("the lease's end", Duration::from_secs(30), || {
+                lease_end_after_kill(&env.audit(), &receiver_events(&env), &name, &call)
+            });
+            assert_eq!(why, "abort", "{name}: the lease ended by {why}");
+            samples.push(ms);
+            assert!(env
+                .killhook(&["reset", &name, "--reason", "next trial"])
+                .status
+                .success());
+        }
+        figure(
+            "lease",
+            &format!("kill issued to the lease's end, --lease-renew {renew}"),
+            samples,
+        );
+    }
+}
+
+/// A random string: the Warden's undo credential at kh-receiver. Never a
+/// real one.
+fn undo_credential() -> String {
+    static VALUE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VALUE
+        .get_or_init(|| {
+            let mut bytes = [0u8; 16];
+            fs::File::open("/dev/urandom")
+                .unwrap()
+                .read_exact(&mut bytes)
+                .unwrap();
+            format!("undo-decoy-{}", killhookd::sign::b64url_encode(&bytes))
+        })
+        .clone()
+}
+
+/// A compensable call's undo after its run's kill (D-204 to D-208): a
+/// compensable call through the gate to kh-receiver, committed, its
+/// outcome in the log, and a kill at a point spread over the check
+/// service's `--undo-poll`. From the kill's `issued_at` to the undo's
+/// release, to the receiver's removal of the effect, and to the undo's
+/// outcome in the log.
+fn part_undo(args: &Args) {
+    for poll in [10u64, 100] {
+        let mut env = Env::new(&args.vf, "undo");
+        // The receiver's port is chosen first, since the check service
+        // holds the undo credential for it; it is kept bound until the
+        // check service has taken a port of its own.
+        let port = port_below_ephemeral_range();
+        let reserved = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let spec = format!("KHW_UNDO@127.0.0.1:{port}");
+        let poll_text = poll.to_string();
+        let undo = undo_credential();
+        let (address, _) = env.check_service_with(
+            &["--undo-credential-env", &spec, "--undo-poll", &poll_text],
+            &[("KHW_UNDO", &undo)],
+        );
+        drop(reserved);
+        start_receiver_with(
+            &mut env,
+            &args.receiver,
+            &address,
+            &["--warden-credential-env", "KHR_WARDEN"],
+            &[("KHR_WARDEN", &undo)],
+            Some(port),
+        );
+        let upstream = format!("recv=http://127.0.0.1:{port}");
+        let (mut released, mut removed, mut outcome) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..args.n {
+            let (name, call) = one_checked_call(
+                &mut env,
+                args,
+                &format!("undo{poll}-{i}"),
+                &[
+                    "--key-env",
+                    "RECEIVER_KEY@recv",
+                    "--upstream",
+                    &upstream,
+                    "--check",
+                    "recv=compensable",
+                    "--undo",
+                    "recv=POST /undo/{call_id}",
+                ],
+            );
+            // The call's own outcome first, so that the undo is due at the
+            // kill and no wait for it is timed (D-207).
+            wait("the call's outcome", Duration::from_secs(30), || {
+                env.audit()
+                    .iter()
+                    .any(|r| r["type"] == "call_outcome" && r["call_id"] == call.as_str())
+                    .then_some(())
+            });
+            kill_after(&env, &name, Duration::from_millis((i as u64 * 137) % poll));
+            let times = wait("the undo's outcome", Duration::from_secs(30), || {
+                undo_after_kill(&env.audit(), &receiver_events(&env), &name, &call)
+            });
+            assert_eq!(times.outcome, 3, "{name}: the undo's outcome");
+            released.push(times.released_ms);
+            removed.push(times.removed_ms);
+            outcome.push(times.outcome_ms);
+            assert!(env
+                .killhook(&["reset", &name, "--reason", "next trial"])
+                .status
+                .success());
+        }
+        let what = format!("--undo-poll {poll}: kill issued to");
+        figure("undo", &format!("{what} the undo's release"), released);
+        figure("undo", &format!("{what} the effect removed"), removed);
+        figure("undo", &format!("{what} the undo's outcome"), outcome);
+    }
 }
 
 fn main() {
@@ -1025,6 +1285,8 @@ fn main() {
             "gate" => part_gate(&args),
             "window" => part_window(&args),
             "receipt" => part_receipt(&args),
+            "lease" => part_lease(&args),
+            "undo" => part_undo(&args),
             other => panic!("unknown part {other}"),
         }
         eprintln!(
