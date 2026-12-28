@@ -560,6 +560,36 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
     );
 }
 
+/// The watchdog's count of the supervisor's silence (D-232,
+/// `docs/WATCHDOG.md` part 3.4): the time since the supervisor's last
+/// beat, less the time in which the anchor itself did not run. The timer
+/// thread wakes every `period`; a wake more than 1 s late adds only
+/// `period`, and a beat sets the count to zero.
+///
+/// Not built yet (track X7): a stub for test W25, which counts nothing.
+#[derive(Debug)]
+pub struct Silence {
+    _period: Duration,
+}
+
+impl Silence {
+    /// A count for a timer thread that wakes every `period`.
+    pub fn new(period: Duration) -> Silence {
+        Silence { _period: period }
+    }
+
+    /// A wake of the timer thread, `_since` after its last wake.
+    pub fn wake(&mut self, _since: Duration) {}
+
+    /// A beat from the supervisor.
+    pub fn beat(&mut self) {}
+
+    /// The silence counted so far.
+    pub fn counted(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
 /// The service's stop command under systemd (D-60), run by the user manager
 /// after the supervisor's process has exited and its control group has been
 /// killed. A supervisor that ended the run as meant removed its live marker
@@ -844,5 +874,70 @@ mod service {
             run.name, run.name
         );
         Ok(5)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tests' timer: 2 000 ms, so the timer thread wakes every 200 ms,
+    /// a tenth of it (`docs/WATCHDOG.md` part 3.4).
+    const PERIOD: Duration = Duration::from_millis(200);
+    const INTERVAL: Duration = Duration::from_millis(2000);
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// W25 (D-232): a wake on time, or less than 1 s late, adds the time
+    /// since the last wake.
+    #[test]
+    fn w25_a_wake_on_time_or_less_than_1_s_late_counts_in_full() {
+        let mut silence = Silence::new(PERIOD);
+        silence.wake(PERIOD);
+        assert_eq!(silence.counted(), PERIOD);
+        silence.wake(PERIOD + ms(900));
+        assert_eq!(silence.counted(), PERIOD * 2 + ms(900));
+    }
+
+    /// W25 (D-232, the owner's change of 28 December): a wake more than
+    /// 1 s late adds only the wake period, and keeps what was counted
+    /// before it: it never restarts the timer.
+    #[test]
+    fn w25_a_wake_more_than_1_s_late_adds_only_the_period_and_keeps_the_count() {
+        let mut silence = Silence::new(PERIOD);
+        silence.wake(PERIOD);
+        silence.wake(PERIOD);
+        silence.wake(PERIOD + ms(1500));
+        assert_eq!(silence.counted(), PERIOD * 3);
+        silence.wake(PERIOD + ms(31_000));
+        assert_eq!(silence.counted(), PERIOD * 4);
+    }
+
+    /// W25: a beat sets the count to zero.
+    #[test]
+    fn w25_a_beat_sets_the_silence_to_zero() {
+        let mut silence = Silence::new(PERIOD);
+        silence.wake(PERIOD);
+        silence.wake(PERIOD);
+        assert_eq!(silence.counted(), PERIOD * 2);
+        silence.beat();
+        assert_eq!(silence.counted(), Duration::ZERO);
+        silence.wake(PERIOD);
+        assert_eq!(silence.counted(), PERIOD);
+    }
+
+    /// W25: with every wake late, the count still reaches the interval,
+    /// after the interval divided by the period: 10 wakes here.
+    #[test]
+    fn w25_with_every_wake_late_the_count_reaches_the_interval_after_ten_wakes() {
+        let mut silence = Silence::new(PERIOD);
+        for _ in 0..9 {
+            silence.wake(PERIOD + ms(1500));
+        }
+        assert!(silence.counted() < INTERVAL, "{:?}", silence.counted());
+        silence.wake(PERIOD + ms(1500));
+        assert!(silence.counted() >= INTERVAL, "{:?}", silence.counted());
     }
 }
