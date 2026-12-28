@@ -10,6 +10,8 @@ use killhookd::client;
 use killhookd::paths::Paths;
 use serde_json::Value;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Mutex;
@@ -155,6 +157,19 @@ fn command_name(pid: i32) -> String {
         .unwrap_or_default()
 }
 
+/// Whether `pid` is a process that has not ended: there, and not a zombie.
+fn alive(pid: i32) -> bool {
+    Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .map(|out| {
+            let stat = String::from_utf8_lossy(&out.stdout);
+            let stat = stat.trim();
+            !stat.is_empty() && !stat.starts_with('Z')
+        })
+        .unwrap_or(false)
+}
+
 /// The tracking the runs use here, as the test's environment sets it.
 fn mode() -> String {
     let tracking = std::env::var("KILLHOOK_TRACKING").unwrap_or_default();
@@ -238,4 +253,47 @@ fn an_orphan_of_a_contained_agent_gets_nothing_from_another_runs_supervisor() {
             .is_some_and(|error| error.contains("another run")),
         "{reply}; {facts}"
     );
+}
+
+/// #62: whatever takes every one of a supervisor's 64 slots for callers
+/// from outside its run cannot keep the operator's kill from ending the
+/// run. A busy supervisor is treated as one that does not answer: the kill
+/// takes the other route (D-92), and the run ends.
+#[test]
+fn a_kill_ends_a_run_whose_supervisor_has_every_outside_slot_taken() {
+    let env = Env::new("slots");
+    env.start(
+        "a",
+        "target",
+        &["--observed"],
+        &["sh", agents_dir().join("ignore_stop.sh").to_str().unwrap()],
+    );
+    let target = env.wait_for_run("a", "target");
+    let primary = target.record["primary_pid"].as_i64().unwrap() as i32;
+
+    // Idle connections from outside the run: each holds a slot until the
+    // supervisor's 2-second read timeout.
+    let idle: Vec<UnixStream> = (0..64)
+        .map(|_| UnixStream::connect(&target.socket).unwrap())
+        .collect();
+    sleep(Duration::from_millis(300));
+    let mut extra = UnixStream::connect(&target.socket).unwrap();
+    writeln!(extra, r#"{{"op":"status"}}"#).unwrap();
+    extra
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut busy = String::new();
+    let _ = BufReader::new(&extra).read_line(&mut busy);
+    assert!(busy.contains("busy"), "every slot taken first: {busy:?}");
+
+    let killed = env.killhook("a", &["kill", &target.name, "--reason", "every slot taken"]);
+    let said = format!(
+        "status {:?}; stdout {}; stderr {}",
+        killed.status.code(),
+        String::from_utf8_lossy(&killed.stdout),
+        String::from_utf8_lossy(&killed.stderr)
+    );
+    drop(idle);
+    assert_eq!(killed.status.code(), Some(6), "the other route: {said}");
+    wait_until("the agent's end", || (!alive(primary)).then_some(()));
 }

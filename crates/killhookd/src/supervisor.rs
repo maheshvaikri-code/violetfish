@@ -1774,6 +1774,35 @@ fn below_another_supervisor(shared: &Shared, pid: i32) -> bool {
         .any(|ancestor| supervisors.contains(ancestor))
 }
 
+/// What a supervisor reads of a process above a caller, or of the caller
+/// itself, to tell whether it belongs to another run (D-162).
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+struct Above {
+    pid: i32,
+    /// Its arguments, if they could be read.
+    argv: Vec<String>,
+    /// Its control group, as `/proc/<pid>/cgroup` gives it, if read.
+    cgroup: Option<String>,
+}
+
+/// Whether `caller`, or a process in `above` (its parents, nearest first),
+/// marks it as a process of another run: a supervisor other than `me`
+/// above it, a `killhook run` anchor other than `my_anchor` above it, or
+/// its own control group a `killhook-<id>.service` unit of a run other
+/// than `my_run_id` (D-162).
+#[allow(dead_code)]
+fn another_run_above(
+    caller: &Above,
+    above: &[Above],
+    me: i32,
+    my_anchor: i32,
+    my_run_id: &str,
+) -> bool {
+    let _ = (caller, above, me, my_anchor, my_run_id);
+    false
+}
+
 /// Classifies a caller and counts the process-table readings that took.
 fn classify(shared: &Shared, stream: &UnixStream) -> Peer {
     let before = procs::table_reads_here();
@@ -2584,6 +2613,205 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn above(pid: i32, argv: &[&str]) -> Above {
+        Above {
+            pid,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            cgroup: None,
+        }
+    }
+
+    fn in_unit(unit: &str) -> Above {
+        Above {
+            pid: 500,
+            argv: vec!["perl".into(), "orphan.pl".into()],
+            cgroup: Some(format!(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}\n"
+            )),
+        }
+    }
+
+    /// D-162: a caller with no marker is another run's if another run's
+    /// supervisor or anchor is above it, or if it is in another run's
+    /// systemd unit; this run's own supervisor, anchor and unit, and an
+    /// ordinary shell's parents, do not make it so.
+    #[test]
+    fn a_caller_is_another_runs_by_its_supervisor_its_anchor_or_its_unit() {
+        let (me, anchor) = (100, 99);
+        let caller = above(500, &["perl", "orphan.pl"]);
+        let shell = [
+            above(400, &["bash"]),
+            above(300, &["sshd: mahesh"]),
+            above(1, &["/sbin/init"]),
+        ];
+        let chain = |first: Above| {
+            let mut chain = vec![first];
+            chain.extend_from_slice(&shell);
+            chain
+        };
+        // Another run's supervisor, built in or as killhookd.
+        for supervisor in [
+            above(
+                200,
+                &[
+                    "/usr/bin/violetfish",
+                    "__supervise",
+                    "--name",
+                    "anl://t/b/r-2",
+                ],
+            ),
+            above(
+                200,
+                &[
+                    "/usr/local/bin/killhookd",
+                    "supervise",
+                    "--name",
+                    "anl://t/b/r-2",
+                ],
+            ),
+        ] {
+            assert!(
+                another_run_above(&caller, &chain(supervisor.clone()), me, anchor, "r-1"),
+                "{supervisor:?}"
+            );
+        }
+        // Another run's anchor: observed tracking, where the orphan's parent
+        // is the anchor.
+        let other_anchor = above(201, &["vf", "killhook", "run", "--name", "b", "--", "perl"]);
+        assert!(another_run_above(
+            &caller,
+            &chain(other_anchor),
+            me,
+            anchor,
+            "r-1"
+        ));
+        // Another run's unit, with systemd: the orphan's parent is the user
+        // manager.
+        let systemd = [above(250, &["/usr/lib/systemd/systemd", "--user"])];
+        assert!(another_run_above(
+            &in_unit("killhook-r-2.service"),
+            &systemd,
+            me,
+            anchor,
+            "r-1"
+        ));
+        // Not another run's: an ordinary shell's process, and this run's own
+        // supervisor, anchor and unit.
+        assert!(!another_run_above(&caller, &shell, me, anchor, "r-1"));
+        let own = [
+            above(me, &["/usr/bin/violetfish", "__supervise"]),
+            above(anchor, &["vf", "killhook", "run", "--", "sh"]),
+        ];
+        assert!(!another_run_above(&caller, &own, me, anchor, "r-1"));
+        assert!(!another_run_above(
+            &in_unit("killhook-r-1.service"),
+            &systemd,
+            me,
+            anchor,
+            "r-1"
+        ));
+        // Names that only look like one: words later in a command line,
+        // and a unit name that is not a run's.
+        let lookalikes = [
+            above(410, &["tail", "-f", "__supervise"]),
+            above(411, &["bash", "-c", "vf killhook run -- sh"]),
+            above(412, &["killhookd", "status", "supervise"]),
+        ];
+        assert!(!another_run_above(&caller, &lookalikes, me, anchor, "r-1"));
+        assert!(!another_run_above(
+            &in_unit("killhook-helper.timer"),
+            &systemd,
+            me,
+            anchor,
+            "r-1"
+        ));
+    }
+
+    /// A supervisor for the tests below, of a run `anl://tester/agent/r-1`
+    /// under `root`.
+    fn test_shared(tag: &str) -> (PathBuf, Arc<Shared>) {
+        let root = std::env::temp_dir().join(format!("kh-sup-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state").display().to_string();
+        let sock = root.join("sock").display().to_string();
+        let work = root.display().to_string();
+        let args: Vec<String> = [
+            "--name",
+            "anl://tester/agent/r-1",
+            "--run-id",
+            "r-1",
+            "--workspace",
+            &work,
+            "--state-dir",
+            &state,
+            "--sock-dir",
+            &sock,
+            "--",
+            "true",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (paths, spec) = parse_args(&args).unwrap();
+        paths.ensure().unwrap();
+        let shared = Arc::new(Shared {
+            spec,
+            paths,
+            primary: std::process::id() as i32,
+            started_at: rfc3339(now_ms()),
+            tracker: Tracker::new(Mode::Observed, "r-1"),
+            state: Mutex::new(NameState::Running),
+            children: Mutex::new(Vec::new()),
+            op: Mutex::new(()),
+            insiders: AtomicUsize::new(0),
+            outsiders: AtomicUsize::new(0),
+            reads_for_callers: AtomicU64::new(0),
+            applied: Mutex::new(BTreeSet::new()),
+            last_stop: AtomicU64::new(0),
+            proxy: None,
+            halt: Mutex::new(None),
+            start_reports: Mutex::new(Vec::new()),
+        });
+        (root, shared)
+    }
+
+    /// #62: a record whose signature does not verify is refused without
+    /// waiting for the operation lock, so a stream of them cannot delay
+    /// the operator's own order behind it.
+    #[test]
+    fn an_order_or_reset_that_does_not_verify_is_refused_while_the_lock_is_held() {
+        let (root, shared) = test_shared("verify-first");
+        let held = shared.op.lock().unwrap();
+        for request in [
+            json!({ "op": "order" }),
+            json!({ "op": "order", "jws": "not.a.jws" }),
+            json!({ "op": "reset", "jws": "e30.e30.AAAA" }),
+        ] {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let worker = {
+                let shared = Arc::clone(&shared);
+                thread::spawn(move || handle(&shared, theirs))
+            };
+            writeln!(&ours, "{request}").unwrap();
+            ours.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&ours);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            assert_eq!(first.trim(), r#"{"received":true}"#, "{request}");
+            let mut reply = String::new();
+            let read = reader.read_line(&mut reply);
+            assert!(
+                read.is_ok_and(|n| n > 0),
+                "{request}: no refusal while the lock was held"
+            );
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["ok"], false, "{request}: {reply}");
+            worker.join().unwrap();
+        }
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// D-191, D-196: `--mcp <route>` marks a checked route as an MCP
     /// endpoint, `--mcp-drain` bounds a released call's drain, 5 minutes by
