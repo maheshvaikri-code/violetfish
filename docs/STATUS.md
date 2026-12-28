@@ -396,7 +396,8 @@ Before, send to receipt grew with the latch files, from the gate's release readi
   - **After the change, in WSL.** CA2 to CA4 passed, killhookd's unit tests 169 passed, and fmt and clippy are clean. The whole workspace failed the same tests as main at 777ec03, which WSL cannot run contained, plus CA1 alone, which needs a contained run.
   - **One test change.** CA1 is ignored on macOS, in its own commit (`6514532`), for the gap below.
 - **Not tested.**
-  - **CA1 after the change.** It has not yet run on Aroora or CI, so the change is not yet shown to make it pass.
+  - **CA1 after the change.** It passed on CI's three Linux jobs (default, `1` and observed tracking) on pull request #123. It has not run on Aroora.
+  - **CA4 on macOS.** CI's macOS runner failed its own precondition: the connections' read timeout ran out before all 64 held a slot, since classifying a caller reads the process table there. The test now keeps them open and waits for `busy` (`3623ab4`, a test change in its own commit).
   - **The full check.** Not yet run; Aroora is in use for AgentOutlaw's sweep.
   - **macOS.** Nothing is added there. An orphan there has only `launchd` above it, so it is still taken for the operator and can read another run's status. Orders and resets still need an enrolled key (THREAT-MODEL, "Not defended").
   - **`--observed` runs.** An agent of an `--observed` run that calls a supervisor under another state directory: an observed run's processes are under its anchor, so the rule should apply, but no test covers it.
