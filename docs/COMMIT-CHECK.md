@@ -35,7 +35,7 @@ The draft lists the commit check's default times as provisional until implementa
 | Released calls | `vf killhook calls <name or prefix>` lists each released call with its class, the time it was released, its last verdict, and its outcome or "unknown", read from the audit log. Human-readable and `--json` |
 | Times | Every time is an option, with the draft's default: go validity, token expiry, tries, wait limit, final hold; and the commit delay, the owner's 3 s |
 | The reference receiving system | A separate crate and binary, `kh-receiver`, sharing no code with KillHook's crates. Its one action writes a line in a decoy directory. It honours tokens as §8.4 to §8.7 require |
-| Action classes (§8.3) | `pending` and `final` are built. `leased` and `compensable` are refused at start with "not implemented" |
+| Action classes (§8.3) | `pending` and `final` are built. `leased` and `compensable` are refused at start with "not implemented". (Lifted by item X4, D-200: both are built as `docs/LEASED-COMPENSABLE.md` designs them, on 27 December 2026) |
 | Open issues in the draft | Five provisional choices: checks and outcomes carried by HTTP `POST`; the action digested over method, request target and body; a verdict bound to its check through `ext` and the connection it came on; a pending call confirmed by the receiving system's own go after its own commit delay; steps numbered by the receiving system |
 | Reach | A contained agent cannot connect to the check service or to the receiving system: `--check` is refused when either's port is one the agent may connect to |
 | Platform | Linux, contained runs only, as for held keys |

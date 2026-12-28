@@ -34,10 +34,34 @@ pub struct Options {
     pub input_required: bool,
 }
 
+/// The options of `kh-receiver` this server passes to its parser: an
+/// allow-list. `kh-receiver`'s options for leased and compensable calls and
+/// their undo (`--warden-credential-env`, `--lease-term`, `--lease-renew`,
+/// `--lease-duration`) are not among them: this server does not carry out
+/// those calls, so it refuses the options rather than take them in silence.
+const PASSED: &[&str] = &[
+    "--listen",
+    "--address-file",
+    "--decoy-dir",
+    "--warden-key",
+    "--check-address",
+    "--credential-env",
+    "--plain-credential-env",
+    "--also-listen",
+    "--event-log",
+    "--go-validity",
+    "--tries",
+    "--wait-limit",
+    "--commit-delay",
+    "--answer-timeout",
+    "--recheck",
+];
+
 /// Parses the arguments after the program name. An error is a usage error.
-/// This server's own options are taken out; every other option, with the
-/// value that follows it, goes to `kh-receiver`'s parser, as every option
-/// of `kh-receiver` takes one value.
+/// This server's own options are taken out; every other option of
+/// `kh-receiver`'s that it passes (`PASSED`), with the value that follows
+/// it, goes to `kh-receiver`'s parser, as every option of `kh-receiver`
+/// takes one value. Another option of `kh-receiver`'s is refused by name.
 pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut respond = None;
     let mut input_required = false;
@@ -61,6 +85,12 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                     return Err("--input-required is given more than once".into());
                 }
                 input_required = true;
+            }
+            option if kh_receiver::config::is_option(option) && !PASSED.contains(&option) => {
+                return Err(format!(
+                    "{option} is an option of kh-receiver that kh-mcp-receiver does not take: \
+                     it carries out no leased or compensable call and no undo"
+                ));
             }
             _ => {
                 rest.push(arg.clone());
@@ -124,6 +154,21 @@ mod tests {
         assert_eq!(parse(&args(&[])).unwrap().base.times.commit_delay_ms, 3000);
         assert!(parse(&args(&["--also-listen", "0.0.0.0:20003"])).is_err());
         assert!(parse(&args(&["--bogus", "1"])).is_err());
+    }
+
+    #[test]
+    fn kh_receivers_lease_and_undo_options_are_refused_by_name() {
+        for option in [
+            "--warden-credential-env",
+            "--lease-term",
+            "--lease-renew",
+            "--lease-duration",
+        ] {
+            let error = parse(&args(&[option, "1000"])).unwrap_err();
+            assert!(error.contains(option), "{option}: {error}");
+        }
+        // Every option passed is one kh-receiver takes.
+        assert!(PASSED.iter().all(|o| kh_receiver::config::is_option(o)));
     }
 
     #[test]

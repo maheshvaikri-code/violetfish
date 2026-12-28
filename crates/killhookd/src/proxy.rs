@@ -451,6 +451,10 @@ fn model_in_path(rest: &str) -> Option<String> {
 pub enum Class {
     Pending,
     Final,
+    /// The effect lasts only while the receiving system renews it (D-201).
+    Leased,
+    /// An undo step is recorded and is run on a kill (D-204).
+    Compensable,
 }
 
 impl Class {
@@ -458,13 +462,78 @@ impl Class {
         match self {
             Class::Pending => "pending",
             Class::Final => "final",
+            Class::Leased => "leased",
+            Class::Compensable => "compensable",
         }
     }
 }
 
-/// Parses `<route>=<class>` for `--check`. Only `pending` and `final` are
-/// built; `leased` and `compensable` are refused (D-79), and so are the two
-/// providers' routes, which check no tokens (D-76).
+/// The undo action a compensable route names (`run --undo`, D-204): the
+/// receiving system's method and a path holding `{call_id}` once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undo {
+    pub method: String,
+    pub path: String,
+}
+
+impl Undo {
+    /// The undo's URL for one call: the route's upstream, then the path
+    /// with the call's identifier filled in. Nothing else is substituted.
+    pub fn url(&self, upstream: &str, call_id: &str) -> String {
+        format!(
+            "{}{}",
+            upstream.trim_end_matches('/'),
+            self.path.replacen(UNDO_CALL_ID, call_id, 1)
+        )
+    }
+}
+
+/// What an undo template's path holds exactly once (D-204).
+const UNDO_CALL_ID: &str = "{call_id}";
+
+/// Parses `--undo <route>=<METHOD> <path>` (D-204), an allow-list: the
+/// method is POST or DELETE; the path starts with `/`, holds `{call_id}`
+/// exactly once, and has no query, fragment, space or other brace.
+pub fn parse_undo(text: &str) -> Result<(String, Undo), String> {
+    let refused = |why: &str| format!("--undo {text}: {why}");
+    let (route, template) = text
+        .split_once('=')
+        .ok_or_else(|| refused("expected <route>=<METHOD> <path>"))?;
+    if route.is_empty() {
+        return Err(refused("no route is named"));
+    }
+    let (method, path) = template
+        .split_once(' ')
+        .ok_or_else(|| refused("expected <METHOD> <path>"))?;
+    if !matches!(method, "POST" | "DELETE") {
+        return Err(refused("the method must be POST or DELETE"));
+    }
+    if !path.starts_with('/') {
+        return Err(refused("the path must start with /"));
+    }
+    if path.matches(UNDO_CALL_ID).count() != 1 {
+        return Err(refused("the path must hold {call_id} exactly once"));
+    }
+    let rest = path.replacen(UNDO_CALL_ID, "", 1);
+    let allowed =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~' | b'%');
+    if !rest.bytes().all(allowed) {
+        return Err(refused(
+            "the path may hold only letters, digits, / - . _ ~ % and {call_id}: no query, fragment or space",
+        ));
+    }
+    Ok((
+        route.to_string(),
+        Undo {
+            method: method.to_string(),
+            path: path.to_string(),
+        },
+    ))
+}
+
+/// Parses `<route>=<class>` for `--check`: `pending`, `final`, `leased` or
+/// `compensable` (D-200). The two providers' routes are refused, since they
+/// check no tokens (D-76).
 pub fn parse_check(text: &str) -> Result<(String, Class), String> {
     let (route, class) = text
         .split_once('=')
@@ -477,11 +546,10 @@ pub fn parse_check(text: &str) -> Result<(String, Class), String> {
     match class {
         "pending" => Ok((route.to_string(), Class::Pending)),
         "final" => Ok((route.to_string(), Class::Final)),
-        "leased" | "compensable" => Err(format!(
-            "--check {text}: the {class} class is not implemented (D-79)"
-        )),
+        "leased" => Ok((route.to_string(), Class::Leased)),
+        "compensable" => Ok((route.to_string(), Class::Compensable)),
         other => Err(format!(
-            "--check {text}: `{other}` is not an action class: pending or final"
+            "--check {text}: `{other}` is not an action class: pending, final, leased or compensable"
         )),
     }
 }
@@ -546,6 +614,8 @@ pub struct Config {
     /// Routes whose calls the commit check's gate releases, with their
     /// action class (`docs/COMMIT-CHECK.md`, part 1).
     pub checks: Vec<(String, Class)>,
+    /// The undo action of each compensable route (D-204).
+    pub undos: Vec<(String, Undo)>,
     /// How long a final call is held at the gate before release (D-80).
     pub final_hold_ms: u64,
     /// How long after release a call token may first be presented.
@@ -1648,7 +1718,7 @@ fn percent_decoded(text: &str) -> Vec<u8> {
 
 /// Headers that belong to one connection and are not passed on.
 /// The header field that carries a call token over HTTP (§8.4).
-const CALL_TOKEN: &str = "killhook-call-token";
+pub(crate) const CALL_TOKEN: &str = "killhook-call-token";
 
 /// Releases one call on a checked route: holds a final call for the final
 /// hold; refuses it if the run is held or killed; signs its call token;
@@ -1669,6 +1739,7 @@ fn release(
     method: &str,
     body: &[u8],
     url: &str,
+    undo: Option<(&Undo, &str)>,
 ) -> Result<(String, String), NotReleased> {
     use sha2::{Digest, Sha256};
     if class == Class::Final && state.config.final_hold_ms > 0 {
@@ -1719,19 +1790,21 @@ fn release(
         "class": class.as_str(),
         "expires_at": crate::util::rfc3339(now + state.config.token_expiry_ms),
     });
+    let mut record = json!({
+        "type": "call_released",
+        "call_id": id,
+        "name": gate.name,
+        "class": class.as_str(),
+        "digest": digest,
+        "at": crate::util::rfc3339(now),
+    });
+    // A compensable call's undo action, which the agent cannot change: the
+    // operator's template, filled in with this call's identifier (D-204).
+    if let (Class::Compensable, Some((undo, upstream))) = (class, undo) {
+        record["undo"] = json!({ "method": undo.method, "url": undo.url(upstream, &id) });
+    }
     // Logged before the call leaves: the check service relies on it.
-    crate::audit::append(
-        &gate.paths,
-        &json!({
-            "type": "call_released",
-            "call_id": id,
-            "name": gate.name,
-            "class": class.as_str(),
-            "digest": digest,
-            "at": crate::util::rfc3339(now),
-        }),
-    )
-    .map_err(|e| NotReleased {
+    crate::audit::append(&gate.paths, &record).map_err(|e| NotReleased {
         message: format!("the release could not be logged ({e}), so this call was not released"),
         reason: Refused::ReleaseUnlogged,
         order: None,
@@ -2135,7 +2208,21 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
                 None => (Vec::new(), 0),
             };
             let digested_body = if mcp_call.is_some() { &digested } else { &body };
-            match release(state, gate, class, &request.method, digested_body, &url) {
+            let undo = state
+                .config
+                .undos
+                .iter()
+                .find(|(undone, _)| undone == route)
+                .map(|(_, undo)| (undo, upstream.as_str()));
+            match release(
+                state,
+                gate,
+                class,
+                &request.method,
+                digested_body,
+                &url,
+                undo,
+            ) {
                 Ok((call_id, signed)) => {
                     if mcp_call.is_some() {
                         body = crate::mcp::put_token(&digested, at, &signed);
@@ -4682,6 +4769,127 @@ mod tests {
         assert!(answered.starts_with("HTTP/1.1 502"), "{answered}");
         assert_eq!(entries(&gate, "call_released").len(), 1);
         assert!(entries(&gate, "call_closed").is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // ---- X4: leased and compensable routes (D-200, D-204) ----
+
+    /// D-200, D-204: the four classes are parsed; an undo template is
+    /// `<route>=<METHOD> <path>` with the method POST or DELETE and a path
+    /// that starts with `/`, holds `{call_id}` exactly once, and has no
+    /// query, fragment or space. Everything else is refused.
+    #[test]
+    fn the_four_classes_are_parsed_and_an_undo_template_is_an_allow_list() {
+        assert_eq!(
+            parse_check("recv=leased").unwrap(),
+            ("recv".to_string(), Class::Leased)
+        );
+        assert_eq!(
+            parse_check("recv=compensable").unwrap(),
+            ("recv".to_string(), Class::Compensable)
+        );
+        assert_eq!(Class::Leased.as_str(), "leased");
+        assert_eq!(Class::Compensable.as_str(), "compensable");
+        let (route, undo) = parse_undo("recv=POST /undo/{call_id}").unwrap();
+        assert_eq!(route, "recv");
+        assert_eq!(
+            undo,
+            Undo {
+                method: "POST".to_string(),
+                path: "/undo/{call_id}".to_string()
+            }
+        );
+        assert_eq!(
+            undo.url("http://127.0.0.1:7171", "c-1"),
+            "http://127.0.0.1:7171/undo/c-1"
+        );
+        assert_eq!(
+            undo.url("http://127.0.0.1:7171/", "c-1"),
+            "http://127.0.0.1:7171/undo/c-1"
+        );
+        let (_, undo) = parse_undo("recv=DELETE /items/{call_id}/effect").unwrap();
+        assert_eq!(undo.method, "DELETE");
+        for refused in [
+            "recv=GET /undo/{call_id}",
+            "recv=post /undo/{call_id}",
+            "recv=POST /undo",
+            "recv=POST /undo/{call_id}/{call_id}",
+            "recv=POST",
+            "recv=POST undo/{call_id}",
+            "recv=POST /undo/{call_id}?key=1",
+            "recv=POST /undo/{call_id}#x",
+            "recv=POST /undo/{call_id} more",
+            "recv POST /undo/{call_id}",
+            "=POST /undo/{call_id}",
+        ] {
+            let error = parse_undo(refused).unwrap_err();
+            assert!(error.contains("--undo"), "{refused}: {error}");
+        }
+    }
+
+    /// D-204: a compensable call's release record names its undo action,
+    /// the route's upstream with the call's identifier filled in, and its
+    /// token's class is `compensable`. A leased call is released as leased,
+    /// and neither it nor a final call has an `undo` member.
+    #[test]
+    fn a_compensable_calls_release_names_its_undo_and_a_leased_call_is_released_as_leased() {
+        let (gate, root) = mcp_gate("x4-classes");
+        let (port, seen, _) = mcp_upstream(Arc::new(|_: &Seen, writer: &mut TcpStream| {
+            json_answer(writer, r#"{"ok":true}"#)
+        }));
+        let upstream = format!("http://127.0.0.1:{port}");
+        let (proxy, _) = Proxy::start(Config {
+            upstreams: vec![
+                ("comp".into(), upstream.clone()),
+                ("lease".into(), upstream.clone()),
+                ("fin".into(), upstream.clone()),
+            ],
+            checks: vec![
+                ("comp".into(), Class::Compensable),
+                ("lease".into(), Class::Leased),
+                ("fin".into(), Class::Final),
+            ],
+            undos: vec![(
+                "comp".into(),
+                Undo {
+                    method: "POST".into(),
+                    path: "/undo/{call_id}".into(),
+                },
+            )],
+            final_hold_ms: 0,
+            token_expiry_ms: DEFAULT_TOKEN_EXPIRY_MS,
+            gate: Some(gate.clone()),
+            ..Config::default()
+        })
+        .unwrap();
+        for route in ["comp", "lease", "fin"] {
+            let answered = answer(proxy.port(), &call(route, "v1/act"));
+            assert!(answered.starts_with("HTTP/1.1 200"), "{route}: {answered}");
+        }
+        let released = entries(&gate, "call_released");
+        assert_eq!(released.len(), 3, "{released:?}");
+        let classes: Vec<&Value> = released.iter().map(|r| &r["class"]).collect();
+        assert_eq!(classes, ["compensable", "leased", "final"], "{released:?}");
+        let id = released[0]["call_id"].as_str().unwrap();
+        assert_eq!(
+            released[0]["undo"],
+            json!({ "method": "POST", "url": format!("{upstream}/undo/{id}") })
+        );
+        assert!(released[1].get("undo").is_none(), "{released:?}");
+        assert!(released[2].get("undo").is_none(), "{released:?}");
+        // Each token carries its call's class.
+        for (release, class) in released.iter().zip(["compensable", "leased", "final"]) {
+            let got = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+            let token = got
+                .headers
+                .iter()
+                .find(|(name, _)| name == CALL_TOKEN)
+                .map(|(_, value)| value.clone())
+                .expect("a call token");
+            let payload = crate::warden::verify(&gate.key.public_b64(), &token).unwrap();
+            assert_eq!(payload["class"], class);
+            assert_eq!(payload["id"], release["call_id"]);
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

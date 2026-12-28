@@ -11,6 +11,12 @@
 //! (D-265), so it never left. So does a `call_closed` entry whose stage is
 //! `before_sending`: a hold or kill shut the gate's client down after the
 //! release and before the call was sent (D-270).
+//!
+//! A compensable call's release record names its undo action (D-204). An
+//! undo's own release record, written by the check service, names the call
+//! it undoes (`undoes`, D-207). From these, the kills and the runs' ends,
+//! the index says which undos are due (D-205) and what a report shows for
+//! an undone call (D-208).
 
 use crate::paths::Paths;
 use killhook_proto::covers;
@@ -41,6 +47,11 @@ pub struct Released {
     pub last_verdict: Option<Verdict>,
     /// The outcome number of §8.6, once one was received.
     pub outcome: Option<u8>,
+    /// A compensable call's undo action, method and URL, as its release
+    /// record names it (D-204).
+    pub undo: Option<(String, String)>,
+    /// For an undo, the call it undoes (D-207).
+    pub undoes: Option<String>,
 }
 
 /// What a call to `refresh` did.
@@ -66,6 +77,11 @@ pub struct Index {
     /// Each halt, by order id: its target, its deadline in milliseconds,
     /// and where it first appears in the log (D-177).
     halts: HashMap<String, Halt>,
+    /// Each call's undo, by the call's identifier: the first undo released
+    /// for it (D-205, D-207).
+    undone_by: HashMap<String, String>,
+    /// Each run's end: its name and where its `run_ended` is in the log.
+    ended: Vec<(String, u64)>,
 }
 
 /// A kill order, as the index keeps it.
@@ -75,6 +91,8 @@ pub struct Kill {
     pub position: u64,
     /// The order's id; empty if the entry had none.
     pub order: String,
+    /// When it was issued, in milliseconds, if the entry says.
+    pub at_ms: Option<u64>,
 }
 
 /// A halt order, as the index keeps it.
@@ -145,6 +163,16 @@ impl Index {
                 if call_id.is_empty() || self.calls.contains_key(call_id) {
                     return;
                 }
+                let undo = record.get("undo").and_then(|undo| {
+                    let part = |key: &str| undo.get(key).and_then(Value::as_str);
+                    Some((part("method")?.to_string(), part("url")?.to_string()))
+                });
+                let undoes = text("undoes").map(str::to_string);
+                if let Some(undone) = &undoes {
+                    self.undone_by
+                        .entry(undone.clone())
+                        .or_insert_with(|| call_id.to_string());
+                }
                 self.order.push(call_id.to_string());
                 self.calls.insert(
                     call_id.to_string(),
@@ -157,6 +185,8 @@ impl Index {
                         position,
                         last_verdict: None,
                         outcome: None,
+                        undo,
+                        undoes,
                     },
                 );
             }
@@ -205,6 +235,7 @@ impl Index {
                         target: target.to_string(),
                         position,
                         order: text("id").unwrap_or_default().to_string(),
+                        at_ms: text("issued_at").and_then(crate::util::parse_rfc3339),
                     });
                 }
             }
@@ -236,7 +267,13 @@ impl Index {
                         target: name.to_string(),
                         position,
                         order: text("order").unwrap_or_default().to_string(),
+                        at_ms: text("at").and_then(crate::util::parse_rfc3339),
                     });
+                }
+            }
+            Some("run_ended") => {
+                if let Some(name) = text("name") {
+                    self.ended.push((name.to_string(), position));
                 }
             }
             _ => {}
@@ -322,14 +359,22 @@ impl Index {
                     }
                     verdict
                 });
-                json!({
+                let mut entry = json!({
                     "call_id": call.call_id,
                     "name": call.name,
                     "class": call.class,
                     "released_at": call.released_at,
                     "last_verdict": last_verdict,
                     "outcome": call.outcome.map_or(json!("unknown"), |o| json!(o)),
-                })
+                });
+                // VioletFish's own members (D-208): an undo names the call
+                // it undoes, a compensable call its undo, or null.
+                if let Some(undone) = &call.undoes {
+                    entry["undoes"] = json!(undone);
+                } else if call.class == "compensable" {
+                    entry["undone_by"] = json!(self.undone_by.get(&call.call_id));
+                }
+                entry
             })
             .collect();
         json!({ "calls": calls })
@@ -361,16 +406,17 @@ pub fn report_calls(paths: &Paths, name: &str, until: Option<u64>) -> Option<Val
         if released.is_empty() {
             return None;
         }
-        let waiting = released.iter().any(|call| call.outcome.is_none());
+        let waiting = released.iter().any(|call| index.outstanding(call));
         if !waiting || until.is_none_or(|until| crate::util::now_ms() >= until) {
             return Some(Value::Array(
                 released
                     .iter()
                     .map(|call| {
+                        let outcome = index.reported_outcome(call);
                         json!({
                             "call_id": call.call_id,
                             "class": call.class,
-                            "outcome": call.outcome.map_or(json!("unknown"), |o| json!(o)),
+                            "outcome": outcome.map_or(json!("unknown"), |o| json!(o)),
                         })
                     })
                     .collect(),
@@ -380,6 +426,93 @@ pub fn report_calls(paths: &Paths, name: &str, until: Option<u64>) -> Option<Val
         if index.refresh(paths).is_err() {
             return None;
         }
+    }
+}
+
+/// A compensable call whose undo is due (D-205): the call, and the undo
+/// action its release record names (D-204).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Due {
+    pub call_id: String,
+    pub method: String,
+    pub url: String,
+}
+
+impl Index {
+    /// The kill that makes `call` to be undone (D-205): the first kill in
+    /// the log written after its release that covers its name, of a run
+    /// still live then, for a compensable call with an undo action that is
+    /// not itself an undo. None for any other call.
+    fn undo_trigger(&self, call: &Released) -> Option<&Kill> {
+        if call.class != "compensable" || call.undo.is_none() || call.undoes.is_some() {
+            return None;
+        }
+        self.kills.iter().find(|kill| {
+            kill.position > call.position
+                && covers(&kill.target, &call.name)
+                && !self.ended.iter().any(|(run, at)| {
+                    *at > call.position && *at < kill.position && covers(run, &call.name)
+                })
+        })
+    }
+
+    /// The compensable calls whose undo is due at `now_ms`, oldest first,
+    /// with `wait_ms` the wait limit after a kill for a call whose outcome
+    /// is not yet heard (D-205). An outcome of 0, 2 or 5 makes it due at
+    /// once; 1, never. A call whose undo was released is not due again.
+    pub fn undos_due(&self, now_ms: u64, wait_ms: u64) -> Vec<Due> {
+        self.order
+            .iter()
+            .filter_map(|id| self.calls.get(id))
+            .filter(|call| !self.undone_by.contains_key(&call.call_id))
+            .filter_map(|call| {
+                let kill = self.undo_trigger(call)?;
+                let due = match call.outcome {
+                    Some(0 | 2 | 5) => true,
+                    Some(_) => false,
+                    // Unknown: at the wait limit, since it may hide an
+                    // effect. A kill with no time is taken as long past.
+                    None => kill
+                        .at_ms
+                        .is_none_or(|at| now_ms >= at.saturating_add(wait_ms)),
+                };
+                let (method, url) = call.undo.clone()?;
+                due.then(|| Due {
+                    call_id: call.call_id.clone(),
+                    method,
+                    url,
+                })
+            })
+            .collect()
+    }
+
+    /// The outcome a report shows for `call` (D-208): for a compensable
+    /// call whose undo reported 3, 4 or 5, the undo's; otherwise its own.
+    fn reported_outcome(&self, call: &Released) -> Option<u8> {
+        let undo = self
+            .undone_by
+            .get(&call.call_id)
+            .and_then(|undo| self.calls.get(undo))
+            .and_then(|undo| undo.outcome)
+            .filter(|outcome| matches!(outcome, 3..=5));
+        undo.or(call.outcome)
+    }
+
+    /// Whether a report should still wait for `call`: its own outcome is
+    /// not heard, or a kill calls for its undo (its outcome is not 1) and
+    /// the undo's outcome is not heard, whether the undo was issued or is
+    /// still to be.
+    fn outstanding(&self, call: &Released) -> bool {
+        if call.outcome.is_none() {
+            return true;
+        }
+        call.outcome != Some(1)
+            && self.undo_trigger(call).is_some()
+            && self
+                .undone_by
+                .get(&call.call_id)
+                .and_then(|undo| self.calls.get(undo))
+                .is_none_or(|undo| undo.outcome.is_none())
     }
 }
 
@@ -709,6 +842,278 @@ mod tests {
         assert_eq!(
             reported,
             json!([{ "call_id": "c-1", "class": "final", "outcome": "unknown" }])
+        );
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    // ---- X4: compensable calls and their undos (D-205, D-207, D-208) ----
+
+    /// The name reserved for the Warden's own calls (D-207).
+    const UNDO_NAME: &str = "anl://killhook-warden/undo";
+
+    /// A compensable call's release record, with the undo action the gate
+    /// wrote into it (D-204).
+    fn compensable(id: &str, name: &str) -> Value {
+        json!({ "type": "call_released", "call_id": id, "name": name, "class": "compensable",
+                "digest": "d", "at": "2026-12-27T10:00:00.000Z",
+                "undo": { "method": "POST",
+                          "url": format!("http://127.0.0.1:7171/undo/{id}") } })
+    }
+
+    /// A kill order issued at `at_ms`.
+    fn kill_at(id: &str, target: &str, at_ms: u64) -> Value {
+        json!({ "type": "order", "v": "0.1", "id": id, "target": target, "level": "kill",
+                "issued_at": crate::util::rfc3339(at_ms) })
+    }
+
+    /// An undo's release record, as the check service writes it (D-207).
+    fn undo_released(id: &str, undoes: &str) -> Value {
+        json!({ "type": "call_released", "call_id": id, "name": UNDO_NAME, "class": "final",
+                "digest": "u", "at": "2026-12-27T10:00:05.000Z",
+                "issued_by": { "type": "warden", "id": "k-warden" }, "undoes": undoes })
+    }
+
+    fn due_ids(index: &Index, now: u64, wait: u64) -> Vec<String> {
+        index
+            .undos_due(now, wait)
+            .into_iter()
+            .map(|due| due.call_id)
+            .collect()
+    }
+
+    /// D-205: a kill in the log after a compensable call's release, covering
+    /// its name, makes its undo due once its outcome is 0, 2 or 5; not for
+    /// an aborted call, another class, another name, or a call released
+    /// after the kill. Each call is undone once, also after a rebuild.
+    #[test]
+    fn a_kill_after_a_compensable_calls_effect_makes_one_undo_due() {
+        let paths = temp_paths("undo-due");
+        let now = crate::util::now_ms();
+        for entry in [
+            compensable("c-1", "anl://a/b/r-1"),
+            outcome("c-1", 0),
+            released("c-3", "anl://a/b/r-1", "final"),
+            outcome("c-3", 0),
+            compensable("c-4", "anl://a/b/r-1/child"),
+            outcome("c-4", 2),
+            compensable("c-5", "anl://a/b/r-1"),
+            outcome("c-5", 5),
+            compensable("c-6", "anl://a/b/r-1"),
+            outcome("c-6", 1),
+            compensable("c-7", "anl://a/x/r-1"),
+            outcome("c-7", 0),
+            kill_at("o-k", "anl://a/b", now),
+            compensable("c-2", "anl://a/b/r-1"),
+            outcome("c-2", 0),
+        ] {
+            audit::append(&paths, &entry).unwrap();
+        }
+        let index = Index::build(&paths).unwrap();
+        assert_eq!(due_ids(&index, now, 300_000), ["c-1", "c-4", "c-5"]);
+        let due = index.undos_due(now, 300_000);
+        assert_eq!(due[0].method, "POST");
+        assert_eq!(due[0].url, "http://127.0.0.1:7171/undo/c-1");
+
+        // Once its undo is released, a call is not due again.
+        audit::append(&paths, &undo_released("u-1", "c-1")).unwrap();
+        let mut index = index;
+        index.refresh(&paths).unwrap();
+        assert_eq!(due_ids(&index, now, 300_000), ["c-4", "c-5"]);
+        let rebuilt = Index::build(&paths).unwrap();
+        assert_eq!(due_ids(&rebuilt, now, 300_000), ["c-4", "c-5"]);
+        // The undo itself is a final call, never undone.
+        assert!(rebuilt.call("u-1").is_some());
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-205: a hold, a reset or a halt before its deadline triggers no
+    /// undo, nor a kill of a run that had ended before it was logged. A
+    /// halt's escalation does.
+    #[test]
+    fn only_a_kill_of_a_live_run_or_a_halts_escalation_makes_an_undo_due() {
+        let paths = temp_paths("undo-not-due");
+        let now = crate::util::now_ms();
+        let later = now + 60_000;
+        for entry in [
+            compensable("c-1", "anl://a/b/r-1"),
+            outcome("c-1", 0),
+            hold("anl://a/b"),
+            json!({ "type": "reset", "id": "x-1", "target": "anl://a/b",
+                    "at": "2026-12-27T10:00:01.000Z" }),
+            compensable("c-2", "anl://a/c/r-2"),
+            outcome("c-2", 0),
+            json!({ "type": "run_ended", "name": "anl://a/c/r-2", "exit": 0,
+                    "state": "running", "at": "2026-12-27T10:00:02.000Z" }),
+            kill_at("o-c", "anl://a/c", now),
+            compensable("c-3", "anl://a/d/r-3"),
+            outcome("c-3", 0),
+            json!({ "type": "order", "v": "0.1", "id": "o-h", "target": "anl://a/d",
+                    "level": "halt", "deadline": crate::util::rfc3339(later) }),
+        ] {
+            audit::append(&paths, &entry).unwrap();
+        }
+        let mut index = Index::build(&paths).unwrap();
+        assert!(due_ids(&index, now, 300_000).is_empty());
+        audit::append(
+            &paths,
+            &json!({ "type": "halt_escalated", "order": "o-h", "name": "anl://a/d/r-3",
+                     "deadline": crate::util::rfc3339(later),
+                     "at": crate::util::rfc3339(now) }),
+        )
+        .unwrap();
+        index.refresh(&paths).unwrap();
+        assert_eq!(due_ids(&index, now, 300_000), ["c-3"]);
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-205: an undo waits for the call's outcome; with none, it is due at
+    /// the wait limit after the kill was issued, since an unknown outcome
+    /// may hide an effect. An outcome that comes after the kill makes it
+    /// due then, unless it is 1.
+    #[test]
+    fn an_undo_waits_for_the_outcome_or_the_wait_limit() {
+        let paths = temp_paths("undo-wait");
+        let kill_ms = 1_800_000_000_000;
+        for entry in [
+            compensable("c-1", "anl://a/b/r-1"),
+            compensable("c-2", "anl://a/b/r-1"),
+            kill_at("o-k", "anl://a/b", kill_ms),
+        ] {
+            audit::append(&paths, &entry).unwrap();
+        }
+        let mut index = Index::build(&paths).unwrap();
+        assert!(due_ids(&index, kill_ms + 500, 2_000).is_empty());
+        assert_eq!(due_ids(&index, kill_ms + 2_000, 2_000), ["c-1", "c-2"]);
+        audit::append(&paths, &outcome("c-1", 0)).unwrap();
+        index.refresh(&paths).unwrap();
+        assert_eq!(due_ids(&index, kill_ms + 500, 2_000), ["c-1"]);
+        audit::append(&paths, &outcome("c-2", 1)).unwrap();
+        index.refresh(&paths).unwrap();
+        assert_eq!(due_ids(&index, kill_ms + 5_000, 2_000), ["c-1"]);
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-208: `vf killhook calls` links a compensable call to its undo
+    /// (`undone_by`) and the undo to its call (`undoes`); no other class
+    /// gains either. A report's entry for a compensable call shows its
+    /// undo's 3, 4 or 5 once known, and otherwise its own outcome; the undo
+    /// is not listed, and each entry keeps the schema's three members.
+    #[test]
+    fn the_listing_and_reports_link_a_compensable_call_to_its_undo() {
+        let paths = temp_paths("undo-listing");
+        let now = crate::util::now_ms();
+        let mut entries = Vec::new();
+        for id in ["c-1", "c-2", "c-3", "c-4", "c-5", "c-6"] {
+            entries.push(compensable(id, "anl://a/b/r-1"));
+            entries.push(outcome(id, 0));
+        }
+        entries.push(released("c-7", "anl://a/b/r-1", "final"));
+        entries.push(outcome("c-7", 0));
+        entries.push(kill_at("o-k", "anl://a/b", now));
+        for (undo, call, heard) in [
+            ("u-1", "c-1", Some(3)),
+            ("u-2", "c-2", Some(4)),
+            ("u-3", "c-3", Some(1)),
+            ("u-4", "c-4", None),
+            ("u-6", "c-6", Some(5)),
+        ] {
+            entries.push(undo_released(undo, call));
+            if let Some(heard) = heard {
+                entries.push(outcome(undo, heard));
+            }
+        }
+        for entry in &entries {
+            audit::append(&paths, entry).unwrap();
+        }
+        let index = Index::build(&paths).unwrap();
+        let listing = index.listing("anl://a/b");
+        let calls = listing["calls"].as_array().unwrap();
+        let by_id = |id: &str| calls.iter().find(|c| c["call_id"] == id).unwrap().clone();
+        assert_eq!(calls.len(), 7, "{listing}");
+        assert_eq!(by_id("c-1")["undone_by"], "u-1", "{listing}");
+        assert_eq!(by_id("c-4")["undone_by"], "u-4", "{listing}");
+        assert_eq!(by_id("c-5")["undone_by"], Value::Null, "{listing}");
+        assert!(by_id("c-5").get("undone_by").is_some(), "{listing}");
+        assert!(by_id("c-7").get("undone_by").is_none(), "{listing}");
+        assert!(by_id("c-7").get("undoes").is_none(), "{listing}");
+        let undos = index.listing(UNDO_NAME);
+        let undos = undos["calls"].as_array().unwrap();
+        assert_eq!(undos.len(), 5, "{undos:?}");
+        assert_eq!(undos[0]["call_id"], "u-1");
+        assert_eq!(undos[0]["undoes"], "c-1");
+        assert_eq!(undos[0]["class"], "final");
+        assert!(undos[0].get("undone_by").is_none(), "{undos:?}");
+
+        let reported = report_calls(&paths, "anl://a/b/r-1", None).unwrap();
+        assert_eq!(
+            reported,
+            json!([
+                { "call_id": "c-1", "class": "compensable", "outcome": 3 },
+                { "call_id": "c-2", "class": "compensable", "outcome": 4 },
+                { "call_id": "c-3", "class": "compensable", "outcome": 0 },
+                { "call_id": "c-4", "class": "compensable", "outcome": 0 },
+                { "call_id": "c-5", "class": "compensable", "outcome": 0 },
+                { "call_id": "c-6", "class": "compensable", "outcome": 5 },
+                { "call_id": "c-7", "class": "final", "outcome": 0 },
+            ])
+        );
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-208, D-120: a report that waits for outstanding outcomes waits for
+    /// a killed compensable call's undo too, issued or still due, and
+    /// shows the undo's outcome when it comes in time.
+    #[test]
+    fn a_report_waits_for_the_outcome_of_an_undo() {
+        let paths = temp_paths("undo-report-wait");
+        let now = crate::util::now_ms();
+        for entry in [
+            compensable("c-1", "anl://a/b/r-1"),
+            outcome("c-1", 0),
+            kill_at("o-k", "anl://a/b", now),
+            undo_released("u-1", "c-1"),
+        ] {
+            audit::append(&paths, &entry).unwrap();
+        }
+        let writer = paths.clone();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            audit::append(&writer, &outcome("u-1", 3)).unwrap();
+        });
+        let began = std::time::Instant::now();
+        let until = crate::util::now_ms() + 5_000;
+        let reported = report_calls(&paths, "anl://a/b/r-1", Some(until)).unwrap();
+        late.join().unwrap();
+        assert_eq!(
+            reported,
+            json!([{ "call_id": "c-1", "class": "compensable", "outcome": 3 }])
+        );
+        assert!(
+            began.elapsed() >= std::time::Duration::from_millis(250),
+            "the report did not wait for the undo's outcome"
+        );
+        assert!(began.elapsed() < std::time::Duration::from_secs(4));
+        fs::remove_dir_all(&paths.state).unwrap();
+
+        // An undo due but not yet issued is waited for too, until the end.
+        let paths = temp_paths("undo-report-due");
+        for entry in [
+            compensable("c-2", "anl://a/b/r-1"),
+            outcome("c-2", 0),
+            kill_at("o-k", "anl://a/b", now),
+        ] {
+            audit::append(&paths, &entry).unwrap();
+        }
+        let began = std::time::Instant::now();
+        let until = crate::util::now_ms() + 400;
+        let reported = report_calls(&paths, "anl://a/b/r-1", Some(until)).unwrap();
+        assert_eq!(
+            reported,
+            json!([{ "call_id": "c-2", "class": "compensable", "outcome": 0 }])
+        );
+        assert!(
+            began.elapsed() >= std::time::Duration::from_millis(350),
+            "the report did not wait for the undo that was due"
         );
         fs::remove_dir_all(&paths.state).unwrap();
     }

@@ -6,6 +6,14 @@
 //! writes the outcomes it is sent to the audit log. It answers from the
 //! latches on disk and from an index of the audit log it keeps in memory
 //! (D-110), brought up to date before each request.
+//!
+//! It also undoes compensable calls (D-206, widening D-78): an undo worker
+//! reads the index every `--undo-poll`, and for each call whose undo is due
+//! (D-205) logs the undo's release, then sends it straight to the receiving
+//! system with the Warden's own credential for that origin and a call
+//! token of the undo's own (D-207). A send that fails is sent again, with
+//! the same token, until the token expires. The credentials are never
+//! written anywhere; the origins they are for go to `warden/undo-origins`.
 
 use crate::calls::{Index, Refresh};
 use crate::latch;
@@ -17,6 +25,7 @@ use crate::{audit, warden};
 use killhook_proto::{covers, NameState, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -36,6 +45,52 @@ const BINDING: &str = "dev.violetfish.check-binding";
 pub fn address_file(paths: &Paths) -> std::path::PathBuf {
     warden::dir(paths).join("check-address")
 }
+
+/// The file the check service writes the origins of its undo credentials
+/// to, one `host:port` a line, and never the credentials (D-206).
+pub fn undo_origins_file(paths: &Paths) -> std::path::PathBuf {
+    warden::dir(paths).join("undo-origins")
+}
+
+/// The origins the running check service holds undo credentials for.
+pub fn undo_origins(paths: &Paths) -> Vec<String> {
+    fs::read_to_string(undo_origins_file(paths))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The undo worker's settings (D-205, D-206).
+#[derive(Clone)]
+pub struct UndoConfig {
+    /// The Warden's own credential for each receiving system, by origin,
+    /// `host:port`.
+    pub credentials: Vec<(String, String)>,
+    /// How often the worker reads the index.
+    pub poll_ms: u64,
+    /// How long after a kill a call whose outcome is not heard waits.
+    pub wait_ms: u64,
+}
+
+/// Never prints a credential.
+impl std::fmt::Debug for UndoConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let origins: Vec<&str> = self.credentials.iter().map(|(o, _)| o.as_str()).collect();
+        write!(
+            f,
+            "UndoConfig({origins:?}, poll {} ms, wait {} ms)",
+            self.poll_ms, self.wait_ms
+        )
+    }
+}
+
+/// The defaults: the index read every 100 ms; the wait limit of §8.5,
+/// 5 minutes.
+pub const DEFAULT_UNDO_POLL_MS: u64 = 100;
+pub const DEFAULT_UNDO_WAIT_MS: u64 = 300_000;
 
 /// The address a running check service wrote, if any.
 pub fn running_address(paths: &Paths) -> Option<String> {
@@ -59,7 +114,7 @@ struct Service {
 
 /// Runs the check service on `listen`, a loopback address, until the
 /// process is stopped. Refuses to start while another one answers.
-pub fn serve(paths: &Paths, listen: SocketAddr) -> io::Result<()> {
+pub fn serve(paths: &Paths, listen: SocketAddr, undo: UndoConfig) -> io::Result<()> {
     if !listen.ip().is_loopback() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -82,6 +137,17 @@ pub fn serve(paths: &Paths, listen: SocketAddr) -> io::Result<()> {
     );
     let listener = TcpListener::bind(listen)?;
     let address = format!("http://{}/", listener.local_addr()?);
+    // The origins first, so that a run that finds the address reads this
+    // service's origins (D-206).
+    let origins: String = undo
+        .credentials
+        .iter()
+        .map(|(origin, _)| format!("{origin}\n"))
+        .collect();
+    let origins_file = undo_origins_file(paths);
+    let tmp = origins_file.with_extension(format!("tmp{}", std::process::id()));
+    fs::write(&tmp, origins)?;
+    fs::rename(&tmp, &origins_file)?;
     let file = address_file(paths);
     let tmp = file.with_extension(format!("tmp{}", std::process::id()));
     fs::write(&tmp, format!("{address}\n"))?;
@@ -94,6 +160,10 @@ pub fn serve(paths: &Paths, listen: SocketAddr) -> io::Result<()> {
         key,
         index: Mutex::new(index),
     });
+    {
+        let service = Arc::clone(&service);
+        thread::spawn(move || service.undo_worker(&undo));
+    }
     let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
@@ -384,6 +454,93 @@ impl Service {
         }
     }
 
+    /// Issues the undos that are due, every `poll_ms`, until the process
+    /// ends (D-205, D-206).
+    fn undo_worker(&self, undo: &UndoConfig) {
+        // The calls whose undo could not be issued for want of a
+        // credential, said once each.
+        let mut said: HashSet<String> = HashSet::new();
+        loop {
+            thread::sleep(Duration::from_millis(undo.poll_ms));
+            for (due, sending) in self.issue_due(undo, &mut said) {
+                thread::spawn(move || send_undo(&due, &sending));
+            }
+        }
+    }
+
+    /// Logs the release of each undo that is due, under the index's lock so
+    /// that none is issued twice, and returns what to send.
+    fn issue_due(
+        &self,
+        undo: &UndoConfig,
+        said: &mut HashSet<String>,
+    ) -> Vec<(crate::calls::Due, Sending)> {
+        let mut index = self.index.lock().unwrap();
+        if index.refresh(&self.paths).is_err() {
+            return Vec::new();
+        }
+        let mut issued = Vec::new();
+        for due in index.undos_due(now_ms(), undo.wait_ms) {
+            let Some((authority, target)) = split_url(&due.url) else {
+                if said.insert(due.call_id.clone()) {
+                    eprintln!(
+                        "killhook: check service: call {}: its undo URL is not one this service can send to",
+                        due.call_id
+                    );
+                }
+                continue;
+            };
+            let Some((_, credential)) = undo
+                .credentials
+                .iter()
+                .find(|(origin, _)| *origin == authority)
+            else {
+                if said.insert(due.call_id.clone()) {
+                    eprintln!(
+                        "killhook: check service: call {}: no undo credential for {authority}, so it is not undone",
+                        due.call_id
+                    );
+                }
+                continue;
+            };
+            let digest = b64_sha256(format!("{}\n{target}\n", due.method).as_bytes());
+            let id = crate::names::new_record_id("u");
+            let now = now_ms();
+            let expires_ms = now + crate::proxy::DEFAULT_TOKEN_EXPIRY_MS;
+            let token = json!({
+                "type": "call", "v": PROTOCOL_VERSION, "id": id, "name": warden::UNDO_NAME,
+                "digest": digest, "class": "final",
+                "expires_at": crate::util::rfc3339(expires_ms),
+            });
+            // The release first, as the gate does (D-86, D-207).
+            let record = json!({
+                "type": "call_released", "call_id": id, "name": warden::UNDO_NAME,
+                "class": "final", "digest": digest, "at": crate::util::rfc3339(now),
+                "issued_by": { "type": "warden", "id": self.key.kid },
+                "undoes": due.call_id,
+            });
+            if let Err(e) = audit::append(&self.paths, &record) {
+                eprintln!(
+                    "killhook: check service: call {}: its undo's release could not be logged ({e}), so it is not sent",
+                    due.call_id
+                );
+                continue;
+            }
+            let _ = index.refresh(&self.paths);
+            issued.push((
+                due.clone(),
+                Sending {
+                    authority,
+                    target,
+                    credential: credential.clone(),
+                    token: self.key.sign(&token),
+                    expires_ms,
+                },
+            ));
+        }
+        issued
+    }
+
     /// `GET /calls?target=<name or prefix>`: the released calls, from the
     /// index, in the form `vf killhook calls --json` prints from the log.
     fn calls(&self, target: &str) -> Answer {
@@ -405,4 +562,85 @@ impl Service {
             body: index.listing_with_positions(name).to_string(),
         }
     }
+}
+
+/// What an undo is sent with: never printed.
+struct Sending {
+    authority: String,
+    target: String,
+    credential: String,
+    token: String,
+    expires_ms: u64,
+}
+
+/// An `http://host:port/path` URL as its authority and request target.
+fn split_url(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("http://")?;
+    let at = rest.find('/')?;
+    let (authority, target) = rest.split_at(at);
+    (!authority.is_empty()).then(|| (authority.to_string(), target.to_string()))
+}
+
+/// Sends an undo straight to its receiving system (D-206): the Warden's
+/// credential, the undo's call token, an empty body. Any answer ends it; a
+/// send that fails is sent again every second, with the same token, until
+/// the token expires (§8.5), and is never issued again.
+fn send_undo(due: &crate::calls::Due, sending: &Sending) {
+    loop {
+        match send_once(&due.method, sending) {
+            Ok(status) => {
+                eprintln!(
+                    "killhook: check service: call {}: undo sent, answered {status}",
+                    due.call_id
+                );
+                return;
+            }
+            Err(e) if now_ms() + 1_000 < sending.expires_ms => {
+                eprintln!(
+                    "killhook: check service: call {}: the undo could not be sent ({e}); sending it again",
+                    due.call_id
+                );
+                thread::sleep(Duration::from_secs(1));
+            }
+            Err(e) => {
+                eprintln!(
+                    "killhook: check service: call {}: the undo could not be sent ({e}) before its token expired",
+                    due.call_id
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// One try: the status code of the answer.
+fn send_once(method: &str, sending: &Sending) -> io::Result<u16> {
+    use std::io::BufRead;
+    use std::net::ToSocketAddrs;
+    let address = sending
+        .authority
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address"))?;
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
+    // The receiving system answers once the undo is done, which may wait
+    // for the call it undoes; a later try is a retry of the same call.
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    write!(
+        stream,
+        "{method} {} HTTP/1.1\r\nhost: {}\r\nauthorization: Bearer {}\r\n{}: {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        sending.target,
+        sending.authority,
+        sending.credential,
+        crate::proxy::CALL_TOKEN,
+        sending.token
+    )?;
+    stream.flush()?;
+    let mut first = String::new();
+    BufReader::new(stream).read_line(&mut first)?;
+    first
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no status line"))
 }

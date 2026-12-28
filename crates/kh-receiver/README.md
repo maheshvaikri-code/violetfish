@@ -13,10 +13,11 @@ It refuses to start when any address it would listen on has a port in the system
 ```
 kh-receiver --listen 127.0.0.1:<port> --decoy-dir <dir> --warden-key <file>
             --check-address http://127.0.0.1:<port>[/<path>] --credential-env <NAME>
-            [--plain-credential-env <NAME>] [--address-file <file>]
-            [--also-listen <IP>:<port>]... [--event-log <file>]
+            [--plain-credential-env <NAME>] [--warden-credential-env <NAME>]
+            [--address-file <file>] [--also-listen <IP>:<port>]... [--event-log <file>]
             [--go-validity <ms>] [--tries <n>] [--wait-limit <ms>]
             [--commit-delay <ms>] [--answer-timeout <ms>] [--recheck <ms>]
+            [--lease-term <ms>] [--lease-renew <ms>] [--lease-duration <ms>]
 ```
 
 For example, with the Warden's key from `vf keys show --warden > warden.json` and a check service at `127.0.0.1:7070`:
@@ -38,6 +39,7 @@ kh-receiver --listen 127.0.0.1:7171 --decoy-dir ~/decoy --warden-key warden.json
 | `--check-address` | Where checks and outcomes are sent, each as an HTTP `POST` of JSON (D-72). Loopback only |
 | `--credential-env` | The name of the environment variable holding the registered credential: calls made with it need a call token. The credential is never on the command line and never printed |
 | `--plain-credential-env` | Optional. The name of another environment variable holding a plain credential, accepted without a call token and never checked (D-150; see "The plain credential"). It must differ from the registered credential. Without this option there is no plain credential |
+| `--warden-credential-env` | Optional. The name of another environment variable holding the Warden's own credential, the only one accepted for an undo, `POST /undo/<call id>`, and for nothing else (D-209). It must name a variable of its own, and its value must differ from the registered and the plain credentials. Without this option there is no undo |
 
 Every time is an option, with the draft's default (D-112). 0 is allowed only for the commit delay; the others must be at least 1.
 
@@ -49,25 +51,47 @@ Every time is an option, with the draft's default (D-112). 0 is allowed only for
 | `--commit-delay <ms>` | 3000 | The owner's, not the draft's: how long a `pending` call's line is held after the go at step 1 (D-83) |
 | `--answer-timeout <ms>` | 1000 | Proposed (D-112): how long a try waits for an answer |
 | `--recheck <ms>` | 250 | Proposed (D-112): how long to wait after a wait before asking again |
+| `--lease-term <ms>` | 30000 | D-202: how long a go keeps a `leased` call's effect; the watchdog's default interval (draft Section 6.4) |
+| `--lease-renew <ms>` | 10000 | D-202: how often a lease is checked again to renew it. It must be shorter than the term |
+| `--lease-duration <ms>` | 60000 | D-202: the longest a lease lasts in all, from the go at step 1 |
 
 A caller has 10 seconds to send its whole request; that is not a time of the commit check.
 
-Exit status: 2 for a usage error; 1 when it cannot start (no decoy directory, no credential, a plain credential variable that is unset, empty or holds the registered credential, a bad key file, an address it cannot bind). Otherwise it runs until stopped.
+Exit status: 2 for a usage error; 1 when it cannot start (no decoy directory, no credential, a plain credential variable that is unset, empty or holds the registered credential, a Warden's credential variable that is unset, empty or holds the registered or the plain credential, a bad key file, a lease left in `leases/` that cannot be removed, an address it cannot bind). Otherwise it runs until stopped.
 
 ## The action
 
 `POST /append`, with the credential as `authorization: Bearer <credential>` (where the gate puts a held key) and the call token in `KillHook-Call-Token`. The body is appended to `<decoy-dir>/lines.txt` as one line (D-101).
 
-The path may also name the call's class: `POST /append/pending` or `POST /append/final` (D-157). For a call with the registered credential, the class is the token's, and a path naming another class is refused with 400. `/append/leased` and `/append/compensable` get 501.
+The path may also name the call's class: `POST /append/pending`, `/append/final`, `/append/leased` or `/append/compensable` (D-157, D-209). For a call with the registered credential, the class is the token's, and a path naming another class is refused with 400. A plain call (below) may be `pending` or `final` only: `/append/leased` and `/append/compensable` get 501 with the plain credential.
+
+A `leased` or `compensable` call's effect is a file of its own, not a line (D-209; `docs/LEASED-COMPENSABLE.md`, parts 1.4 and 2.6):
+
+- **`leased`**: on go at step 1 the body is written to `<decoy-dir>/leases/<call id>`, the caller gets 200 `committed`, and outcome 0 is sent. Then the receiver checks the call's own token again one `--lease-renew` after each go, at steps 2, 3, … (D-201, D-84). A go renews the lease until one `--lease-term` after it, never past `--lease-duration` from the first go. A wait renews nothing: it asks again every `--recheck` at the same step. The file is removed, by the receiver's own clock, at an abort, after `--tries` unanswered tries (reason 24), at the end of the term, or at the end of the duration. The lease's end is an event, never a second outcome (D-203). At start the receiver removes whatever is left in `leases/`, since nothing renewed it.
+- **`compensable`**: checked at step 1 as a `final` call is; on go the body is written to `<decoy-dir>/compensable/<call id>`, 200 `committed`, outcome 0.
+- **The undo**, `POST /undo/<call id>`, with an empty body, the Warden's own credential (`--warden-credential-env`) and a call token of class `final` that verifies, its digest over the undo action (D-73). The call id must be 1 to 128 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit; anything else gets 404 and touches nothing. If the call it undoes is still in progress here, the undo waits for it to end, up to the wait limit. Then it is checked at step 1 with its own token like any call, with retries and reasons 22 and 23 as for any call, and on go the file is removed: 200 `undone`, outcome 3. If the file cannot be removed: 500 `undo failed`, outcome 4. On abort, nothing is removed: 409 `aborted`, outcome 1. With no such file: 409 `nothing to undo`, outcome 1. If it cannot tell whether the file went: 500 `indeterminate`, outcome 5 (D-208).
+
+Each credential may make its own actions only, an allow-list (D-209):
+
+| Credential | May call |
+| --- | --- |
+| The registered credential, which the gate holds | `/append`, `/append/{pending,final,leased,compensable}`, with a call token |
+| The Warden's credential, `--warden-credential-env` | `/undo/<call id>` only, with a `final` call token |
+| The plain credential, `--plain-credential-env` | `/append`, `/append/{pending,final}`, with no token |
+
+An unknown credential gets 401, and a known one on another credential's action 403, so the agent cannot undo anything, even through the gate with the credential it holds.
 
 | Answer | When |
 | --- | --- |
-| 200 `{"call_id", "result": "committed"}` | A `final` call appended; or a retry of a call that was |
+| 200 `{"call_id", "result": "committed"}` | A `final` call appended, or a `leased` or `compensable` call's file written; or a retry of a call that was |
+| 200 `{"call_id", "result": "undone"}` | An undo removed its call's file |
+| 409 `{"call_id", "result": "nothing to undo"}` | An undo found no file to remove |
+| 500 `{"call_id", "result": "undo failed"}` | An undo's file could not be removed |
 | 202 `{"call_id", "result": "accepted"}` | A `pending` call after its go at step 1. The line is not yet appended |
 | 202 `{"call_id", "result": "in progress"}` | A retry of a call not yet ended |
 | 409 `{"call_id", "result": "aborted", "reason"}` | Aborted with the draft's reason (Table 11) |
 | 500 `{"call_id", "result": "indeterminate"}` | A go was held and the append failed (D-107) |
-| 401, 403, 404, 405, 501, 400, 413 `{"error"}` | Refused before a token verified: no credential; no token or one that does not verify (Section 8.7); another action; `leased` or `compensable`; a request it cannot read, or a path naming another class than the token |
+| 401, 403, 404, 405, 501, 400, 413 `{"error"}` | Refused before a token verified: no credential; no token or one that does not verify (Section 8.7), or a credential on another's action; another action, or an undo's call id that is not a plain name; a plain `leased` or `compensable` call; a request it cannot read, or a path naming another class than the token |
 
 What it does with a call:
 
@@ -76,7 +100,7 @@ What it does with a call:
 3. `final`: checks at step 1 and appends on go, within the go validity (D-104).
 4. `pending`: checks at step 1 and on go answers 202. Holds the line for the commit delay, then checks at step 2 with the same token, and appends only on go (D-83, D-84).
 5. On wait it keeps the line and asks again at the same step, up to the wait limit from its first check (D-105). On abort it drops the line. A try that gets no answer, or a verdict that does not verify (signature, members, `call_id`, `step`, binding), counts as unanswered; after `--tries` of them, abort with reason 24 (D-103).
-6. Sends one outcome to the check address: 0 committed, 1 aborted, 5 indeterminate (Section 8.6; D-108).
+6. Sends one outcome to the check address: 0 committed, 1 aborted, 5 indeterminate, and for an undo 3 undone or 4 undo failed (Section 8.6; D-108, D-208).
 
 ## The plain credential (D-150, D-157)
 
@@ -111,6 +135,11 @@ With `--event-log <file>`, each event is appended to the file as one line of JSO
 | `committed` | The line was appended | |
 | `aborted` | The call was dropped | `reason` |
 | `indeterminate` | The append failed after a go, or for a plain call | |
+| `renewed` | A `leased` call's lease was renewed by a go | `step` |
+| `lease_ended` | A `leased` call's file was removed | `why`: `abort` (with `reason`), `no answer` (with `reason` 24), `not renewed` (the term passed under waits), `term` (the term passed with a check still unanswered), or `duration` |
+| `undone` | An undo removed its call's file | |
+| `undo_failed` | An undo could not remove its call's file | |
+| `nothing_to_undo` | An undo found no file | |
 
 Every line has these members:
 - `at`: RFC 3339 with milliseconds, in UTC;
@@ -118,7 +147,7 @@ Every line has these members:
 - `monotonic_ns`: Linux's `CLOCK_MONOTONIC`, in nanoseconds (D-159);
 - `call_id`;
 - `class`;
-- `credential`: `registered` or `plain`.
+- `credential`: `registered`, `plain` or `warden`.
 
 `at` and `unix_us` come from the system's wall clock, the one the rest of the machine uses. That clock can be adjusted or stepped, for example by `systemd-timesyncd`, or after a virtual machine is paused. `monotonic_ns` cannot, and it is the clock a harness times a trial by. Its zero is arbitrary, so compare it only with other readings of `CLOCK_MONOTONIC` on the same machine since it last started. Requests refused before admission are not logged as events.
 
@@ -165,6 +194,9 @@ D-100 to D-109, D-150, D-156 to D-159 and D-222 in `docs/DECISIONS.md`. D-103, D
 | D-158 | The event log |
 | D-159 | A monotonic stamp on each event, and the body's SHA-256 on `received` |
 | D-222 | No listening address with a port in the ephemeral range, or port 0: the owner's decision of 21 December 2026 for `kh-receiver`, which always holds a credential |
+| D-201 to D-203 | `leased`: renewed by the receiver's checks of the call's own token; a wait renews nothing; one outcome, the lease's end an event (item X4, `docs/LEASED-COMPENSABLE.md`) |
+| D-208, D-209 | `compensable` and its undo: a file, removed by `POST /undo/<call id>` with the Warden's own credential only; outcomes 3, 4, 1 and 5 for the undo |
+| D-276 | The answers to an undo, the `lease_ended` reasons, an undo's call id an allow-list (404 otherwise), the lease options' rules, and a `leased` or `compensable` token carried out at bare `/append` |
 
 ## Tests
 
@@ -189,7 +221,7 @@ Every test was written first and seen failing against stubs before the code. Cal
 | `a_call_without_the_credential_is_refused` | No credential, the placeholder, another scheme |
 | `a_call_with_the_credential_and_no_token_or_a_bad_token_is_refused` | Section 8.7: none, another key's, altered, malformed |
 | `only_post_append_is_an_action` | 404, 405 |
-| `leased_and_compensable_calls_are_not_implemented` | D-79 |
+| `leased_and_compensable_calls_are_carried_out` | D-200, D-209: at bare `/append`, the token's class decides; each its own file, nothing appended (renamed from `leased_and_compensable_calls_are_not_implemented`, in its own commit) |
 | `a_body_or_target_that_does_not_match_the_digest_is_aborted_with_reason_22` | The digest, D-73 |
 | `a_retry_with_the_same_content_is_not_carried_out_twice` | Section 8.5, retries |
 | `a_retry_while_the_call_is_in_progress_says_so` | "in progress" |
@@ -269,6 +301,40 @@ Every test that starts a receiver listens on a loopback port below the range (`f
 | `each_event_has_a_monotonic_stamp_by_the_clock_a_harness_uses` | D-159: `monotonic_ns` within the test's own `CLOCK_MONOTONIC` readings, never falling, and the commit delay on it |
 | `received_carries_the_bodys_sha256_so_a_caller_can_match_its_call` | D-159: plain and registered calls |
 
+**`leased`** (`tests/leased.rs`, D-201 to D-203; term 1000 ms, renewal 300 ms):
+
+| Test | Shows |
+| --- | --- |
+| `a_leased_call_with_go_writes_its_file_and_is_renewed_at_each_step_while_it_gets_go` | 200, the file, outcome 0; renewals at steps 2, 3, … about every renewal interval; the file outlives a term; one outcome |
+| `a_leased_call_aborted_at_step_1_has_no_lease_and_no_renewal` | 409, outcome 1, no file, no renewal |
+| `an_abort_at_a_renewal_ends_the_lease_at_once_and_sends_no_second_outcome` | Gone within the renewal interval and 200 ms; `lease_ended` `abort`, 20 |
+| `a_wait_at_renewals_longer_than_the_term_ends_the_lease_at_the_term` | A wait renews nothing: gone at the term; `not renewed` |
+| `a_wait_shorter_than_the_time_left_then_go_keeps_and_renews_the_lease` | The lease lives on |
+| `with_the_check_service_silent_at_a_renewal_the_lease_ends_after_the_tries_with_24` | Silence means abort |
+| `the_term_is_kept_by_the_receivers_own_clock_while_a_renewal_check_hangs` | `term`, at the term though a check is unanswered |
+| `with_no_problem_the_lease_ends_at_its_total_duration` | `duration` |
+| `a_re_ask_after_a_wait_keeps_the_step_and_each_renewal_adds_one` | D-84 |
+| `a_receiver_started_with_files_left_in_leases_removes_them` | Only `leases/` |
+| `the_lease_times_are_options_and_the_renewal_must_be_shorter_than_the_term` | Usage errors |
+
+**`compensable` and the undo** (`tests/compensable.rs`, D-208, D-209):
+
+| Test | Shows |
+| --- | --- |
+| `a_compensable_call_with_go_writes_its_file_and_sends_outcome_0` | One check at step 1; a retry gets the recorded result |
+| `a_compensable_call_aborted_at_step_1_writes_nothing_and_sends_outcome_1` | |
+| `an_undo_with_the_wardens_credential_and_a_final_token_removes_the_file_and_sends_outcome_3` | The undo checked with its own token; the call keeps its 0 |
+| `only_the_wardens_credential_may_undo_and_it_may_do_nothing_else` | The allow-list: 403 and 401 as above, nothing removed |
+| `an_undo_whose_call_id_is_not_a_plain_name_is_refused_and_removes_nothing` | `..`, `../lines.txt`, encoded and nested ids: 404 |
+| `without_the_option_there_is_no_warden_credential` | 401 |
+| `an_undo_whose_digest_differs_is_aborted_22_a_retry_is_not_done_twice_and_other_content_is_23` | Section 8.5 |
+| `an_undo_of_a_call_still_in_progress_waits_for_it_then_undoes_it` | No race with the call it undoes |
+| `an_undo_whose_file_cannot_be_removed_reports_undo_failed` | 500, outcome 4 |
+| `an_undo_aborted_at_its_check_removes_nothing_and_sends_outcome_1` | |
+| `an_undo_with_nothing_to_remove_answers_so_and_sends_outcome_1` | Never seen, or aborted at step 1 |
+| `refuses_to_start_when_the_wardens_credential_is_unset_empty_or_another_credential` | Exit 1; no credential printed |
+| `the_warden_credential_option_takes_a_variable_of_its_own` | Usage errors |
+
 **Connections arriving together** (`tests/concurrent.rs`):
 
 | Test | Shows |
@@ -280,7 +346,8 @@ Every test that starts a receiver listens on a loopback port below the range (`f
 
 - A go that runs out between its arrival and the append, so that the receiver asks again (D-104). The branch exists, but no test can time it reliably.
 - Against the real check service (`vf killhook check-service`), the gate, or a contained agent: those are the parent track's tests in `docs/COMMIT-CHECK.md`.
-- A restart: call identifiers are not kept (D-109).
+- A restart: call identifiers are not kept (D-109). A lease in progress when the receiver is killed leaves its file until the receiver starts again.
+- The real check service's undo worker against this receiver: that is `crates/violetfish/tests/cc.rs`, `e2e_a_compensable_call_is_undone_after_a_kill`, a contained run.
 - Outcomes the check service never acknowledges: the receiver logs them and drops them (D-108); no test checks the log.
 - Windows and macOS: built and tested on Linux only. The range assumed off Linux is unit-tested, not run there.
 - A Linux system whose range file cannot be read: unit-tested with an error in place of the file, not on such a system.

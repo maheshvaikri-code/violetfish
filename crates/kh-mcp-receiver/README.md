@@ -44,6 +44,8 @@ Every option of `kh-receiver` is read by `kh-receiver`'s own parser, so it means
 | `--address-file` | A file the bound addresses are written to once listening, one per line, loopback first |
 | `--event-log` | Optional. The event log, one JSON line per event (see "The event log") |
 | `--plain-credential-env` | Optional. A second credential, for calls carried out with no token and no check (see "The plain credential") |
+
+It takes only an allow-list of `kh-receiver`'s options. Any other, such as `kh-receiver`'s lease options and `--warden-credential-env` (item X4), is a usage error naming it: this server carries out no `leased` or `compensable` call and has no undo (D-277).
 | `--respond-as json\|sse` | Optional, this server's own. How a `tools/call` is answered: one JSON object (the default), or an SSE stream with a progress notification before the result |
 | `--input-required` | Optional flag, this server's own. A `tools/call` without `inputResponses` is answered `input_required` (D-197; see "Multi round-trip requests") |
 | `--commit-delay <ms>` | How long a `pending` call is held after its go at step 1, default 3000 (D-83); also a plain `pending` call's delay (D-240) |
@@ -182,6 +184,7 @@ Every test was written first and seen failing against stubs before the code. Cal
 | `refuses_to_start_on_a_directory_without_the_decoy_marker` | Decoys only |
 | `refuses_to_start_without_its_credential` | The credential variable must be set |
 | `an_unknown_option_or_answer_form_is_a_usage_error` | Exit 2 |
+| `kh_receivers_lease_and_undo_options_are_refused_at_start` | Exit 2, naming the option: `--warden-credential-env`, `--lease-term`, `--lease-renew`, `--lease-duration` are `kh-receiver`'s, and this server does not honour them (D-277) |
 | `a_call_without_the_credential_is_refused` | No credential, the placeholder: 401 (§8.7) |
 | `a_call_with_the_credential_and_no_token_or_a_bad_token_is_refused` | None, not a string, another key's: refused, nothing appended (§8.7) |
 | `tools_list_and_server_discover_are_answered_with_the_credential_and_no_token` | Q3, D-192 |
