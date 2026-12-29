@@ -601,7 +601,7 @@ fn lr2_a_kill_over_a_latch_whose_order_fails_the_checks_names_that_latch_in_the_
 /// unwritable, a kill over a hold the log never took is delivered all the
 /// same. The run's processes end; the latch reads killed, by the kill; the
 /// hold's latch is set aside, so that `repair` later writes the hold and
-/// then the kill; `vf` exits 8, "applied, log incomplete", naming both
+/// then the kill; `vf` exits 9, "applied, log incomplete", naming both
 /// orders; and a check of a call released before the kill gets abort,
 /// reason 20.
 #[test]
@@ -616,7 +616,7 @@ fn lr3_a_kill_is_delivered_when_the_log_will_take_neither_the_hold_it_replaces_n
     env.log_mode(0o400);
     let killed = env.killhook(&["kill", &name, "--reason", "after"]);
     env.log_mode(0o600);
-    assert_eq!(killed.status.code(), Some(8), "{}", text(&killed));
+    assert_eq!(killed.status.code(), Some(9), "{}", text(&killed));
     let latched = env.latch(&name).unwrap();
     assert_eq!(latched.state, NameState::Killed, "{latched:?}");
     let kill = latched.order;
@@ -991,7 +991,7 @@ fn lr13_the_anchor_latches_severed_over_a_hold_the_log_will_not_take() {
 /// LR14 (D-283): a kill whose latch cannot be written is delivered all the
 /// same. The latch file's place is taken by a directory, as a stand-in for
 /// a latches directory that will not take a file. The run's processes end,
-/// the kill's order is in the log, and `vf` exits 9, "applied, not
+/// the kill's order is in the log, and `vf` exits 10, "applied, not
 /// latched", saying so.
 #[test]
 fn lr14_a_kill_whose_latch_cannot_be_written_is_delivered() {
@@ -1004,7 +1004,7 @@ fn lr14_a_kill_whose_latch_cannot_be_written_is_delivered() {
     fs::create_dir_all(blocker.join("in-the-way")).unwrap();
     let killed = env.killhook(&["kill", &name, "--reason", "unlatchable"]);
     let _ = fs::remove_dir_all(&blocker);
-    assert_eq!(killed.status.code(), Some(9), "{}", text(&killed));
+    assert_eq!(killed.status.code(), Some(10), "{}", text(&killed));
     assert!(text(&killed).contains("not latched"), "{}", text(&killed));
     wait_until("the run's processes to end", || {
         pids.iter().all(|pid| !alive(*pid)).then_some(())
