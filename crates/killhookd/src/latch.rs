@@ -1154,4 +1154,45 @@ mod tests {
         assert_eq!(entries(&paths, "order_repaired").len(), 8);
         fs::remove_dir_all(&paths.state).unwrap();
     }
+    /// A lock on a name that another process holds and does not let go of,
+    /// as an observed run's agent could, which reaches the state directory,
+    /// delays a writer by two seconds at most. The writer then goes on
+    /// without it, so a kill is never stopped by it (D-281).
+    #[test]
+    fn a_writer_waits_for_a_lock_held_elsewhere_two_seconds_at_most() {
+        use std::os::unix::io::AsRawFd;
+        use std::time::{Duration, Instant};
+        let paths = temp_paths("d281held");
+        let name = "anl://alex/coder";
+        let held = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(file_for(&paths, name).with_extension("lock"))
+            .unwrap();
+        // SAFETY: the descriptor is open for as long as `held` is.
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let (send, receive) = std::sync::mpsc::channel();
+        let writer = {
+            let paths = paths.clone();
+            std::thread::spawn(move || {
+                let began = Instant::now();
+                let wrote = replace(
+                    &paths,
+                    &by("o-kill", name, NameState::Killed),
+                    None,
+                    Over::NotLower,
+                );
+                let _ = send.send((began.elapsed(), wrote.ok()));
+            })
+        };
+        let got = receive.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        let _ = writer.join();
+        let (took, wrote) = got.expect("the writer waited more than five seconds for the lock");
+        assert_eq!(wrote, Some(Replaced::Written));
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        assert_eq!(blocking(&paths, name).unwrap().unwrap().order, "o-kill");
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
 }
