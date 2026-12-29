@@ -702,10 +702,23 @@ fn lr5_a_halts_other_route_latches_the_run_carrying_the_halt() {
 
 /// LR6: a halt still waiting takes the other route after its deadline, over
 /// a kill of the run the log never took. The kill is logged first.
+///
+/// It accepts one of two latches on the run's name at the end, each
+/// `severed`: by the halt's order, which the halt's other route writes; or,
+/// under systemd only (D-60), by a `supervisor-lost` order, which the
+/// service's stop command writes once that route has ended the run's
+/// processes, and which can come after the halt's latch. D-281 lets it
+/// replace that latch, whose order the log holds. After either the test
+/// asserts the same things: the halt's order is in the log, the kill was
+/// logged from its latch, and a check of a call released before the halt
+/// gets abort, reason 20. That the halt's other route carries the signed
+/// halt is LR5's.
 #[test]
 fn lr6_a_halts_other_route_logs_an_unlogged_kill_before_it_latches_the_run() {
     let env = Env::new("lr6");
+    let service = env.check_service();
     let name = env.start("lr6", &[], "ignore_stop.sh", &[]);
+    let token = env.release("c-lr6", &name);
     let mut halt = env.background(&["halt", &name, "--reason", "test", "--deadline", "3s"]);
     let order = halt_order(&env, &name);
     let id = order["id"].as_str().unwrap().to_string();
@@ -725,26 +738,37 @@ fn lr6_a_halts_other_route_logs_an_unlogged_kill_before_it_latches_the_run() {
         "{}",
         text(&output)
     );
-    let latched = env.latch(&name).unwrap();
-    assert_eq!(latched.state, NameState::Severed, "{latched:?}");
-    // Under systemd (D-60) the service's stop command, which runs once the
-    // other route has ended the run's processes, can latch the run severed
-    // by its own `supervisor-lost` order after the halt's latch, whose
-    // order the log holds. Then the halt's latch is gone, and with it what
-    // it carried.
-    let by_stop_command = std::env::var("KILLHOOK_SYSTEMD").as_deref() == Ok("1")
-        && env.entries("order").iter().any(|o| {
-            o["id"] == latched.order.as_str() && o["issued_by"]["id"] == "supervisor-lost"
-        });
-    if !by_stop_command {
-        assert_eq!(latched.order, id, "{latched:?}");
-        assert_eq!(carried_signed(&env, &name)["id"], id.as_str());
-    }
+    // The stop command latches first and logs its order after (D-258), so
+    // its latch is waited for until its order is in the log.
+    let systemd = std::env::var("KILLHOOK_SYSTEMD").as_deref() == Ok("1");
+    let by_stop_command = |latched: &Latch| {
+        systemd
+            && env.entries("order").iter().any(|o| {
+                o["id"] == latched.order.as_str() && o["issued_by"]["id"] == "supervisor-lost"
+            })
+    };
+    let accepted = wait_for("one of the two latches", Duration::from_secs(5), || {
+        env.latch(&name).filter(|latched| {
+            latched.state == NameState::Severed && (latched.order == id || by_stop_command(latched))
+        })
+    });
+    assert_eq!(accepted.state, NameState::Severed);
+    assert_eq!(
+        env.orders_with(&id),
+        1,
+        "the halt's order is not in the log"
+    );
     assert_eq!(env.orders_with(&kill), 1, "the kill was never logged");
     assert!(
         env.repaired(&kill, &name),
         "{:?}",
         env.entries("order_repaired")
+    );
+    let verdict = service.check(&env, &token);
+    assert_eq!(
+        (verdict["verdict"].clone(), verdict["reason"].clone()),
+        (json!(2), json!(20)),
+        "{verdict}"
     );
 }
 
