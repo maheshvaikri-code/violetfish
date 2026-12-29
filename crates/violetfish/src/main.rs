@@ -37,10 +37,11 @@ const EXIT_OTHER_ROUTE: u8 = 6;
 const EXIT_REFUSED: u8 = 7;
 /// `kill`: applied, but the audit log does not hold every order it should:
 /// one the kill's latch replaced, or the kill's own (D-283).
-/// `vf killhook repair` writes them there.
-const EXIT_LOG_INCOMPLETE: u8 = 8;
+/// `vf killhook repair` writes them there. Not 8, which the macOS work
+/// on a stop that cannot account for every process uses (D-246).
+const EXIT_LOG_INCOMPLETE: u8 = 9;
 /// `kill`: applied, but the name could not be latched (D-283).
-const EXIT_NOT_LATCHED: u8 = 9;
+const EXIT_NOT_LATCHED: u8 = 10;
 
 /// Of two statuses for runs addressed by one command, the one that needs
 /// most from the operator (D-98).
