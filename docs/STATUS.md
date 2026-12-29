@@ -406,7 +406,7 @@ Before, send to receipt grew with the latch files, from the gate's release readi
   | Linux (Ubuntu) | 0.1 ms | 0.2 ms | 7.5 to 8.3 ms | 0.4 to 2.1 ms | 3.1 to 4.9 ms |
   | macOS | 29.4 to 31.4 ms | 54.4 to 56.9 ms | 853 to 861 ms | 797 to 814 ms | 852 to 860 ms |
 
-  On macOS each caller costs about 30 ms, two `ps` commands (its environment, then the whole process table for its ancestors), and 64 callers at once take about 0.85 s, more than 40% of the 2 seconds in which `vf` waits for a supervisor to say it has an order (D-97). An operator's order that arrives with the slots taken waits behind them, so under load it could get no answer in time, and `vf` would take the other route. Raised as an issue.
+  On macOS each caller costs about 30 ms, two `ps` commands (its environment, then the whole process table for its ancestors), and 64 callers at once take about 0.85 s, more than 40% of the 2 seconds in which `vf` waits for a supervisor to say it has an order (D-97). An operator's order that arrives with the slots taken waits behind them, so under load it could get no answer in time, and `vf` would take the other route. Raised as #125.
 - **Not tested.**
   - **CA1 after the change.** It passed on CI's three Linux jobs (default, `1` and observed tracking) on pull request #123. It has not run on Aroora.
   - **CA4 on macOS.** CI's macOS runner failed its own precondition: the connections' read timeout ran out before all 64 held a slot, since classifying a caller reads the process table there. The test now keeps them open and waits for `busy` (`3623ab4`, a test change in its own commit). It passed in the macOS pull-request build at 86a71b2 and failed in the push build, as above.
