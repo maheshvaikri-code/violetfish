@@ -445,9 +445,10 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
     });
     // Carrying its order, unsigned, as a rule's are (D-259). A latch there
     // whose order the log lacks has it logged first (D-281); if the log
-    // takes nothing, the latch there stays, and still stops anything new
-    // beneath the name.
-    match latch::replace(
+    // will not take it, that latch is set aside for `repair`, and the run
+    // is latched severed all the same: the log does not stop a kill
+    // (D-283).
+    match latch::replace_setting_aside(
         run.paths,
         &Latch {
             name: run.name.to_string(),
@@ -457,16 +458,28 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
             at: rfc3339(issued_ms),
         },
         Some(&latch::Carried::Record(order.clone())),
-        latch::Over::NotLower,
     ) {
-        Ok(latch::Replaced::Written) => {
-            let _ = latch::log_once(run.paths, run.name, &id, std::slice::from_ref(&order));
+        Ok(latch::Replaced::Written | latch::Replaced::SetAside(_)) => {
+            if let Err(e) = latch::log_once(run.paths, run.name, &id, std::slice::from_ref(&order))
+            {
+                eprintln!(
+                    "killhook: {}: latched severed, but the order {id} could not be written to the audit log ({e}); `vf killhook repair {}` writes it there from the latch",
+                    run.name, run.name
+                );
+            }
         }
-        Ok(latch::Replaced::Kept(_) | latch::Replaced::SetAside(_) | latch::Replaced::Busy) => {}
-        Err(e) => eprintln!(
-            "killhook: {}: not latched severed, and the order {id} not logged: {e}",
-            run.name
-        ),
+        Ok(latch::Replaced::Kept(_) | latch::Replaced::Busy) => {}
+        Err(e) => {
+            let logged = latch::log_once(run.paths, run.name, &id, std::slice::from_ref(&order));
+            eprintln!(
+                "killhook: {}: not latched severed ({e}); the order {id} {}",
+                run.name,
+                match logged {
+                    Ok(_) => "was written to the audit log".to_string(),
+                    Err(e) => format!("could not be written to the audit log either ({e})"),
+                }
+            );
+        }
     }
     let mut stopped: Vec<i32> = Vec::new();
     let deadline = Instant::now() + KILL_WINDOW;

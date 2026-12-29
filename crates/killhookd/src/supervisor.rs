@@ -1344,7 +1344,9 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
     // latched and has not yet delivered, of which this supervisor has not
     // heard. The hold is still logged and applied, under that latch
     // (D-281 b). A latch there whose order the log lacks has it logged
-    // first (D-281 a).
+    // first (D-281 a). With the lock on the name held elsewhere for longer
+    // than a writer waits, no latch is written, and the hold is logged and
+    // applied all the same (D-284).
     let _ = latch::replace(
         &shared.paths,
         &Latch {

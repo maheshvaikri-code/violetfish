@@ -76,7 +76,12 @@ pub fn set_carrying(paths: &Paths, latch: &Latch, carried: &Carried) -> io::Resu
 
 /// The order the latch on exactly `name` carries, if it carries one.
 pub fn carried(paths: &Paths, name: &str) -> Option<Carried> {
-    let value: Value = serde_json::from_slice(&fs::read(file_for(paths, name)).ok()?).ok()?;
+    carried_in(&file_for(paths, name))
+}
+
+/// The order the latch in the file `path` carries, if it carries one.
+fn carried_in(path: &std::path::Path) -> Option<Carried> {
+    let value: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     if let Some(jws) = value.get("jws").and_then(Value::as_str) {
         return Some(Carried::Signed(jws.to_string()));
     }
@@ -187,13 +192,28 @@ fn rank(state: NameState) -> u8 {
 /// opened, as in a latches directory its owner cannot write, the writer
 /// goes on without the lock, and its write fails or succeeds as before.
 /// A lock held for longer than `LOCK_WAIT`, which no writer does, is
-/// waited for no longer: whatever holds it, the writer goes on without it,
-/// so that nothing that can open the file can stop a kill.
-struct NameLock(#[allow(dead_code)] Option<fs::File>);
+/// waited for no longer. A writer of a kill's latch then goes on without
+/// it, so that nothing that can open the file can stop a kill, and says so
+/// in the log; a writer of a lower latch writes none (D-284).
+struct NameLock {
+    _file: Option<fs::File>,
+    /// How long the writer waited before it went on without the lock, if
+    /// it did.
+    waited: Option<std::time::Duration>,
+}
 
 /// How long a writer waits for the lock on a name. A writer holds it for
 /// one reading of the audit log and a few writes.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Lock files this process has waited out, until it next gets one: a
+/// second wait in the same command would only delay it again, so it tries
+/// once (D-284).
+fn waited_out() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static WAITED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    WAITED.get_or_init(Default::default)
+}
 
 fn lock(paths: &Paths, name: &str) -> NameLock {
     let path = file_for(paths, name).with_extension("lock");
@@ -207,10 +227,16 @@ fn lock(paths: &Paths, name: &str) -> NameLock {
     #[cfg(unix)]
     if let Some(file) = &file {
         use std::os::unix::io::AsRawFd;
-        let until = std::time::Instant::now() + LOCK_WAIT;
+        let began = std::time::Instant::now();
+        let wait = if waited_out().lock().unwrap().contains(&path) {
+            std::time::Duration::ZERO
+        } else {
+            LOCK_WAIT
+        };
         loop {
             // SAFETY: the descriptor is open for as long as `file` is.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                waited_out().lock().unwrap().remove(&path);
                 break;
             }
             let error = io::Error::last_os_error();
@@ -219,17 +245,24 @@ fn lock(paths: &Paths, name: &str) -> NameLock {
             {
                 break;
             }
-            if std::time::Instant::now() >= until {
+            if began.elapsed() >= wait {
                 eprintln!(
                     "the lock on the latch of {name} was held for more than {} seconds; going on without it (D-281)",
                     LOCK_WAIT.as_secs()
                 );
-                return NameLock(None);
+                waited_out().lock().unwrap().insert(path);
+                return NameLock {
+                    _file: None,
+                    waited: Some(began.elapsed()),
+                };
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
-    NameLock(file)
+    NameLock {
+        _file: file,
+        waited: None,
+    }
 }
 
 /// The latch on exactly `name` as its file is now: none, the latch, or,
@@ -308,8 +341,18 @@ pub fn repair(paths: &Paths, latch: &Latch) -> Result<bool, RepairError> {
 /// latch's order, fit its name and its state. Then the order, its `jws`
 /// entry when signed, and `order_repaired`. Writes nothing it refuses.
 fn repair_carried(paths: &Paths, latch: &Latch) -> Result<(), RepairError> {
+    repair_carried_from(paths, latch, &file_for(paths, &latch.name))
+}
+
+/// `repair_carried`, for the latch in the file `path`: the latch on its
+/// name, or one set aside (D-283).
+fn repair_carried_from(
+    paths: &Paths,
+    latch: &Latch,
+    path: &std::path::Path,
+) -> Result<(), RepairError> {
     let refused = |why: &str| RepairError::Refused(why.to_string());
-    let carried = carried(paths, &latch.name).ok_or_else(|| {
+    let carried = carried_in(path).ok_or_else(|| {
         refused("the latch does not carry its order, so it cannot be repaired; a reset removes the latch")
     })?;
     let (record, signed) = match &carried {
@@ -418,14 +461,44 @@ fn keep_order(paths: &Paths, latch: &Latch, mut noted: Value, doing: &str) -> io
 /// latch at all (`Over::Nothing`), stays, and is returned. One that is
 /// replaced first has its order written to the log if the log lacks it,
 /// or is named there (`keep_order`); if the log takes neither, nothing is
-/// written and the error says why.
+/// written and the error says why. After waiting `LOCK_WAIT` for the lock,
+/// a latch lower than a kill's is not written (`Replaced::Busy`); a kill's
+/// is, and an entry `latch_unlocked` says so (D-284).
 pub fn replace(
     paths: &Paths,
     latch: &Latch,
     carried: Option<&Carried>,
     over: Over,
 ) -> io::Result<Replaced> {
-    let _lock = lock(paths, &latch.name);
+    replace_with(paths, latch, carried, over, false)
+}
+
+/// `replace`, for a kill (D-283): `vf killhook kill`, and the anchor or
+/// the stop command failing a run closed. A latch whose order the log will
+/// not take does not stop it: that latch is set aside first, where `repair`
+/// and `status` find it, and the kill's latch is written. If it cannot be
+/// set aside, it stays, and the error says so.
+pub fn replace_setting_aside(
+    paths: &Paths,
+    latch: &Latch,
+    carried: Option<&Carried>,
+) -> io::Result<Replaced> {
+    replace_with(paths, latch, carried, Over::NotLower, true)
+}
+
+fn replace_with(
+    paths: &Paths,
+    latch: &Latch,
+    carried: Option<&Carried>,
+    over: Over,
+    may_set_aside: bool,
+) -> io::Result<Replaced> {
+    let lock = lock(paths, &latch.name);
+    let kill_level = rank(latch.state) == rank(NameState::Killed);
+    if lock.waited.is_some() && !kill_level {
+        return Ok(Replaced::Busy);
+    }
+    let mut aside: Option<(Latch, PathBuf)> = None;
     if let Some(now) = current(paths, &latch.name) {
         let kept = match over {
             Over::Nothing => true,
@@ -436,28 +509,73 @@ pub fn replace(
         }
         // A latch by the same order is not hidden by writing it again.
         if now.order != latch.order {
-            keep_order(
+            let kept_order = keep_order(
                 paths,
                 &now,
                 json!({ "type": "latch_replaced", "replaced_by": latch.order }),
                 "replaced",
-            )?;
+            );
+            match kept_order {
+                Ok(()) => {}
+                Err(refused) if may_set_aside => {
+                    let path = aside_file(paths, &now, &latch.order);
+                    // A second name for the same file: nothing is written,
+                    // and the latch stays on the name until the kill's
+                    // replaces it.
+                    match fs::hard_link(file_for(paths, &now.name), &path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => {
+                            return Err(io::Error::new(
+                                e.kind(),
+                                format!("{refused}, and it could not be set aside ({e})"),
+                            ))
+                        }
+                    }
+                    eprintln!(
+                        "{} carries order {}, which the audit log does not hold and could not take: that latch was set aside, and `vf killhook repair {}` writes its order to the log from it (D-283)",
+                        now.name, now.order, now.name
+                    );
+                    aside = Some((now, path));
+                }
+                Err(refused) => return Err(refused),
+            }
         }
     }
-    write(paths, latch, carried)?;
-    Ok(Replaced::Written)
+    if let Err(e) = write(paths, latch, carried) {
+        if let Some((_, path)) = &aside {
+            let _ = fs::remove_file(path);
+        }
+        return Err(e);
+    }
+    if let Some(waited) = lock.waited {
+        // Said, if the log takes it: a kill does not wait for the log.
+        let _ = crate::audit::append(
+            paths,
+            &json!({
+                "type": "latch_unlocked",
+                "latch": latch.name,
+                "latch_state": latch.state.as_str(),
+                "order": latch.order,
+                "waited_ms": waited.as_millis() as u64,
+                "at": crate::util::rfc3339(crate::util::now_ms()),
+            }),
+        );
+    }
+    Ok(match aside {
+        Some((was, _)) => Replaced::SetAside(was),
+        None => Replaced::Written,
+    })
 }
 
-/// `replace`, for a kill (D-283): `vf killhook kill`, and the anchor or
-/// the stop command failing a run closed. A latch whose order the log will
-/// not take does not stop it: that latch is set aside first, where `repair`
-/// and `status` find it, and the kill's latch is written.
-pub fn replace_setting_aside(
-    paths: &Paths,
-    latch: &Latch,
-    carried: Option<&Carried>,
-) -> io::Result<Replaced> {
-    replace(paths, latch, carried, Over::NotLower)
+/// The file a latch is set aside in (D-283): beside the latches, named for
+/// the latch's name, its order and the kill that set it aside, with an
+/// ending that `list` and `covering` do not read. Order ids hold no `.`.
+fn aside_file(paths: &Paths, latch: &Latch, by: &str) -> PathBuf {
+    let stem = latch.name.trim_start_matches("anl://").replace('/', "+");
+    paths
+        .latches()
+        .join(format!("{stem}.{}.{by}.aside", latch.order))
 }
 
 /// A latch set aside by a kill (D-283): its file, and the latch as it was.
@@ -472,17 +590,84 @@ pub struct Aside {
 /// Every latch set aside by a kill, oldest first (D-283). `list` and
 /// `covering` do not read them: they stop nothing.
 pub fn set_aside(paths: &Paths) -> io::Result<Vec<Aside>> {
-    let _ = paths;
-    Ok(Vec::new())
+    let entries = match fs::read_dir(paths.latches()) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+            continue;
+        };
+        let Some(rest) = file.strip_suffix(".aside") else {
+            continue;
+        };
+        let mut parts = rest.rsplitn(3, '.');
+        let (Some(by), Some(order), Some(stem)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let latch = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|value| from_json(&value))
+            .unwrap_or_else(|| Latch {
+                order: order.to_string(),
+                ..unreadable(&format!("anl://{}", stem.replace('+', "/")))
+            });
+        let by = by.to_string();
+        found.push(Aside { path, latch, by });
+    }
+    found.sort_by(|a, b| (&a.latch.at, &a.path).cmp(&(&b.latch.at, &b.path)));
+    Ok(found)
 }
 
 /// Writes the order of each latch set aside on `name` to the audit log, as
 /// `repair` writes it, and removes its file (D-283). One whose order fails
 /// `repair`'s checks is named in an entry `latch_replaced` instead, and
-/// removed. Returns how many it wrote or named.
+/// removed; one whose order the log already holds is removed, with nothing
+/// written. Returns how many it wrote or named. Stops at the first the log
+/// does not take, which stays.
 pub fn repair_set_aside(paths: &Paths, name: &str) -> Result<usize, RepairError> {
-    let _ = (paths, name);
-    Ok(0)
+    let _lock = lock(paths, name);
+    let mut done = 0;
+    for aside in set_aside(paths)
+        .map_err(RepairError::Log)?
+        .into_iter()
+        .filter(|aside| aside.latch.name == name)
+    {
+        let logged = aside.latch.order != "unknown"
+            && order_logged(paths, &aside.latch.order).map_err(RepairError::Log)?;
+        if !logged {
+            match repair_carried_from(paths, &aside.latch, &aside.path) {
+                Ok(()) => {}
+                Err(RepairError::Log(e)) => return Err(RepairError::Log(e)),
+                Err(RepairError::Refused(why)) => {
+                    crate::audit::append(
+                        paths,
+                        &json!({
+                            "type": "latch_replaced",
+                            "replaced_by": aside.by,
+                            "latch": aside.latch.name,
+                            "latch_state": aside.latch.state.as_str(),
+                            "order": aside.latch.order,
+                            "why": why,
+                            "at": crate::util::rfc3339(crate::util::now_ms()),
+                        }),
+                    )
+                    .map_err(RepairError::Log)?;
+                }
+            }
+            done += 1;
+        }
+        match fs::remove_file(&aside.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(RepairError::Log(e)),
+        }
+    }
+    Ok(done)
 }
 
 /// Writes a writer's own order, `entries`, to the audit log under the lock
