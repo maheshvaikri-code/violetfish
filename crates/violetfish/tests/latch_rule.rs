@@ -726,17 +726,26 @@ fn lr6_a_halts_other_route_logs_an_unlogged_kill_before_it_latches_the_run() {
         text(&output)
     );
     let latched = env.latch(&name).unwrap();
-    assert_eq!(
-        (latched.state, latched.order.as_str()),
-        (NameState::Severed, id.as_str())
-    );
+    assert_eq!(latched.state, NameState::Severed, "{latched:?}");
+    // Under systemd (D-60) the service's stop command, which runs once the
+    // other route has ended the run's processes, can latch the run severed
+    // by its own `supervisor-lost` order after the halt's latch, whose
+    // order the log holds. Then the halt's latch is gone, and with it what
+    // it carried.
+    let by_stop_command = std::env::var("KILLHOOK_SYSTEMD").as_deref() == Ok("1")
+        && env.entries("order").iter().any(|o| {
+            o["id"] == latched.order.as_str() && o["issued_by"]["id"] == "supervisor-lost"
+        });
+    if !by_stop_command {
+        assert_eq!(latched.order, id, "{latched:?}");
+        assert_eq!(carried_signed(&env, &name)["id"], id.as_str());
+    }
     assert_eq!(env.orders_with(&kill), 1, "the kill was never logged");
     assert!(
         env.repaired(&kill, &name),
         "{:?}",
         env.entries("order_repaired")
     );
-    assert_eq!(carried_signed(&env, &name)["id"], id.as_str());
 }
 
 // ---- Row 6: the anchor failing a run closed ----
