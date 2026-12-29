@@ -178,7 +178,14 @@ fn rank(state: NameState) -> u8 {
 /// `flock`, so a writer that is lost lets go of it. If the file cannot be
 /// opened, as in a latches directory its owner cannot write, the writer
 /// goes on without the lock, and its write fails or succeeds as before.
+/// A lock held for longer than `LOCK_WAIT`, which no writer does, is
+/// waited for no longer: whatever holds it, the writer goes on without it,
+/// so that nothing that can open the file can stop a kill.
 struct NameLock(#[allow(dead_code)] Option<fs::File>);
+
+/// How long a writer waits for the lock on a name. A writer holds it for
+/// one reading of the audit log and a few writes.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn lock(paths: &Paths, name: &str) -> NameLock {
     let path = file_for(paths, name).with_extension("lock");
@@ -192,14 +199,26 @@ fn lock(paths: &Paths, name: &str) -> NameLock {
     #[cfg(unix)]
     if let Some(file) = &file {
         use std::os::unix::io::AsRawFd;
+        let until = std::time::Instant::now() + LOCK_WAIT;
         loop {
             // SAFETY: the descriptor is open for as long as `file` is.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 break;
             }
-            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EWOULDBLOCK)
+                && error.kind() != io::ErrorKind::Interrupted
+            {
                 break;
             }
+            if std::time::Instant::now() >= until {
+                eprintln!(
+                    "the lock on the latch of {name} was held for more than {} seconds; going on without it (D-281)",
+                    LOCK_WAIT.as_secs()
+                );
+                return NameLock(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
     NameLock(file)

@@ -1497,9 +1497,11 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
             );
             return Ok(EXIT_LATCHED);
         }
-        Err(e) => return Err(failed(format!(
+        Err(e) => {
+            return Err(failed(format!(
             "{target} was not latched ({e}). The order {id} was not logged and was sent to no run"
-        ))),
+        )))
+        }
     }
     killhookd::pause::between_writes();
     log_signed_once(&paths, &identity, &target, &record, &jws).map_err(|e| {
