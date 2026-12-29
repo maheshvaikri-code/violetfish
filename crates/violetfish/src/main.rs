@@ -1487,7 +1487,7 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
         Some(&carried),
         latch::Over::NotLower,
     ) {
-        Ok(latch::Replaced::Written) => {}
+        Ok(latch::Replaced::Written | latch::Replaced::SetAside(_) | latch::Replaced::Busy) => {}
         Ok(latch::Replaced::Kept(higher)) => {
             eprintln!(
                 "violetfish: {level} refused: {} was latched as {} (order {}) while the {level} was issued, and a {level} cannot change that. Nothing was logged or sent",

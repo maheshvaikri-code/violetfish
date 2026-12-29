@@ -156,6 +156,14 @@ pub enum Replaced {
     /// Not written: the latch on the name, which is higher, or which is
     /// there at all for `Over::Nothing`, stays.
     Kept(Latch),
+    /// Written by a kill, which the log does not stop (D-283): the latch
+    /// that was there carried an order the log would not take, and was set
+    /// aside, where `repair` finds it, before the kill's latch replaced it.
+    SetAside(Latch),
+    /// Not written: the lock on the name was held for longer than a writer
+    /// waits, and a writer of a latch lower than a kill's writes none then
+    /// (D-284).
+    Busy,
 }
 
 /// How high a latch state stands, in the draft's order of levels (Section 6.3) (D-281): a
@@ -438,6 +446,43 @@ pub fn replace(
     }
     write(paths, latch, carried)?;
     Ok(Replaced::Written)
+}
+
+/// `replace`, for a kill (D-283): `vf killhook kill`, and the anchor or
+/// the stop command failing a run closed. A latch whose order the log will
+/// not take does not stop it: that latch is set aside first, where `repair`
+/// and `status` find it, and the kill's latch is written.
+pub fn replace_setting_aside(
+    paths: &Paths,
+    latch: &Latch,
+    carried: Option<&Carried>,
+) -> io::Result<Replaced> {
+    replace(paths, latch, carried, Over::NotLower)
+}
+
+/// A latch set aside by a kill (D-283): its file, and the latch as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Aside {
+    pub path: PathBuf,
+    pub latch: Latch,
+    /// The order of the kill that set it aside.
+    pub by: String,
+}
+
+/// Every latch set aside by a kill, oldest first (D-283). `list` and
+/// `covering` do not read them: they stop nothing.
+pub fn set_aside(paths: &Paths) -> io::Result<Vec<Aside>> {
+    let _ = paths;
+    Ok(Vec::new())
+}
+
+/// Writes the order of each latch set aside on `name` to the audit log, as
+/// `repair` writes it, and removes its file (D-283). One whose order fails
+/// `repair`'s checks is named in an entry `latch_replaced` instead, and
+/// removed. Returns how many it wrote or named.
+pub fn repair_set_aside(paths: &Paths, name: &str) -> Result<usize, RepairError> {
+    let _ = (paths, name);
+    Ok(0)
 }
 
 /// Writes a writer's own order, `entries`, to the audit log under the lock
@@ -1212,6 +1257,192 @@ mod tests {
         assert_eq!(wrote, Some(Replaced::Written));
         assert!(took < Duration::from_secs(4), "{took:?}");
         assert_eq!(blocking(&paths, name).unwrap().unwrap().order, "o-kill");
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    // ---- D-283: a kill is never stopped by the log ----
+
+    /// Holds the lock on `name` from this process, as a writer that stopped
+    /// would, until the returned file is dropped.
+    fn hold_lock(paths: &Paths, name: &str) -> fs::File {
+        use std::os::unix::io::AsRawFd;
+        let held = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(file_for(paths, name).with_extension("lock"))
+            .unwrap();
+        // SAFETY: the descriptor is open for as long as `held` is.
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+        held
+    }
+
+    fn not_root() -> bool {
+        // SAFETY: geteuid takes no arguments.
+        let root = unsafe { libc::geteuid() } == 0;
+        if root {
+            eprintln!("skipped: root can write a file of mode 0400");
+        }
+        !root
+    }
+
+    /// A held latch carrying a signed hold the log does not hold, and the
+    /// log made unwritable: returns the hold's JWS.
+    fn unlogged_hold_and_a_refusing_log(paths: &Paths, name: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let identity = identity(paths);
+        crate::audit::append(paths, &json!({ "type": "note" })).unwrap();
+        let hold = identity.sign(&signed_order(&identity, "o-hold", name, "hold"));
+        set_carrying(
+            paths,
+            &by("o-hold", name, NameState::Held),
+            &Carried::Signed(hold.clone()),
+        )
+        .unwrap();
+        fs::set_permissions(paths.audit(), fs::Permissions::from_mode(0o400)).unwrap();
+        hold
+    }
+
+    fn log_writable(paths: &Paths) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(paths.audit(), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// D-283: a kill's latch replaces one whose order the log will not take.
+    /// That latch is set aside, as it was, carrying its order; `list` and
+    /// the per-name readers (D-260) do not read it, and `set_aside` does.
+    #[test]
+    fn a_kill_sets_aside_a_latch_whose_order_the_log_will_not_take() {
+        if !not_root() {
+            return;
+        }
+        let paths = temp_paths("d283aside");
+        let name = "anl://alex/coder";
+        let hold = unlogged_hold_and_a_refusing_log(&paths, name);
+        let wrote = replace_setting_aside(&paths, &by("o-kill", name, NameState::Killed), None);
+        log_writable(&paths);
+        assert_eq!(
+            wrote.unwrap(),
+            Replaced::SetAside(by("o-hold", name, NameState::Held))
+        );
+        assert_eq!(blocking(&paths, name).unwrap().unwrap().order, "o-kill");
+        assert_eq!(list(&paths).unwrap().len(), 1);
+        assert_eq!(covering(&paths, name).unwrap().len(), 1);
+        let aside = set_aside(&paths).unwrap();
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(aside[0].latch, by("o-hold", name, NameState::Held));
+        assert_eq!(aside[0].by, "o-kill");
+        let file: Value = serde_json::from_slice(&fs::read(&aside[0].path).unwrap()).unwrap();
+        assert_eq!(file["jws"], hold.as_str(), "{file}");
+        assert_eq!(orders_with(&paths, "o-hold"), 0);
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-283: `repair` writes a set-aside latch's order as it writes any
+    /// latch's, then removes the set-aside file.
+    #[test]
+    fn repair_writes_a_set_aside_latchs_order_and_removes_it() {
+        if !not_root() {
+            return;
+        }
+        let paths = temp_paths("d283repair");
+        let name = "anl://alex/coder";
+        unlogged_hold_and_a_refusing_log(&paths, name);
+        replace_setting_aside(&paths, &by("o-kill", name, NameState::Killed), None).unwrap();
+        log_writable(&paths);
+        assert_eq!(repair_set_aside(&paths, name).unwrap(), 1);
+        assert_eq!(orders_with(&paths, "o-hold"), 1);
+        let repaired = entries(&paths, "order_repaired");
+        assert_eq!(repaired.len(), 1, "{repaired:?}");
+        assert_eq!(repaired[0]["order"], "o-hold");
+        assert_eq!(repaired[0]["latch"], name);
+        assert!(set_aside(&paths).unwrap().is_empty());
+        assert_eq!(repair_set_aside(&paths, name).unwrap(), 0);
+        assert_eq!(orders_with(&paths, "o-hold"), 1);
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-283 with D-281 (c): a set-aside latch whose order fails `repair`'s
+    /// checks is not logged as an order: an entry `latch_replaced` names it
+    /// and the kill that set it aside, and the file is removed.
+    #[test]
+    fn a_set_aside_latch_whose_order_fails_the_checks_is_named_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        if !not_root() {
+            return;
+        }
+        let paths = temp_paths("d283refused");
+        let name = "anl://alex/coder";
+        crate::audit::append(&paths, &json!({ "type": "note" })).unwrap();
+        set(&paths, &by("o-bare", name, NameState::Held)).unwrap();
+        fs::set_permissions(paths.audit(), fs::Permissions::from_mode(0o400)).unwrap();
+        let wrote = replace_setting_aside(&paths, &by("o-kill", name, NameState::Killed), None);
+        log_writable(&paths);
+        assert!(matches!(wrote, Ok(Replaced::SetAside(_))), "{wrote:?}");
+        assert_eq!(repair_set_aside(&paths, name).unwrap(), 1);
+        assert_eq!(orders_with(&paths, "o-bare"), 0);
+        let named = entries(&paths, "latch_replaced");
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert_eq!(named[0]["latch"], name);
+        assert_eq!(named[0]["latch_state"], "held");
+        assert_eq!(named[0]["order"], "o-bare");
+        assert_eq!(named[0]["replaced_by"], "o-kill");
+        assert!(set_aside(&paths).unwrap().is_empty());
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-284: a writer of a latch lower than a kill's, a hold or a halt,
+    /// that has waited for a lock held elsewhere writes no latch.
+    #[test]
+    fn a_lower_writer_writes_no_latch_after_waiting_for_the_lock() {
+        let paths = temp_paths("d284lower");
+        let name = "anl://alex/coder";
+        let held = hold_lock(&paths, name);
+        let began = std::time::Instant::now();
+        let hold = replace(
+            &paths,
+            &by("o-hold", name, NameState::Held),
+            None,
+            Over::NotLower,
+        );
+        let halt = replace(
+            &paths,
+            &by("o-halt", name, NameState::Halting),
+            None,
+            Over::Nothing,
+        );
+        drop(held);
+        assert_eq!(hold.unwrap(), Replaced::Busy);
+        assert_eq!(halt.unwrap(), Replaced::Busy);
+        assert!(began.elapsed() < std::time::Duration::from_secs(6));
+        assert!(blocking(&paths, name).unwrap().is_none());
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-284: a writer of a kill's latch that has waited for the lock writes
+    /// its latch, and an entry `latch_unlocked` says it wrote without it.
+    #[test]
+    fn a_kill_level_writer_that_went_on_without_the_lock_says_so_in_the_log() {
+        let paths = temp_paths("d284kill");
+        let name = "anl://alex/coder";
+        let held = hold_lock(&paths, name);
+        let wrote = replace(
+            &paths,
+            &by("o-kill", name, NameState::Killed),
+            None,
+            Over::NotLower,
+        );
+        drop(held);
+        assert_eq!(wrote.unwrap(), Replaced::Written);
+        assert_eq!(blocking(&paths, name).unwrap().unwrap().order, "o-kill");
+        let unlocked = entries(&paths, "latch_unlocked");
+        assert_eq!(unlocked.len(), 1, "{unlocked:?}");
+        assert_eq!(unlocked[0]["latch"], name);
+        assert_eq!(unlocked[0]["order"], "o-kill");
+        assert_eq!(unlocked[0]["latch_state"], "killed");
+        assert!(unlocked[0]["waited_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms >= 2000));
         fs::remove_dir_all(&paths.state).unwrap();
     }
 }

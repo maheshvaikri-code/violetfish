@@ -284,7 +284,10 @@ impl Env {
     /// order's id.
     fn lost(&self, level: &str, name: &str) -> String {
         let pause = self.root.join(format!("paused-{level}"));
-        let mut child = self.paused(&[level, name, "--reason", "lost between its writes"], &pause);
+        let mut child = self.paused(
+            &[level, name, "--reason", "lost between its writes"],
+            &pause,
+        );
         let _ = child.kill();
         let _ = child.wait();
         let _ = fs::remove_file(&pause);
@@ -904,5 +907,212 @@ fn lr11_a_reset_names_a_latch_whose_order_fails_the_checks_before_it_removes_it(
         }),
         "{:?}",
         env.audit()
+    );
+}
+
+// ---- D-283: a kill is never stopped by the log ----
+
+/// LR13 (D-283): the anchor fails a run closed over a hold the log never
+/// took, with the log taking nothing. The hold's latch is set aside, the
+/// run is latched severed by the anchor's own order, not left with the
+/// hold's latch, and its processes end. `repair` then writes the hold, then
+/// the anchor's order.
+#[test]
+fn lr13_the_anchor_latches_severed_over_a_hold_the_log_will_not_take() {
+    let env = Env::new("lr13");
+    let name = env.start("lr13", &[], "finish_soon.sh", &["300"]);
+    let pids = env.pids(&name);
+    assert!(!pids.is_empty());
+    let hold = env.unlogged("hold", &name);
+    env.log_mode(0o400);
+    signal("-KILL", env.supervisor(&name));
+    wait_until("the run's processes to end", || {
+        pids.iter().all(|pid| !alive(*pid)).then_some(())
+    });
+    let latched = wait_until("the run to be latched severed", || {
+        env.latch(&name).filter(|l| l.state == NameState::Severed)
+    });
+    env.log_mode(0o600);
+    assert_ne!(latched.order, hold, "{latched:?}");
+    let repaired = env.killhook(&["repair", &name]);
+    assert_eq!(repaired.status.code(), Some(0), "{}", text(&repaired));
+    let hold_at = env
+        .order_at(&hold)
+        .expect("repair did not write the hold from its set-aside latch");
+    let lost_at = env
+        .order_at(&latched.order)
+        .expect("repair did not write the anchor's order");
+    assert!(
+        hold_at < lost_at,
+        "the anchor's order was written before the hold"
+    );
+    assert_eq!(
+        env.entries("order")
+            .iter()
+            .find(|o| o["id"] == latched.order.as_str())
+            .map(|o| o["issued_by"]["id"].clone()),
+        Some(json!("supervisor-lost"))
+    );
+}
+
+/// LR14 (D-283): a kill whose latch cannot be written is delivered all the
+/// same. The latch file's place is taken by a directory, as a stand-in for
+/// a latches directory that will not take a file. The run's processes end,
+/// the kill's order is in the log, and `vf` exits 9, "applied, not
+/// latched", saying so.
+#[test]
+fn lr14_a_kill_whose_latch_cannot_be_written_is_delivered() {
+    let env = Env::new("lr14");
+    let name = env.start("lr14", &[], "finish_soon.sh", &["300"]);
+    let pids = env.pids(&name);
+    assert!(!pids.is_empty());
+    let stem = name.trim_start_matches("anl://").replace('/', "+");
+    let blocker = env.state().join("latches").join(format!("{stem}.json"));
+    fs::create_dir_all(blocker.join("in-the-way")).unwrap();
+    let killed = env.killhook(&["kill", &name, "--reason", "unlatchable"]);
+    let _ = fs::remove_dir_all(&blocker);
+    assert_eq!(killed.status.code(), Some(9), "{}", text(&killed));
+    assert!(text(&killed).contains("not latched"), "{}", text(&killed));
+    wait_until("the run's processes to end", || {
+        pids.iter().all(|pid| !alive(*pid)).then_some(())
+    });
+    assert!(
+        env.entries("order")
+            .iter()
+            .any(|o| o["level"] == "kill" && o["target"] == name.as_str()),
+        "{:?}",
+        env.entries("order")
+    );
+}
+
+// ---- D-284: the lock on a name, held by a stopped process ----
+
+/// A process this test started, holding the lock on a name's latch, stopped
+/// with SIGSTOP: a writer stopped while it held the lock. Killed when
+/// dropped.
+struct LockHolder(Child);
+
+impl Drop for LockHolder {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Env {
+    fn stopped_lock_holder(&self, name: &str) -> LockHolder {
+        let stem = name.trim_start_matches("anl://").replace('/', "+");
+        let path = self.state().join("latches").join(format!("{stem}.lock"));
+        let mut child = Command::new("perl")
+            .args([
+                "-e",
+                r#"use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die "$!"; flock($f, LOCK_EX) or die "$!"; $| = 1; print "locked\n"; sleep 300"#,
+            ])
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "locked");
+        let holder = LockHolder(child);
+        signal("-STOP", holder.0.id() as i64);
+        holder
+    }
+}
+
+/// LR15 (D-284): while a stopped process holds the lock on a run's name, a
+/// hold writes no latch, exits 1 and sends nothing.
+#[test]
+fn lr15_a_hold_writes_and_sends_nothing_while_a_stopped_process_holds_the_lock() {
+    let env = Env::new("lr15");
+    let name = env.start("lr15", &[], "finish_soon.sh", &["300"]);
+    let _holder = env.stopped_lock_holder(&name);
+    let began = Instant::now();
+    let held = env.killhook(&["hold", &name, "--reason", "locked"]);
+    assert_eq!(held.status.code(), Some(1), "{}", text(&held));
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(env.latch(&name).is_none(), "{:?}", env.latch(&name));
+    assert!(
+        !env.entries("order")
+            .iter()
+            .any(|o| o["level"] == "hold" && o["target"] == name.as_str()),
+        "{:?}",
+        env.entries("order")
+    );
+    assert_eq!(env.run_state(&name).as_deref(), Some("running"));
+}
+
+/// LR16 (D-284): while a stopped process holds the lock on a run's name, a
+/// kill lands within the supervisor's kill window plus the two seconds it
+/// waits for the lock. Its latch reads killed, and an entry
+/// `latch_unlocked` says it was written without the lock.
+#[test]
+fn lr16_a_kill_lands_while_a_stopped_process_holds_the_lock_and_says_so() {
+    let env = Env::new("lr16");
+    let name = env.start("lr16", &[], "finish_soon.sh", &["300"]);
+    let pids = env.pids(&name);
+    assert!(!pids.is_empty());
+    let _holder = env.stopped_lock_holder(&name);
+    let began = Instant::now();
+    let killed = env.killhook(&["kill", &name, "--reason", "locked"]);
+    assert_eq!(killed.status.code(), Some(0), "{}", text(&killed));
+    wait_until("the run's processes to end", || {
+        pids.iter().all(|pid| !alive(*pid)).then_some(())
+    });
+    assert!(
+        began.elapsed() < Duration::from_secs(7),
+        "the kill took {:?}",
+        began.elapsed()
+    );
+    let latched = env.latch(&name).unwrap();
+    assert_eq!(latched.state, NameState::Killed, "{latched:?}");
+    assert!(
+        env.entries("latch_unlocked")
+            .iter()
+            .any(|e| e["latch"] == name.as_str() && e["order"] == latched.order.as_str()),
+        "{:?}",
+        env.audit()
+    );
+}
+
+/// LR17 (D-284 with D-281 b): a kill stopped between `vf`'s two writes, a
+/// stopped process holding the lock on the run's name, then the loop
+/// breaker trips: the breaker holds the run, and the latch still reads
+/// killed, by the kill.
+#[test]
+fn lr17_a_breakers_trip_leaves_a_killed_latch_while_a_stopped_process_holds_the_lock() {
+    let env = Env::new("lr17");
+    let _service = env.check_service();
+    let upstream = stub_provider();
+    let trigger = env.work().join("go");
+    let name = env.start(
+        "lr17",
+        &["--upstream", &upstream, "--budget", "1calls"],
+        "calls_when.sh",
+        &[trigger.to_str().unwrap(), "2"],
+    );
+    let pause = env.root.join("paused");
+    let mut kill = env.paused(&["kill", &name, "--reason", "paused"], &pause);
+    let kill_id = env.latch(&name).unwrap().order;
+    let _holder = env.stopped_lock_holder(&name);
+    fs::write(&trigger, b"go").unwrap();
+    wait_until("the breaker to hold the run", || {
+        (env.run_state(&name).as_deref() == Some("held")).then_some(())
+    });
+    let _ = kill.kill();
+    let _ = kill.wait();
+    let latched = env.latch(&name).unwrap();
+    assert_eq!(
+        (latched.state, latched.order.as_str()),
+        (NameState::Killed, kill_id.as_str()),
+        "the breaker wrote over the kill"
     );
 }

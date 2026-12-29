@@ -462,7 +462,7 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
         Ok(latch::Replaced::Written) => {
             let _ = latch::log_once(run.paths, run.name, &id, std::slice::from_ref(&order));
         }
-        Ok(latch::Replaced::Kept(_)) => {}
+        Ok(latch::Replaced::Kept(_) | latch::Replaced::SetAside(_) | latch::Replaced::Busy) => {}
         Err(e) => eprintln!(
             "killhook: {}: not latched severed, and the order {id} not logged: {e}",
             run.name
