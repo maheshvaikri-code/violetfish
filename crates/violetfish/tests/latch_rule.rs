@@ -161,6 +161,20 @@ impl Env {
         })
     }
 
+    /// The process ids the run's status lists.
+    fn pids(&self, name: &str) -> Vec<i32> {
+        self.status()["runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|run| run["name"] == name)
+            .and_then(|run| run["pids"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|pid| pid.as_i64().map(|pid| pid as i32))
+            .collect()
+    }
+
     fn status(&self) -> Value {
         let output = self.killhook(&["status", "--json"]);
         serde_json::from_slice(&output.stdout).unwrap_or(Value::Null)
@@ -479,6 +493,13 @@ fn wait_for<T>(what: &str, within: Duration, mut check: impl FnMut() -> Option<T
     }
 }
 
+/// Whether `pid` is a process that has not ended: there, and not a zombie.
+fn alive(pid: i32) -> bool {
+    killhookd::procs::snapshot()
+        .iter()
+        .any(|proc| proc.pid == pid && proc.is_live())
+}
+
 fn signal(which: &str, pid: i64) {
     let sent = Command::new("kill")
         .args([which, &pid.to_string()])
@@ -573,24 +594,53 @@ fn lr2_a_kill_over_a_latch_whose_order_fails_the_checks_names_that_latch_in_the_
     assert!(named_at < env.order_at(&kill).unwrap());
 }
 
-/// LR3 (D-281 a): when the log will not take the hold the latch carries,
-/// the kill leaves the latch, says so and exits 1.
+/// LR3 (D-283, which amends D-258 for a kill, and D-281 a): with the log
+/// unwritable, a kill over a hold the log never took is delivered all the
+/// same. The run's processes end; the latch reads killed, by the kill; the
+/// hold's latch is set aside, so that `repair` later writes the hold and
+/// then the kill; `vf` exits 8, "applied, log incomplete", naming both
+/// orders; and a check of a call released before the kill gets abort,
+/// reason 20.
 #[test]
-fn lr3_a_kill_leaves_the_latch_when_the_log_will_not_take_the_order_it_carries() {
+fn lr3_a_kill_is_delivered_when_the_log_will_take_neither_the_hold_it_replaces_nor_the_kill() {
     let env = Env::new("lr3");
-    env.warm();
-    let name = format!("anl://{OWNER}/lr3");
+    let service = env.check_service();
+    let name = env.start("lr3", &[], "finish_soon.sh", &["300"]);
+    let pids = env.pids(&name);
+    assert!(!pids.is_empty());
+    let token = env.release("c-lr3", &name);
     let hold = env.unlogged("hold", &name);
     env.log_mode(0o400);
     let killed = env.killhook(&["kill", &name, "--reason", "after"]);
     env.log_mode(0o600);
-    assert_eq!(killed.status.code(), Some(1), "{}", text(&killed));
-    assert!(text(&killed).contains(&hold), "{}", text(&killed));
-    let left = env.latch(&name).unwrap();
-    assert_eq!(
-        (left.state, left.order.as_str()),
-        (NameState::Held, hold.as_str())
+    assert_eq!(killed.status.code(), Some(8), "{}", text(&killed));
+    let latched = env.latch(&name).unwrap();
+    assert_eq!(latched.state, NameState::Killed, "{latched:?}");
+    let kill = latched.order;
+    assert_ne!(kill, hold);
+    assert!(
+        text(&killed).contains(&hold) && text(&killed).contains(&kill),
+        "{}",
+        text(&killed)
     );
+    wait_until("the run's processes to end", || {
+        pids.iter().all(|pid| !alive(*pid)).then_some(())
+    });
+    let verdict = service.check(&env, &token);
+    assert_eq!(
+        (verdict["verdict"].clone(), verdict["reason"].clone()),
+        (json!(2), json!(20)),
+        "{verdict}"
+    );
+    assert_eq!((env.orders_with(&hold), env.orders_with(&kill)), (0, 0));
+    let repaired = env.killhook(&["repair", &name]);
+    assert_eq!(repaired.status.code(), Some(0), "{}", text(&repaired));
+    let hold_at = env
+        .order_at(&hold)
+        .expect("repair did not write the hold from its set-aside latch");
+    let kill_at = env.order_at(&kill).expect("repair did not write the kill");
+    assert!(hold_at < kill_at, "the kill was written before the hold");
+    assert_eq!((env.orders_with(&hold), env.orders_with(&kill)), (1, 1));
 }
 
 // ---- Row 2: the other route, when the target is a child ----
