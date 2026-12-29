@@ -290,15 +290,23 @@ fn a_kill_ends_a_run_whose_supervisor_has_every_outside_slot_taken() {
         .map(|_| UnixStream::connect(&target.socket).unwrap())
         .collect();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // How many of the idle connections the supervisor has closed, as the
+    // trickle finds them: said if the slots never fill.
+    let closed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // The thread owns them, so that no descriptor is opened twice: macOS
     // gives a process 256 by default.
     let trickle = {
         let mut idle = idle;
         let stop = stop.clone();
+        let closed = closed.clone();
         std::thread::spawn(move || {
+            let mut gone = vec![false; idle.len()];
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                for connection in &mut idle {
-                    let _ = connection.write_all(b" ");
+                for (connection, gone) in idle.iter_mut().zip(gone.iter_mut()) {
+                    if connection.write_all(b" ").is_err() && !*gone {
+                        *gone = true;
+                        closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
                 sleep(Duration::from_millis(500));
             }
@@ -306,15 +314,43 @@ fn a_kill_ends_a_run_whose_supervisor_has_every_outside_slot_taken() {
     };
     // Every slot taken first: a status call is answered `busy`. Classifying
     // the callers takes longer on macOS, where it reads the process table
-    // with `ps`, so this waits up to 30 seconds.
+    // with `ps`, so this waits up to 30 seconds. What each probe got is
+    // counted, to be said if the slots never fill.
+    let mut seen: std::collections::BTreeMap<String, usize> = Default::default();
+    let began = Instant::now();
     let busy = wait_for("every slot taken", Duration::from_secs(30), || {
-        let mut extra = UnixStream::connect(&target.socket).ok()?;
-        writeln!(extra, r#"{{"op":"status"}}"#).ok()?;
-        extra.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-        let mut reply = String::new();
-        let _ = BufReader::new(&extra).read_line(&mut reply);
-        if reply.contains("busy") {
-            return Some(reply);
+        let probe = || -> Result<String, String> {
+            let mut extra =
+                UnixStream::connect(&target.socket).map_err(|e| format!("connect: {e}"))?;
+            writeln!(extra, r#"{{"op":"status"}}"#).map_err(|e| format!("write: {e}"))?;
+            extra
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .map_err(|e| format!("timeout: {e}"))?;
+            let mut reply = String::new();
+            BufReader::new(&extra)
+                .read_line(&mut reply)
+                .map_err(|e| format!("read: {e}"))?;
+            Ok(reply)
+        };
+        let got = probe();
+        if let Ok(reply) = &got {
+            if reply.contains("busy") {
+                return Some(reply.clone());
+            }
+        }
+        let kind = match got {
+            Ok(reply) if reply.is_empty() => "closed with no reply".to_string(),
+            Ok(reply) => reply.chars().take(60).collect(),
+            Err(e) => e,
+        };
+        *seen.entry(kind).or_default() += 1;
+        if began.elapsed() > Duration::from_secs(29) {
+            panic!(
+                "timed out waiting for every slot taken ({}): the probes got {seen:?}; \
+                 the supervisor closed {} of the 96 idle connections",
+                mode(),
+                closed.load(std::sync::atomic::Ordering::SeqCst)
+            );
         }
         sleep(Duration::from_millis(450));
         None
