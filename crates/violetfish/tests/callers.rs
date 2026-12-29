@@ -281,31 +281,35 @@ fn a_kill_ends_a_run_whose_supervisor_has_every_outside_slot_taken() {
 
     // Connections from outside the run that never finish a request. Each
     // holds a slot; a byte every half second keeps the supervisor's
-    // 2-second read timeout from ending one. More than the 64 slots: a
-    // probe below can take a slot ahead of one whose caller is still being
-    // identified, and that one is then answered busy and closed, so with
-    // exactly 64 the slots never fill. Probing every half second, fewer
-    // than 32 can be lost so in the 30 seconds this waits.
-    let idle: Vec<UnixStream> = (0..96)
+    // 2-second read timeout from ending one. A probe below can take a slot
+    // ahead of one whose caller is still being identified, and that one is
+    // then answered busy and closed; so can a caller identified late, as on
+    // macOS. Each one closed is opened again at the next byte, so the slots
+    // fill whatever is lost, and a few more than 64 are kept open so that a
+    // probe's slot is taken back at once.
+    const IDLE: usize = 72;
+    let idle: Vec<UnixStream> = (0..IDLE)
         .map(|_| UnixStream::connect(&target.socket).unwrap())
         .collect();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // How many of the idle connections the supervisor has closed, as the
+    // How many times the supervisor has closed an idle connection, as the
     // trickle finds them: said if the slots never fill.
     let closed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // The thread owns them, so that no descriptor is opened twice: macOS
     // gives a process 256 by default.
     let trickle = {
         let mut idle = idle;
+        let socket = target.socket.clone();
         let stop = stop.clone();
         let closed = closed.clone();
         std::thread::spawn(move || {
-            let mut gone = vec![false; idle.len()];
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                for (connection, gone) in idle.iter_mut().zip(gone.iter_mut()) {
-                    if connection.write_all(b" ").is_err() && !*gone {
-                        *gone = true;
+                for connection in idle.iter_mut() {
+                    if connection.write_all(b" ").is_err() {
                         closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if let Ok(again) = UnixStream::connect(&socket) {
+                            *connection = again;
+                        }
                     }
                 }
                 sleep(Duration::from_millis(500));
@@ -347,7 +351,7 @@ fn a_kill_ends_a_run_whose_supervisor_has_every_outside_slot_taken() {
         if began.elapsed() > Duration::from_secs(29) {
             panic!(
                 "timed out waiting for every slot taken ({}): the probes got {seen:?}; \
-                 the supervisor closed {} of the 96 idle connections",
+                 the supervisor closed an idle connection {} times, of {IDLE} kept open",
                 mode(),
                 closed.load(std::sync::atomic::Ordering::SeqCst)
             );
