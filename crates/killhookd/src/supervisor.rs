@@ -1828,6 +1828,12 @@ fn another_run_above(
 /// Whether what can be read of `pid` and its parents marks it as a process
 /// of another run (D-162): on Linux only, where they can be read.
 fn another_run_by_ancestry(shared: &Shared, pid: i32) -> bool {
+    // Arguments and control groups are read on Linux only, so elsewhere
+    // nothing here can find another run, and its ancestors would cost a
+    // reading of the process table, a `ps`, for every caller (#62).
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
     let me = std::process::id() as i32;
     // SAFETY: getppid takes no arguments and cannot fail.
     let my_anchor = unsafe { libc::getppid() };
