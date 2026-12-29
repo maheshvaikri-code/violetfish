@@ -137,8 +137,12 @@ fn agents_dir() -> PathBuf {
         .unwrap()
 }
 
-fn wait_until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + TIMEOUT;
+fn wait_until<T>(what: &str, check: impl FnMut() -> Option<T>) -> T {
+    wait_for(what, TIMEOUT, check)
+}
+
+fn wait_for<T>(what: &str, within: Duration, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + within;
     loop {
         if let Some(value) = check() {
             return value;
@@ -277,13 +281,19 @@ fn a_kill_ends_a_run_whose_supervisor_has_every_outside_slot_taken() {
 
     // Connections from outside the run that never finish a request. Each
     // holds a slot; a byte every half second keeps the supervisor's
-    // 2-second read timeout from ending one.
-    let idle: Vec<UnixStream> = (0..64)
+    // 2-second read timeout from ending one. More than the 64 slots: a
+    // probe below can take a slot ahead of one whose caller is still being
+    // identified, and that one is then answered busy and closed, so with
+    // exactly 64 the slots never fill. Probing every half second, fewer
+    // than 32 can be lost so in the 30 seconds this waits.
+    let idle: Vec<UnixStream> = (0..96)
         .map(|_| UnixStream::connect(&target.socket).unwrap())
         .collect();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The thread owns them, so that no descriptor is opened twice: macOS
+    // gives a process 256 by default.
     let trickle = {
-        let mut idle: Vec<UnixStream> = idle.iter().map(|c| c.try_clone().unwrap()).collect();
+        let mut idle = idle;
         let stop = stop.clone();
         std::thread::spawn(move || {
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -295,14 +305,19 @@ fn a_kill_ends_a_run_whose_supervisor_has_every_outside_slot_taken() {
         })
     };
     // Every slot taken first: a status call is answered `busy`. Classifying
-    // the 64 takes longer on macOS, where it reads the process table.
-    let busy = wait_until("every slot taken", || {
+    // the callers takes longer on macOS, where it reads the process table
+    // with `ps`, so this waits up to 30 seconds.
+    let busy = wait_for("every slot taken", Duration::from_secs(30), || {
         let mut extra = UnixStream::connect(&target.socket).ok()?;
         writeln!(extra, r#"{{"op":"status"}}"#).ok()?;
         extra.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
         let mut reply = String::new();
         let _ = BufReader::new(&extra).read_line(&mut reply);
-        reply.contains("busy").then_some(reply)
+        if reply.contains("busy") {
+            return Some(reply);
+        }
+        sleep(Duration::from_millis(450));
+        None
     });
     assert!(busy.contains("busy"), "{busy}");
 
@@ -315,7 +330,6 @@ fn a_kill_ends_a_run_whose_supervisor_has_every_outside_slot_taken() {
     );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     trickle.join().unwrap();
-    drop(idle);
     assert_eq!(killed.status.code(), Some(6), "the other route: {said}");
     wait_until("the agent's end", || (!alive(primary)).then_some(()));
 }
