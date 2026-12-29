@@ -470,6 +470,25 @@ Who can hold one. A call token never reaches the agent (§8.4): the gate gives i
 
 The payload's `type` is the one field that tells them apart; the members are the second check. No change to the header is proposed: a `typ` for each record type would change what every JWS looks like on the wire, which this track does not do. Receiving systems already check a verdict's `type` and members before they act on it (`kh-receiver`, `wire.rs`, `verify_verdict`), so a Warden-signed order is not taken for a verdict there either.
 
+**The fix, proposed (design only; asked for by the owner on 2026-12-28).** Two ways were weighed.
+
+*A. A distinct `typ` for each kind of record*, such as `killhook-order+jws`, `killhook-call+jws` and `killhook-verdict+jws`, written by `Identity::sign` from the payload's `type`, and required by each verifier. What changes:
+- **Every JWS signed from then on**, operator-signed ones too if the rule is applied to all: the header is signed, so the compact JWS of every order, reset, call token, undo token and verdict changes.
+- **On disk, nothing already written changes, and all of it carries the old `typ`:** the audit log's `jws` entries, the `jws` that latch files carry (D-259), the throttle records kept until their expiry (D-188), and the halting latch from which a halt's deadline is read (D-268). A verifier that requires the new `typ` refuses all of these, so `repair`, a throttle at a run's start, and a halt's deadline read from its latch would need to accept the old `typ` for records written before the change: a second rule that lasts as long as any such record does.
+- **The test vectors**, `tests/vectors/commit-check/`: `call-token-pending.json` and `call-token-final.json` (their `jws`); `verdict-go.json`, `verdict-wait.json` and `verdict-abort-20.json` (their `jws`); `check.json` and `outcome.json`, whose `body` holds the call token, so the SHA-256 of `check.json`'s body changes, and with it each verdict's `check_sha256` in its `dev.violetfish.check-binding` member (D-74). They are made by `write_commit_check_vectors` with a fixed seed, so they would be written again, and the README's line on the header changed.
+- **`kh-receiver` and `kh-mcp-receiver`**, which read only `alg` (`wire.rs`, `verify_jws`), gain nothing unless they check `typ` too; another receiving system following the draft does not, since the draft defines no `typ` (Section 5 names only `alg`). And `kh-receiver`'s own tests sign with `typ` `killhook+jws` (`wire.rs`, the test `sign`).
+
+*B. A check on the payload's `type` wherever a JWS is verified.* What changes: no record on disk and no test vector. What each verifier does today, read on main:
+- `check.rs`, `released` (a check's call token): `warden::verify`, then refuses a payload whose `type` is not `call`. Already checked.
+- `kh-receiver`, `verify_call_token` and `verify_verdict`, used by `kh-mcp-receiver` too: `check_record` refuses a `type` other than `call` or `verdict`. Already checked.
+- A supervisor's `accept` (orders and resets): `check` refuses a `type` other than the kind asked for, before any other member is read (D-90). Already checked; the Warden-signed order of X7 goes through it.
+- `repair` (`latch::repair_carried` once D-281 is merged) and `latch::carried_halt_deadline`: refuse a `type` other than `order`. Already checked.
+- `start_throttles` (a throttle record at a run's start): checks `level`, `id` and `target`, not `type`. A reset has no `level`, so nothing gets through today, but the check rests on that. Proposed: refuse a `type` other than `order` first.
+- `started_with` (a throttle delivered as a run starts): reads only `id`, to find a report the run already has. Nothing is applied from it. Proposed: the same check, for one rule everywhere.
+- The X7 build adds a supervisor and `repair` accepting the Warden key for orders: both go through the checks above, with the rule of this part (type, members, issuer, exact target).
+
+**Proposed: B.** It changes nothing on the wire or on disk, which this track does not do; its checks are in place at every verifier but two, and those two are one line each. A gives a second, redundant label only where VioletFish's own verifiers read it, and costs a rule for old records for as long as any is kept. Test W24, and two unit tests added for `start_throttles` and `started_with` (a Warden-signed or operator-signed record whose `type` is not `order` is ignored), would show it.
+
 Test W24 sends a Warden-signed call token, undo token and verdict to a supervisor as orders, and puts each in a latch for `repair`. It passes on main, because the Warden key is not enrolled. It must keep passing after the build, when the payload's `type` refuses them.
 
 ## Part 9. Halt (X1) and leases (X4) (D-238)
