@@ -139,6 +139,46 @@ fn write(paths: &Paths, latch: &Latch, carried: Option<&Carried>) -> io::Result<
     })
 }
 
+/// How a writer's latch may meet the latch already on its name (D-281).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Over {
+    /// Any latch on the name that is not higher than this one.
+    NotLower,
+    /// No latch at all: the writer checked that none was there, and keeps
+    /// to that.
+    Nothing,
+}
+
+/// What `replace` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Replaced {
+    Written,
+    /// Not written: the latch on the name, which is higher, or which is
+    /// there at all for `Over::Nothing`, stays.
+    Kept(Latch),
+}
+
+/// Writes the latch for its name under D-281. Not built yet: writes as
+/// `set_carrying` does.
+pub fn replace(
+    paths: &Paths,
+    latch: &Latch,
+    carried: Option<&Carried>,
+    _over: Over,
+) -> io::Result<Replaced> {
+    write(paths, latch, carried)?;
+    Ok(Replaced::Written)
+}
+
+/// Writes a writer's own order to the audit log, unless the log holds it
+/// already. Not built yet: writes it every time.
+pub fn log_once(paths: &Paths, _name: &str, _order: &str, entries: &[Value]) -> io::Result<bool> {
+    for entry in entries {
+        crate::audit::append(paths, entry)?;
+    }
+    Ok(true)
+}
+
 /// Every latch currently set.
 pub fn list(paths: &Paths) -> io::Result<Vec<Latch>> {
     let mut latches = Vec::new();
@@ -515,6 +555,329 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(blocking(&paths, "anl://alex/coder/r-1").unwrap().is_some());
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+    // ---- D-281: no writer hides an order, and none writes a lower latch ----
+
+    fn identity(paths: &Paths) -> crate::sign::Identity {
+        crate::sign::load_or_create_identity(paths).unwrap().0
+    }
+
+    fn signed_order(identity: &crate::sign::Identity, id: &str, name: &str, level: &str) -> Value {
+        json!({
+            "type": "order", "v": "0.1", "id": id, "target": name, "level": level,
+            "reason": "test", "issued_by": { "type": "operator", "id": identity.kid },
+            "issued_at": "2026-12-01T00:00:00.000Z", "expires_at": "2026-12-01T00:05:00.000Z",
+            "epoch": 1, "require": "confirmed",
+        })
+    }
+
+    fn by(order: &str, name: &str, state: NameState) -> Latch {
+        Latch {
+            order: order.to_string(),
+            ..latch(name, state)
+        }
+    }
+
+    fn entries(paths: &Paths, kind: &str) -> Vec<Value> {
+        crate::audit::read_all(paths)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry["type"] == kind)
+            .collect()
+    }
+
+    fn orders_with(paths: &Paths, id: &str) -> usize {
+        entries(paths, "order")
+            .iter()
+            .filter(|order| order["id"] == id)
+            .count()
+    }
+
+    /// D-281 (a): a latch carrying a signed order the log does not hold is
+    /// replaced only once that order is in the log, with its `jws` entry and
+    /// `order_repaired` naming the latch.
+    #[test]
+    fn a_writer_logs_the_order_a_latch_carries_before_it_replaces_the_latch() {
+        let paths = temp_paths("d281a");
+        let identity = identity(&paths);
+        let name = "anl://alex/coder";
+        let hold = identity.sign(&signed_order(&identity, "o-hold", name, "hold"));
+        set_carrying(
+            &paths,
+            &by("o-hold", name, NameState::Held),
+            &Carried::Signed(hold),
+        )
+        .unwrap();
+        let kill = identity.sign(&signed_order(&identity, "o-kill", name, "kill"));
+        let wrote = replace(
+            &paths,
+            &by("o-kill", name, NameState::Killed),
+            Some(&Carried::Signed(kill)),
+            Over::NotLower,
+        )
+        .unwrap();
+        assert_eq!(wrote, Replaced::Written);
+        assert_eq!(orders_with(&paths, "o-hold"), 1);
+        assert!(entries(&paths, "jws")
+            .iter()
+            .any(|e| e["record"] == "o-hold"));
+        let repaired = entries(&paths, "order_repaired");
+        assert_eq!(repaired.len(), 1, "{repaired:?}");
+        assert_eq!(repaired[0]["order"], "o-hold");
+        assert_eq!(repaired[0]["latch"], name);
+        assert_eq!(repaired[0]["latch_state"], "held");
+        let now = blocking(&paths, name).unwrap().unwrap();
+        assert_eq!(
+            (now.state, now.order.as_str()),
+            (NameState::Killed, "o-kill")
+        );
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-281 (c): a carried order that fails `repair`'s checks is not
+    /// logged as an order. The latch is replaced, and an entry names the
+    /// latch, its state and its order id. A latch file that cannot be read
+    /// is named the same way.
+    #[test]
+    fn a_carried_order_that_fails_the_checks_is_not_logged_and_its_latch_is_named() {
+        let paths = temp_paths("d281c");
+        let identity = identity(&paths);
+        let name = "anl://alex/coder";
+        // Unsigned, and not issued by a rule: nothing vouches for it.
+        let record = signed_order(&identity, "o-bare", name, "hold");
+        set_carrying(
+            &paths,
+            &by("o-bare", name, NameState::Held),
+            &Carried::Record(record),
+        )
+        .unwrap();
+        let wrote = replace(
+            &paths,
+            &by("o-kill", name, NameState::Killed),
+            None,
+            Over::NotLower,
+        )
+        .unwrap();
+        assert_eq!(wrote, Replaced::Written);
+        assert_eq!(orders_with(&paths, "o-bare"), 0);
+        assert!(entries(&paths, "order_repaired").is_empty());
+        let named = entries(&paths, "latch_replaced");
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert_eq!(named[0]["latch"], name);
+        assert_eq!(named[0]["latch_state"], "held");
+        assert_eq!(named[0]["order"], "o-bare");
+        assert_eq!(named[0]["replaced_by"], "o-kill");
+        assert!(named[0]["why"].as_str().is_some_and(|why| !why.is_empty()));
+
+        let other = "anl://alex/other";
+        fs::write(file_for(&paths, other), b"{\"name\": \"anl://al").unwrap();
+        replace(
+            &paths,
+            &by("o-kill2", other, NameState::Killed),
+            None,
+            Over::NotLower,
+        )
+        .unwrap();
+        let named = entries(&paths, "latch_replaced");
+        assert_eq!(named.len(), 2, "{named:?}");
+        assert_eq!(named[1]["latch"], other);
+        assert_eq!(named[1]["order"], "unknown");
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// A latch whose order the log holds is replaced with nothing written.
+    #[test]
+    fn a_latch_whose_order_is_logged_is_replaced_with_nothing_written() {
+        let paths = temp_paths("d281logged");
+        let identity = identity(&paths);
+        let name = "anl://alex/coder";
+        let order = signed_order(&identity, "o-hold", name, "hold");
+        crate::audit::append(&paths, &order).unwrap();
+        set_carrying(
+            &paths,
+            &by("o-hold", name, NameState::Held),
+            &Carried::Signed(identity.sign(&order)),
+        )
+        .unwrap();
+        let before = crate::audit::read_all(&paths).unwrap().len();
+        replace(
+            &paths,
+            &by("o-kill", name, NameState::Killed),
+            None,
+            Over::NotLower,
+        )
+        .unwrap();
+        assert_eq!(crate::audit::read_all(&paths).unwrap().len(), before);
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-281 (b): no writer replaces a latch with a lower one: `held` over
+    /// `killed`, `severed` or `halting` is not written. Equal or higher is.
+    #[test]
+    fn no_writer_replaces_a_latch_with_a_lower_one() {
+        let paths = temp_paths("d281b");
+        let name = "anl://alex/coder";
+        for higher in [NameState::Killed, NameState::Severed, NameState::Halting] {
+            set(&paths, &by("o-high", name, higher)).unwrap();
+            let wrote = replace(
+                &paths,
+                &by("o-low", name, NameState::Held),
+                None,
+                Over::NotLower,
+            )
+            .unwrap();
+            assert_eq!(
+                wrote,
+                Replaced::Kept(by("o-high", name, higher)),
+                "{higher:?}"
+            );
+            assert_eq!(blocking(&paths, name).unwrap().unwrap().order, "o-high");
+        }
+        set(&paths, &by("o-halt", name, NameState::Halting)).unwrap();
+        let wrote = replace(
+            &paths,
+            &by("o-held", name, NameState::Held),
+            None,
+            Over::NotLower,
+        )
+        .unwrap();
+        assert!(matches!(wrote, Replaced::Kept(_)));
+        for (low, high) in [
+            (NameState::Held, NameState::Held),
+            (NameState::Held, NameState::Halting),
+            (NameState::Halting, NameState::Killed),
+            (NameState::Killed, NameState::Severed),
+            (NameState::Severed, NameState::Killed),
+        ] {
+            set(&paths, &by("o-was", name, low)).unwrap();
+            let wrote = replace(&paths, &by("o-new", name, high), None, Over::NotLower).unwrap();
+            assert_eq!(wrote, Replaced::Written, "{high:?} over {low:?}");
+            assert_eq!(blocking(&paths, name).unwrap().unwrap().state, high);
+        }
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// A writer that checked that no latch was on its name writes none over
+    /// one written since (`vf killhook halt`, row 5).
+    #[test]
+    fn a_writer_that_found_no_latch_writes_none_over_one_written_since() {
+        let paths = temp_paths("d281nothing");
+        let name = "anl://alex/coder";
+        set(&paths, &by("o-was", name, NameState::Held)).unwrap();
+        let wrote = replace(
+            &paths,
+            &by("o-halt", name, NameState::Halting),
+            None,
+            Over::Nothing,
+        )
+        .unwrap();
+        assert_eq!(wrote, Replaced::Kept(by("o-was", name, NameState::Held)));
+        let other = "anl://alex/other";
+        let wrote = replace(
+            &paths,
+            &by("o-halt", other, NameState::Halting),
+            None,
+            Over::Nothing,
+        )
+        .unwrap();
+        assert_eq!(wrote, Replaced::Written);
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-281 (a): when the log will not take the carried order, the latch
+    /// is not replaced, and the writer is told.
+    #[test]
+    fn a_latch_is_not_replaced_when_the_log_will_not_take_its_order() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid takes no arguments.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root can write a file of mode 0400");
+            return;
+        }
+        let paths = temp_paths("d281refused");
+        let identity = identity(&paths);
+        let name = "anl://alex/coder";
+        crate::audit::append(&paths, &json!({ "type": "note" })).unwrap();
+        let hold = identity.sign(&signed_order(&identity, "o-hold", name, "hold"));
+        set_carrying(
+            &paths,
+            &by("o-hold", name, NameState::Held),
+            &Carried::Signed(hold),
+        )
+        .unwrap();
+        fs::set_permissions(paths.audit(), fs::Permissions::from_mode(0o400)).unwrap();
+        let wrote = replace(
+            &paths,
+            &by("o-kill", name, NameState::Killed),
+            None,
+            Over::NotLower,
+        );
+        fs::set_permissions(paths.audit(), fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(wrote.is_err(), "{wrote:?}");
+        assert_eq!(blocking(&paths, name).unwrap().unwrap().order, "o-hold");
+        assert_eq!(orders_with(&paths, "o-hold"), 0);
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// A writer's own order is written once: not again when the log holds
+    /// it, as after another writer repaired it from the latch.
+    #[test]
+    fn log_once_writes_an_order_the_log_does_not_hold_and_only_that() {
+        let paths = temp_paths("d281once");
+        let order = json!({ "type": "order", "id": "o-1" });
+        let note = json!({ "type": "jws", "record": "o-1" });
+        assert!(log_once(
+            &paths,
+            "anl://alex/coder",
+            "o-1",
+            &[order.clone(), note.clone()]
+        )
+        .unwrap());
+        assert!(!log_once(&paths, "anl://alex/coder", "o-1", &[order, note]).unwrap());
+        assert_eq!(orders_with(&paths, "o-1"), 1);
+        assert_eq!(entries(&paths, "jws").len(), 1);
+        fs::remove_dir_all(&paths.state).unwrap();
+    }
+
+    /// D-281 in a race (rows 3 and 5): eight writers replace one name's
+    /// latch at once, each carrying an order of its own the log does not
+    /// hold. Every order a replaced latch carried is logged exactly once,
+    /// and only the last latch's is not.
+    #[test]
+    fn writers_of_one_name_at_once_log_each_replaced_order_once() {
+        let paths = temp_paths("d281race");
+        let identity = identity(&paths);
+        let name = "anl://alex/coder";
+        let first = identity.sign(&signed_order(&identity, "o-first", name, "kill"));
+        set_carrying(
+            &paths,
+            &by("o-first", name, NameState::Killed),
+            &Carried::Signed(first),
+        )
+        .unwrap();
+        let ids: Vec<String> = (0..8).map(|i| format!("o-w{i}")).collect();
+        std::thread::scope(|scope| {
+            for id in &ids {
+                let (paths, identity) = (&paths, &identity);
+                scope.spawn(move || {
+                    let jws = identity.sign(&signed_order(identity, id, name, "kill"));
+                    replace(
+                        paths,
+                        &by(id, name, NameState::Killed),
+                        Some(&Carried::Signed(jws)),
+                        Over::NotLower,
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        let last = blocking(&paths, name).unwrap().unwrap().order;
+        for id in ids.iter().map(String::as_str).chain(["o-first"]) {
+            let want = usize::from(id != last);
+            assert_eq!(orders_with(&paths, id), want, "{id}, last {last}");
+        }
+        assert_eq!(entries(&paths, "order_repaired").len(), 8);
         fs::remove_dir_all(&paths.state).unwrap();
     }
 }
