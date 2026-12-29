@@ -2844,6 +2844,46 @@ mod tests {
         (root, shared)
     }
 
+    /// #62, asked for by the owner on 28 December: how long identifying one
+    /// caller from outside the run takes here. On macOS it runs `ps` for
+    /// the caller's environment and for the process table; on Linux it
+    /// reads `/proc`. Twenty callers one at a time, then 64 at once, as
+    /// when every outside slot is being filled. The times are written to
+    /// standard error past the test harness's capture, so that CI's log
+    /// shows them; the test checks only that each is the operator.
+    #[test]
+    fn identifying_a_caller_from_outside_is_timed() {
+        let (root, shared) = test_shared("timed");
+        let time_one = || {
+            let (ours, _theirs) = UnixStream::pair().unwrap();
+            let began = Instant::now();
+            let peer = classify(&shared, &ours);
+            let took = began.elapsed().as_secs_f64() * 1000.0;
+            assert!(matches!(peer, Peer::Operator));
+            took
+        };
+        let mut one: Vec<f64> = (0..20).map(|_| time_one()).collect();
+        one.sort_by(f64::total_cmp);
+        let began = Instant::now();
+        let mut together: Vec<f64> = thread::scope(|scope| {
+            let threads: Vec<_> = (0..64).map(|_| scope.spawn(time_one)).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let all = began.elapsed().as_secs_f64() * 1000.0;
+        together.sort_by(f64::total_cmp);
+        let _ = writeln!(
+            std::io::stderr(),
+            "#62 measure ({}): identifying one caller took median {:.1} ms, slowest {:.1} ms, of 20 one at a time; 64 at once took {:.1} ms in all, median {:.1} ms, slowest {:.1} ms",
+            std::env::consts::OS,
+            one[10],
+            one[19],
+            all,
+            together[32],
+            together[63]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// #62: a record whose signature does not verify is refused without
     /// waiting for the operation lock, so a stream of them cannot delay
     /// the operator's own order behind it.
