@@ -263,6 +263,22 @@ impl Env {
         id
     }
 
+    /// `vf killhook <level> <name>` lost between its two writes: stopped
+    /// there by D-257's switch, then killed. It leaves its latch, carrying
+    /// an order the log does not hold, and sent the order to no run. Used
+    /// for a kill, which the log no longer stops (D-283). Returns the
+    /// order's id.
+    fn lost(&self, level: &str, name: &str) -> String {
+        let pause = self.root.join(format!("paused-{level}"));
+        let mut child = self.paused(&[level, name, "--reason", "lost between its writes"], &pause);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(&pause);
+        let id = self.latch(name).expect("the latch stays").order;
+        assert_eq!(self.orders_with(&id), 0, "the log took {id}");
+        id
+    }
+
     /// A latch on `name` carrying an order nothing vouches for: unsigned,
     /// and issued by an operator, not a rule. `repair` refuses it.
     fn unvouched(&self, name: &str, id: &str) {
@@ -644,7 +660,7 @@ fn lr6_a_halts_other_route_logs_an_unlogged_kill_before_it_latches_the_run() {
         (env.run_state(&name).as_deref() == Some("halting")).then_some(())
     });
     env.stop_supervisor(&name);
-    let kill = env.unlogged("kill", &name);
+    let kill = env.lost("kill", &name);
     // At its deadline, plus five seconds and the reply timeout, `vf`
     // gives up on the stopped supervisor and takes the other route.
     wait_for("the halt to end", Duration::from_secs(40), || {
@@ -723,7 +739,7 @@ fn lr8_a_halts_end_logs_an_unlogged_kill_of_the_run_and_latches_carrying_the_hal
     wait_until("the run to be halting", || {
         (env.run_state(&name).as_deref() == Some("halting")).then_some(())
     });
-    let kill = env.unlogged("kill", &name);
+    let kill = env.lost("kill", &name);
     let ended = wait_for("the halt's final report", Duration::from_secs(20), || {
         env.position(|e| {
             e["type"] == "report" && e["order"] == id.as_str() && e["result"] == "killed"
