@@ -674,11 +674,14 @@ fn lr6_a_halts_other_route_logs_an_unlogged_kill_before_it_latches_the_run() {
 
 /// LR7 (W20, second part): a hold stopped between its two writes, then the
 /// supervisor lost: the anchor logs the hold before it latches the run
-/// severed by its own order.
+/// severed by its own order. The agent ends on SIGTERM: under systemd
+/// (D-60) the stop command, which latches the run, runs only once the
+/// service's processes are gone, and one that ignores SIGTERM keeps it
+/// waiting for the user manager's stop timeout, 90 seconds.
 #[test]
 fn lr7_the_anchor_logs_a_hold_it_finds_unlogged_before_it_latches() {
     let env = Env::new("lr7");
-    let name = env.start("lr7", &[], "ignore_stop.sh", &[]);
+    let name = env.start("lr7", &[], "finish_soon.sh", &["300"]);
     let pause = env.root.join("paused");
     let mut hold = env.paused(&["hold", &name, "--reason", "paused"], &pause);
     let hold_id = env.latch(&name).unwrap().order;
