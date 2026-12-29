@@ -2844,6 +2844,21 @@ mod tests {
         (root, shared)
     }
 
+    /// #62: identifying a caller from outside reads the whole process table
+    /// once at most. On macOS each reading starts `ps`, and the rules that
+    /// read a process's arguments and control group apply on Linux only
+    /// (D-162), so there they must not cost a reading of their own.
+    #[test]
+    fn identifying_a_caller_from_outside_reads_the_process_table_once_at_most() {
+        let (root, shared) = test_shared("reads");
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let before = procs::table_reads_here();
+        assert!(matches!(classify_caller(&shared, &ours), Peer::Operator));
+        let reads = procs::table_reads_here() - before;
+        assert!(reads <= 1, "{reads} readings of the process table");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// #62, asked for by the owner on 28 December: how long identifying one
     /// caller from outside the run takes here. On macOS it runs `ps` for
     /// the caller's environment and for the process table; on Linux it
