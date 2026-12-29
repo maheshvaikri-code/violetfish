@@ -395,9 +395,21 @@ Before, send to receipt grew with the latch files, from the gate's release readi
   - **The orphan test.** CA1 was written on 20 December (`c9ed502`). It failed on Aroora and on CI in every Linux mode.
   - **After the change, in WSL.** CA2 to CA4 passed, killhookd's unit tests 169 passed, and fmt and clippy are clean. The whole workspace failed the same tests as main at 777ec03, which WSL cannot run contained, plus CA1 alone, which needs a contained run.
   - **One test change.** CA1 is ignored on macOS, in its own commit (`6514532`), for the gap below.
+- **Found in CI.**
+  - **CA4's setup, 03f4008.** CA4 failed at its own setup ("timed out waiting for every slot taken") in four of the eight test jobs of pull request #123's two builds. The test now opens 96 connections, probes every half second and waits 30 seconds (`f6d0397`, a test change in its own commit), and passed 3 of 3 in WSL. At 86a71b2 it still failed in both builds with `KILLHOOK_TRACKING=observed` and in the macOS push build, and it passes in WSL under the same tracking, so the cause is not known. It now says, when it times out, what each probe got and how many idle connections the supervisor closed (`b2ebff1`, a test change in its own commit). Not fixed.
+  - **A `ps` for nothing on macOS.** The rule of D-162 read every caller's ancestors on macOS too, one more reading of the process table, a `ps`, for each caller, though nothing there could find another run. It now returns at once off Linux (`86a71b2`). Its test (`90e8faf`: identifying a caller reads the process table once at most) can fail only on macOS, and was not seen failing first: the Mac mini is on hold. It passed on both macOS builds at 86a71b2.
+  - **The hold test on macOS.** `an_operator_hold_is_on_record_before_the_run_shows_it` (`m2.rs`) failed in the macOS pull-request build at 03f4008, its hold not exiting 0, and passed in both macOS builds at 86a71b2. Whether the extra `ps` caused it is not shown.
+- **Measured, 29 December 2026.** How long a supervisor takes to identify a caller from outside its run, from `classify` in a unit test (`8f17932`), on GitHub's runners at 86a71b2:
+
+  | | One at a time (20): median | slowest | 64 at once: in all | median | slowest |
+  |---|---|---|---|---|---|
+  | Linux (Ubuntu) | 0.1 ms | 0.2 ms | 7.5 to 8.3 ms | 0.4 to 2.1 ms | 3.1 to 4.9 ms |
+  | macOS | 29.4 to 31.4 ms | 54.4 to 56.9 ms | 853 to 861 ms | 797 to 814 ms | 852 to 860 ms |
+
+  On macOS each caller costs about 30 ms, two `ps` commands (its environment, then the whole process table for its ancestors), and 64 callers at once take about 0.85 s, more than 40% of the 2 seconds in which `vf` waits for a supervisor to say it has an order (D-97). An operator's order that arrives with the slots taken waits behind them, so under load it could get no answer in time, and `vf` would take the other route. Raised as an issue.
 - **Not tested.**
   - **CA1 after the change.** It passed on CI's three Linux jobs (default, `1` and observed tracking) on pull request #123. It has not run on Aroora.
-  - **CA4 on macOS.** CI's macOS runner failed its own precondition: the connections' read timeout ran out before all 64 held a slot, since classifying a caller reads the process table there. The test now keeps them open and waits for `busy` (`3623ab4`, a test change in its own commit).
+  - **CA4 on macOS.** CI's macOS runner failed its own precondition: the connections' read timeout ran out before all 64 held a slot, since classifying a caller reads the process table there. The test now keeps them open and waits for `busy` (`3623ab4`, a test change in its own commit). It passed in the macOS pull-request build at 86a71b2 and failed in the push build, as above.
   - **The full check.** Not yet run; Aroora is in use for AgentOutlaw's sweep.
   - **macOS.** Nothing is added there. An orphan there has only `launchd` above it, so it is still taken for the operator and can read another run's status. Orders and resets still need an enrolled key (THREAT-MODEL, "Not defended").
   - **`--observed` runs.** An agent of an `--observed` run that calls a supervisor under another state directory: an observed run's processes are under its anchor, so the rule should apply, but no test covers it.
