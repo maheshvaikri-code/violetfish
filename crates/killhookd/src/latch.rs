@@ -158,21 +158,278 @@ pub enum Replaced {
     Kept(Latch),
 }
 
-/// Writes the latch for its name under D-281. Not built yet: writes as
-/// `set_carrying` does.
+/// How high a latch state stands, in the draft's order of levels (Section 6.3) (D-281): a
+/// hold, then a halt, then a kill. `severed` is the state of a stop no
+/// supervisor confirmed, of a kill or of a hold: it stands with `killed`,
+/// since a hold cannot follow either (D-96).
+fn rank(state: NameState) -> u8 {
+    match state {
+        NameState::Held => 1,
+        NameState::Halting => 2,
+        NameState::Killed | NameState::Severed => 3,
+        _ => 0,
+    }
+}
+
+/// An exclusive lock on one name's latch file, held while a writer reads
+/// what the file carries and replaces or removes it, and while a writer
+/// logs its own order (D-281). It is a file of its own beside the latch,
+/// `<name>.lock`, which `list` and `covering` never read, locked with
+/// `flock`, so a writer that is lost lets go of it. If the file cannot be
+/// opened, as in a latches directory its owner cannot write, the writer
+/// goes on without the lock, and its write fails or succeeds as before.
+struct NameLock(#[allow(dead_code)] Option<fs::File>);
+
+fn lock(paths: &Paths, name: &str) -> NameLock {
+    let path = file_for(paths, name).with_extension("lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .or_else(|_| fs::File::open(&path))
+        .ok();
+    #[cfg(unix)]
+    if let Some(file) = &file {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            // SAFETY: the descriptor is open for as long as `file` is.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                break;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+    NameLock(file)
+}
+
+/// The latch on exactly `name` as its file is now: none, the latch, or,
+/// for a file that is there but cannot be read, a latch all the same.
+fn current(paths: &Paths, name: &str) -> Option<Latch> {
+    match fs::read(file_for(paths, name)) {
+        Ok(bytes) => Some(
+            serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|value| from_json(&value))
+                .unwrap_or_else(|| unreadable(name)),
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some(unreadable(name)),
+    }
+}
+
+/// Whether the audit log holds an order with this id.
+pub fn order_logged(paths: &Paths, id: &str) -> io::Result<bool> {
+    Ok(crate::audit::read_all(paths)?
+        .iter()
+        .any(|record| record["type"] == "order" && record["id"] == id))
+}
+
+/// The levels of order that can have left a latch in each state (D-259):
+/// a hold `held`; a kill `killed`; a halt `halting`, then `killed` or
+/// `severed` when it ends; the other route, or the anchor's kill,
+/// `severed`.
+pub fn levels_for(state: NameState) -> &'static [&'static str] {
+    match state {
+        NameState::Held => &["hold"],
+        NameState::Killed => &["kill", "halt"],
+        NameState::Severed => &["kill", "hold", "halt"],
+        NameState::Halting => &["halt"],
+        _ => &[],
+    }
+}
+
+/// Why a latch's order was not written to the log from the latch.
+#[derive(Debug)]
+pub enum RepairError {
+    /// The latch carries no order, or one that fails `repair`'s checks.
+    Refused(String),
+    /// The audit log did not take it.
+    Log(io::Error),
+}
+
+impl std::fmt::Display for RepairError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RepairError::Refused(why) => write!(f, "{why}"),
+            RepairError::Log(e) => write!(f, "the audit log: {e}"),
+        }
+    }
+}
+
+/// Writes the order a latch carries to the audit log, under the lock on
+/// its name, unless the log holds it already (D-259, D-281). Returns
+/// whether it wrote it: not when the latch is gone or set by another order
+/// since `latch` was read.
+pub fn repair(paths: &Paths, latch: &Latch) -> Result<bool, RepairError> {
+    let _lock = lock(paths, &latch.name);
+    match current(paths, &latch.name) {
+        Some(now) if now.order == latch.order => {}
+        _ => return Ok(false),
+    }
+    if order_logged(paths, &latch.order).map_err(RepairError::Log)? {
+        return Ok(false);
+    }
+    repair_carried(paths, latch).map(|()| true)
+}
+
+/// `vf killhook repair`'s checks and writes, for one latch (D-259): a
+/// signed order must verify under a key enrolled for `stop`; a record
+/// without a signature must have been issued by a rule. Either must be the
+/// latch's order, fit its name and its state. Then the order, its `jws`
+/// entry when signed, and `order_repaired`. Writes nothing it refuses.
+fn repair_carried(paths: &Paths, latch: &Latch) -> Result<(), RepairError> {
+    let refused = |why: &str| RepairError::Refused(why.to_string());
+    let carried = carried(paths, &latch.name).ok_or_else(|| {
+        refused("the latch does not carry its order, so it cannot be repaired; a reset removes the latch")
+    })?;
+    let (record, signed) = match &carried {
+        Carried::Signed(jws) => {
+            let verified = crate::sign::verify(paths, jws, crate::sign::Role::Stop)
+                .map_err(RepairError::Refused)?;
+            (verified.payload, Some((verified.kid, jws.as_str())))
+        }
+        Carried::Record(record) => {
+            if record["issued_by"]["type"] != "rule" {
+                return Err(refused(
+                    "the carried record has no signature and was not issued by a rule",
+                ));
+            }
+            (record.clone(), None)
+        }
+    };
+    let text = |key: &str| record[key].as_str().unwrap_or("?");
+    if record["type"] != "order" {
+        return Err(refused("the carried record is not an order"));
+    }
+    if record["id"].as_str() != Some(latch.order.as_str()) {
+        return Err(RepairError::Refused(format!(
+            "the carried order {} is not the latch's order {}",
+            text("id"),
+            latch.order
+        )));
+    }
+    let target = text("target");
+    let fits = match signed {
+        // The other route latches a run whose child was the target.
+        Some(_) => covers(target, &latch.name) || covers(&latch.name, target),
+        None => target == latch.name,
+    };
+    if !fits {
+        return Err(RepairError::Refused(format!(
+            "the order's target {target} does not fit the latch on {}",
+            latch.name
+        )));
+    }
+    if !levels_for(latch.state).contains(&text("level")) {
+        return Err(RepairError::Refused(format!(
+            "the order's level {} does not fit a latch {}",
+            text("level"),
+            latch.state.as_str()
+        )));
+    }
+    let write = |entry: &Value| crate::audit::append(paths, entry).map_err(RepairError::Log);
+    write(&record)?;
+    if let Some((kid, jws)) = &signed {
+        write(&json!({ "type": "jws", "record": latch.order, "kid": kid, "jws": jws }))?;
+    }
+    write(&json!({
+        "type": "order_repaired",
+        "order": latch.order,
+        "latch": latch.name,
+        "latch_state": latch.state.as_str(),
+        "latch_at": latch.at,
+        "signed": signed.is_some(),
+        "at": crate::util::rfc3339(crate::util::now_ms()),
+    }))
+}
+
+/// Before `latch` is replaced or removed, under the lock on its name: its
+/// order goes to the log if the log lacks it, as `repair` writes it
+/// (D-281 a). One that fails `repair`'s checks is not logged as an order;
+/// `noted` is written instead, an entry naming the latch, its state, its
+/// order id and why (D-281 c). An error when the log takes neither: the
+/// caller then leaves the latch as it is.
+fn keep_order(paths: &Paths, latch: &Latch, mut noted: Value, doing: &str) -> io::Result<()> {
+    let refused_by_log = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "the latch on {} carries order {}, which the audit log does not hold, and the log could not take it ({e}), so the latch was not {doing}",
+                latch.name, latch.order
+            ),
+        )
+    };
+    if latch.order != "unknown" && order_logged(paths, &latch.order).map_err(refused_by_log)? {
+        return Ok(());
+    }
+    let why = match repair_carried(paths, latch) {
+        Ok(()) => return Ok(()),
+        Err(RepairError::Log(e)) => return Err(refused_by_log(e)),
+        Err(RepairError::Refused(why)) => why,
+    };
+    noted["latch"] = json!(latch.name);
+    noted["latch_state"] = json!(latch.state.as_str());
+    noted["order"] = json!(latch.order);
+    noted["why"] = json!(why);
+    noted["at"] = json!(crate::util::rfc3339(crate::util::now_ms()));
+    crate::audit::append(paths, &noted).map_err(refused_by_log)?;
+    eprintln!(
+        "the latch on {} ({}, order {}) was {doing}, and its order was not written to the audit log: {why}. The log names the latch ({})",
+        latch.name,
+        latch.state.as_str(),
+        latch.order,
+        noted["type"].as_str().unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// Writes the latch for its name under D-281, with the lock on the name
+/// held. A latch already there that is higher (`Over::NotLower`), or any
+/// latch at all (`Over::Nothing`), stays, and is returned. One that is
+/// replaced first has its order written to the log if the log lacks it,
+/// or is named there (`keep_order`); if the log takes neither, nothing is
+/// written and the error says why.
 pub fn replace(
     paths: &Paths,
     latch: &Latch,
     carried: Option<&Carried>,
-    _over: Over,
+    over: Over,
 ) -> io::Result<Replaced> {
+    let _lock = lock(paths, &latch.name);
+    if let Some(now) = current(paths, &latch.name) {
+        let kept = match over {
+            Over::Nothing => true,
+            Over::NotLower => rank(now.state) > rank(latch.state),
+        };
+        if kept {
+            return Ok(Replaced::Kept(now));
+        }
+        // A latch by the same order is not hidden by writing it again.
+        if now.order != latch.order {
+            keep_order(
+                paths,
+                &now,
+                json!({ "type": "latch_replaced", "replaced_by": latch.order }),
+                "replaced",
+            )?;
+        }
+    }
     write(paths, latch, carried)?;
     Ok(Replaced::Written)
 }
 
-/// Writes a writer's own order to the audit log, unless the log holds it
-/// already. Not built yet: writes it every time.
-pub fn log_once(paths: &Paths, _name: &str, _order: &str, entries: &[Value]) -> io::Result<bool> {
+/// Writes a writer's own order, `entries`, to the audit log under the lock
+/// on `name`, unless the log already holds the order `order`: another
+/// writer may have written it from the latch between the writer's latch
+/// and its log (D-281). Returns whether it wrote them.
+pub fn log_once(paths: &Paths, name: &str, order: &str, entries: &[Value]) -> io::Result<bool> {
+    let _lock = lock(paths, name);
+    if order_logged(paths, order)? {
+        return Ok(false);
+    }
     for entry in entries {
         crate::audit::append(paths, entry)?;
     }
@@ -287,26 +544,43 @@ pub fn covered(paths: &Paths, target: &str) -> io::Result<Vec<Latch>> {
 /// set again since, by a new order, stays: a reset that has asked every
 /// supervisor removes only what it saw before it asked (D-95).
 pub fn clear_unchanged(paths: &Paths, latches: &[Latch]) -> io::Result<Vec<String>> {
+    clear_unchanged_for(paths, latches, None)
+}
+
+/// `clear_unchanged`, for the reset `reset`: each latch is removed under
+/// the lock on its name, once its order is in the log, written from the
+/// latch if the log lacks it, or once an entry `latch_removed` names it
+/// and the reset (D-281). If the log takes neither, that latch is not
+/// removed and the error says why.
+pub fn clear_unchanged_for(
+    paths: &Paths,
+    latches: &[Latch],
+    reset: Option<&str>,
+) -> io::Result<Vec<String>> {
     let mut cleared = Vec::new();
     for seen in latches {
-        let path = file_for(paths, &seen.name);
+        let _lock = lock(paths, &seen.name);
         // An unreadable latch is listed with the order "unknown", and a
         // reset removes it as before.
-        let now = match fs::read(&path) {
-            Ok(bytes) => Some(
-                serde_json::from_slice::<Value>(&bytes)
-                    .ok()
-                    .and_then(|value| from_json(&value))
-                    .map_or_else(|| "unknown".to_string(), |latch| latch.order),
-            ),
-            Err(_) => None,
+        let now = match fs::read(file_for(paths, &seen.name)) {
+            Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|value| from_json(&value))
+                .unwrap_or_else(|| unreadable(&seen.name)),
+            Err(_) => continue,
         };
-        if now.is_some_and(|order| order == seen.order) {
-            match fs::remove_file(&path) {
-                Ok(()) => cleared.push(seen.name.clone()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
+        if now.order != seen.order {
+            continue;
+        }
+        let mut noted = json!({ "type": "latch_removed" });
+        if let Some(reset) = reset {
+            noted["reset"] = json!(reset);
+        }
+        keep_order(paths, &now, noted, "removed")?;
+        match fs::remove_file(file_for(paths, &seen.name)) {
+            Ok(()) => cleared.push(seen.name.clone()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(cleared)

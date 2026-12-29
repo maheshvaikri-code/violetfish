@@ -443,8 +443,11 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
         "epoch": issued_ms,
         "require": "confirmed",
     });
-    // Carrying its order, unsigned, as a rule's are (D-259).
-    let _ = latch::set_carrying(
+    // Carrying its order, unsigned, as a rule's are (D-259). A latch there
+    // whose order the log lacks has it logged first (D-281); if the log
+    // takes nothing, the latch there stays, and still stops anything new
+    // beneath the name.
+    match latch::replace(
         run.paths,
         &Latch {
             name: run.name.to_string(),
@@ -453,9 +456,18 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
             reason: reason.clone(),
             at: rfc3339(issued_ms),
         },
-        &latch::Carried::Record(order.clone()),
-    );
-    let _ = audit::append(run.paths, &order);
+        Some(&latch::Carried::Record(order.clone())),
+        latch::Over::NotLower,
+    ) {
+        Ok(latch::Replaced::Written) => {
+            let _ = latch::log_once(run.paths, run.name, &id, std::slice::from_ref(&order));
+        }
+        Ok(latch::Replaced::Kept(_)) => {}
+        Err(e) => eprintln!(
+            "killhook: {}: not latched severed, and the order {id} not logged: {e}",
+            run.name
+        ),
+    }
     let mut stopped: Vec<i32> = Vec::new();
     let deadline = Instant::now() + KILL_WINDOW;
     let left = loop {
