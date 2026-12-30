@@ -357,6 +357,31 @@ Before, send to receipt grew with the latch files, from the gate's release readi
 - **Not tested.** The check service still answers one check at a time under the index's lock. macOS; `KILLHOOK_SYSTEMD=1` and the schema check on Aroora, which CI runs.
 - **Open.** D-261, a sequence number and a monotonic time for the audit log, was proposed for the owner; accepted and built, in the entry above.
 
+## A supervisor never refuses a kill because it cannot write, 30 December 2026 (D-295)
+
+- **Found.** By the disk-fill probe the owner asked for on 29 December, on Aroora: a 64 MB tmpfs held a contained run's workspace, its home and the state directory, and the agent filled it. On main at `bbc8ed0`, and again on the X7 branch at `7f70a64`, `vf killhook kill` sent the kill, as D-283 says, but the supervisor refused it: "cannot record the accepted record: No space left on device (os error 28)". The refusal comes from `sign::accept_record`, which `supervisor::check` calls before it applies any order, to keep a record against replay. `vf` exited 7, and the agent ran on.
+- **Asked for by.** The owner, 30 December:
+  - a supervisor never refuses a kill because it cannot write;
+  - it ends the run, and its reply says what it could not record;
+  - `vf` exits with D-283's status 9 or 10;
+  - the failing test comes first: a contained run on a small tmpfs;
+  - `vf` takes the kill's other route (D-92) only if the supervisor still does not act.
+- **Change.** As D-295 says:
+  - `sign::accept_record_noting` accepts a record whose acceptance cannot be written, and says what could not be. `accept_record` keeps its old behaviour for every other caller.
+  - The supervisor applies a kill all the same. Its reply carries `unrecorded`: the accepted record, each `order_applied` entry, each report and the run record it could not write.
+  - `vf` prints them and exits 9, or 10 when it could not latch a name either.
+  - Any other order, and a reset, is refused as before. A superseded kill is still refused.
+- **Which of the two the code needs.** The supervisor's change alone. With it, the supervisor ended every process of the run on the full file system (DF1), so `vf` was not given the other route for a supervisor that answers.
+- **Tested.** DF1 and DF2 in `docs/TEST-PLAN.md`. The tests were committed alone first (`dec0f73`):
+  - Before the change, on Aroora with `KILLHOOK_TEST_DISK` on a 64 MB tmpfs, both failed at the supervisor's refusal. DF1 failed with "order NOT applied, the agent is still running: cannot record the accepted record: No space left on device (os error 28)", and DF2 with "... File exists (os error 17)". DF2 failed the same way in WSL.
+  - With the change (`77bc8e3`), both passed 5 runs of 5 on Aroora, and DF2 passed in WSL.
+  - Full check on Aroora (Ubuntu 26.04.1, kernel 7.0.0-48-generic) on `84da0d1` (build `84da0d1cdbe2`), with the schema from killhook/killhook ab87f5f and `KILLHOOK_TEST_DISK` on a 64 MB tmpfs, so DF1 ran in every round: fmt and clippy clean; 695 passed and 0 failed in each of 5 rounds per tracking mode; selfcheck 12 ok; probes with `--with-sudo` 66 passed and 0 failed; one round with `KILLHOOK_SYSTEMD=1`, 695 passed and 0 failed.
+- **Not tested.**
+  - DF1 in CI: it needs a small file system made for it, which CI does not mount, so it says so and passes there. DF2 runs in CI.
+  - macOS, other than CI's runners, which run DF2 only.
+  - A kill of a child on a full disk.
+  - A kill that a reset supersedes, on a full disk.
+
 ## No writer hides an order, and none writes a lower latch, 28 December 2026 (D-281)
 
 - **Found.** While revising the watchdog's design (X7) against main at 777ec03: no writer of a latch file read what the file carried before writing it. Of the eight places that write a latch (D-281 lists them), six could replace a latch carrying an order the audit log did not hold, so that the order reached neither the log nor, for a latch read later, `repair`: `vf`'s hold and kill, its other route's latch on a run whose child was the target, a halt's other route, the anchor failing a run closed (and the systemd stop command, which runs the same code), a halt's end, and a breaker's hold. Two more could in a race. A breaker's hold could also write `held` over a kill `vf` had latched and not yet delivered: the `killed` latch then read `held`, and the check service, which reads the latch, would answer wait for a call released before it, where a kill gives abort. A reset removed such a latch without logging its order. A halt's other route and a halt's end wrote latches carrying no order.
@@ -369,7 +394,7 @@ Before, send to receipt grew with the latch files, from the gate's release readi
 - **The owner's decisions on the three cases, 29 December (D-283, D-284).** Confirmed as built: a `hold` or `halt` over a latch whose order the log will not take, and the breaker under a higher latch. Changed: a kill is never stopped by the log (D-283, amending D-258 for kill only). `vf killhook kill`, the anchor and the stop command set such a latch aside, where `repair` and `status` find it, write their own and deliver the kill; `vf` delivers it also when the log will not take its own order or its latch cannot be written, and exits 9, applied, log incomplete, or 10, applied, not latched (first built as 8 and 9; 8 is the unmerged macOS work's, D-246). And after the lock's two seconds only a kill's writer goes on, logging `latch_unlocked`; a hold or halt exits 1 having sent nothing, and the breaker holds the run without a latch (D-284).
   - **Tested.** Written first and committed alone (`38dfda8`, with stubs; LR3 rewritten in its own commit, `b7940b9`; LR6 and LR8 given a kill lost between its two writes in another, `a4361c3`). In WSL (Ubuntu 24.04), against the stubs, LR3 and LR13 to LR16 failed at the assertion each decision changes, LR17 passed as a guard, and the five unit tests failed. After the change (`5514df3`): LR1 to LR17 passed 3 rounds of 3 by default, with `KILLHOOK_TRACKING=observed` and with `KILLHOOK_SYSTEMD=1`; killhookd's unit tests 181 passed and 2 ignored; fmt and clippy clean. The whole workspace failed the same 191 tests as before, which need a contained run, and passed 496.
   - **Found, fixed in the test.** LR6 failed 4 runs of 5 under `KILLHOOK_SYSTEMD=1` in WSL, before D-283 as after: the service's stop command, which runs once the halt's other route has ended the run, can latch the run severed by its own order after the halt's latch (`f71177b`, a test change in its own commit). On the owner's word LR6 then named the two latches it accepts, each `severed`: by the halt's order, or, under systemd only, by the stop command's `supervisor-lost` order, waited for until that order is in the log; after either it asserts that the halt's order is in the log, the kill was logged from its latch, and a check of a call released before the halt gets abort 20 (`e48da5a`). It passed 10 runs of 10 under systemd and 3 of 3 by default in WSL.
-  - **Not tested.** A real full disk: LR14 puts a directory in the latch file's place, and nothing has filled a filesystem. The probe on a 64 MB tmpfs on Aroora, which the owner has asked for, covers it; until it has run, this is untested. A set-aside latch that cannot be linked. LR13 under systemd covers the stop command; the anchor's message when it cannot latch. The full check on Aroora and macOS, other than CI's runners, for D-283 and D-284.
+  - **Not tested.** A real full disk: LR14 puts a directory in the latch file's place. The disk-fill probe and DF1 have since filled one (D-295, 30 December). A set-aside latch that cannot be linked. LR13 under systemd covers the stop command; the anchor's message when it cannot latch. The full check on Aroora and macOS, other than CI's runners, for D-283 and D-284.
 
 ## A hold or kill is latched before it is logged, 23 December 2026 (D-257 to D-259, D-262)
 
