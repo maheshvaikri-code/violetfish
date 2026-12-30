@@ -199,6 +199,12 @@ pub fn report_members(members: &[(i32, String)]) {
     send(&json!({ "members": members }));
 }
 
+/// Tells the anchor the supervisor runs and could start an order now: a
+/// beat of the watchdog (D-232). Nothing else restarts its timer.
+pub fn beat() {
+    send(&json!({ "alive": true }));
+}
+
 /// Tells the anchor the run ended as the supervisor meant it to, and with
 /// which exit status.
 pub fn finished(exit: i32) {
@@ -226,6 +232,9 @@ pub struct Run<'a> {
     /// Whether the agent has a file scope (Landlock), which keeps it from
     /// leaving its control group (D-60).
     pub contained: bool,
+    /// The run's watchdog (D-230 to D-239), whose timer this anchor runs.
+    /// None for the service's stop command.
+    pub watchdog: Option<Arc<crate::watchdog::Config>>,
 }
 
 fn become_subreaper() {
@@ -301,24 +310,43 @@ fn run_beneath(mut command: Command, run: &Run) -> io::Result<i32> {
     drop(write);
 
     let heard = Arc::new(Mutex::new(Heard::default()));
+    let watch = run.watchdog.as_ref().map(|config| {
+        crate::watchdog::start(run.paths, run.name, run.run_id, None, Arc::clone(config))
+    });
     let listener = {
         let heard = Arc::clone(&heard);
+        let watch = watch.clone();
         thread::spawn(move || {
             for line in BufReader::new(File::from(read)).lines() {
                 let Ok(line) = line else { break };
                 let Ok(message) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
+                // Only a beat restarts the watchdog's timer (D-232).
+                if message["alive"] == true {
+                    if let Some(watch) = &watch {
+                        watch.beat();
+                    }
+                    continue;
+                }
                 let mut heard = heard.lock().unwrap();
                 if message["finished"] == true {
                     heard.finished = true;
                     heard.exit = message["exit"].as_i64().map(|exit| exit as i32);
+                    if let Some(watch) = &watch {
+                        watch.end();
+                    }
                 } else if let Some(members) = message["members"].as_array() {
                     heard.members = members
                         .iter()
                         .filter_map(|m| Some((m[0].as_i64()? as i32, m[1].as_str()?.to_string())))
                         .collect();
                 }
+            }
+            // The channel closed: the supervisor finished or is gone, and is
+            // not the watchdog's (D-231).
+            if let Some(watch) = &watch {
+                watch.end();
             }
         })
     };
@@ -338,6 +366,13 @@ fn run_beneath(mut command: Command, run: &Run) -> io::Result<i32> {
         }
     };
     let _ = listener.join();
+    // The watchdog ended the run itself (D-235): one order and one report,
+    // which it writes; the run is not failed closed again.
+    if let Some(watch) = watch.as_ref().filter(|watch| watch.killing()) {
+        watch.wait_done();
+        reap();
+        return Ok(5);
+    }
     let heard = heard.lock().unwrap();
     if heard.finished {
         // The status the supervisor gave, which is the one it exits with.
@@ -591,27 +626,44 @@ fn fail_closed(run: &Run, members: &BTreeMap<i32, String>, why: &str, stop: bool
 /// thread wakes every `period`; a wake more than 1 s late adds only
 /// `period`, and a beat sets the count to zero.
 ///
-/// Not built yet (track X7): a stub for test W25, which counts nothing.
+/// The lateness taken to be time the anchor did not run: the job stopped,
+/// the machine suspended, or the anchor not scheduled.
+const LATE: Duration = Duration::from_secs(1);
+
 #[derive(Debug)]
 pub struct Silence {
-    _period: Duration,
+    period: Duration,
+    counted: Duration,
 }
 
 impl Silence {
     /// A count for a timer thread that wakes every `period`.
     pub fn new(period: Duration) -> Silence {
-        Silence { _period: period }
+        Silence {
+            period,
+            counted: Duration::ZERO,
+        }
     }
 
-    /// A wake of the timer thread, `_since` after its last wake.
-    pub fn wake(&mut self, _since: Duration) {}
+    /// A wake of the timer thread, `since` after its last wake. A late
+    /// wake never restarts the count: it adds the period, and leaves out
+    /// only its lateness.
+    pub fn wake(&mut self, since: Duration) {
+        self.counted += if since > self.period + LATE {
+            self.period
+        } else {
+            since
+        };
+    }
 
     /// A beat from the supervisor.
-    pub fn beat(&mut self) {}
+    pub fn beat(&mut self) {
+        self.counted = Duration::ZERO;
+    }
 
     /// The silence counted so far.
     pub fn counted(&self) -> Duration {
-        Duration::ZERO
+        self.counted
     }
 }
 
@@ -630,6 +682,7 @@ pub fn lost(paths: &Paths, name: &str, run_id: &str) {
         name,
         run_id,
         contained: true,
+        watchdog: None,
     };
     fail_closed(
         &run,
@@ -875,22 +928,43 @@ mod service {
             });
         }
 
-        // The run lasts as long as the supervisor holds its end.
+        // The run lasts as long as the supervisor holds its end. The
+        // watchdog's timer counts from its first beat on.
+        let watch = run.watchdog.as_ref().map(|config| {
+            crate::watchdog::start(
+                run.paths,
+                run.name,
+                run.run_id,
+                Some(unit.to_string()),
+                Arc::clone(config),
+            )
+        });
         let mut heard = Heard::default();
         for line in BufReader::new(stream).lines() {
             let Ok(line) = line else { break };
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if message["finished"] == true {
+            if message["alive"] == true {
+                if let Some(watch) = &watch {
+                    watch.beat();
+                }
+            } else if message["finished"] == true {
                 heard.finished = true;
                 heard.exit = message["exit"].as_i64().map(|exit| exit as i32);
             }
+        }
+        if let Some(watch) = &watch {
+            watch.end();
         }
         let status = child.wait()?;
         settled(unit);
         if heard.finished {
             return Ok(heard.exit.or(status.code()).unwrap_or(1));
+        }
+        if let Some(watch) = watch.as_ref().filter(|watch| watch.killing()) {
+            watch.wait_done();
+            return Ok(5);
         }
         // The supervisor was lost. The user manager has killed the service's
         // control group, and its stop command has latched the name.

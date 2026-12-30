@@ -91,6 +91,7 @@ Usage:
                           [--final-hold <ms>] [--token-expiry <ms>]
                           [--throttle-rate <n>] [--throttle-queue <n>]
                           [--mcp <route>]... [--mcp-drain <ms>]
+                          [--watchdog <ms>] [--on-daemon-loss hold|kill]
                           -- <command> [args...]
   violetfish killhook child --label <label> -- <command> [args...]
   violetfish killhook status [<name or prefix>] [--json]
@@ -174,6 +175,10 @@ struct RunArgs {
     /// Each compensable route and its upstream's origin, `host:port`, which
     /// the check service must hold an undo credential for (D-206).
     compensable_origins: Vec<(String, String)>,
+    /// The watchdog's interval, `None` for the default (D-233), and its
+    /// level, `None` for the default `hold` (D-234).
+    watchdog_ms: Option<u64>,
+    on_daemon_loss: Option<String>,
     command: Vec<String>,
 }
 
@@ -373,9 +378,21 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                     .ok_or("--mcp-drain needs a number of milliseconds, at least 1")?;
                 mcp_drain = Some(value);
             }
-            "--backend" | "--on-daemon-loss" => {
-                return Err(format!("{key} is not implemented yet"))
+            // The watchdog (D-233, D-234): its interval, at least 1000 ms and
+            // never off, and the level applied when it expires.
+            "--watchdog" => {
+                let ms = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|ms| *ms >= killhookd::supervisor::LEAST_WATCHDOG_MS)
+                    .ok_or("--watchdog needs a number of milliseconds, at least 1000; it cannot be turned off (D-233)")?;
+                parsed.watchdog_ms = Some(ms);
             }
+            "--on-daemon-loss" => {
+                killhookd::supervisor::parse_on_daemon_loss(&value)?;
+                parsed.on_daemon_loss = Some(value);
+            }
+            "--backend" => return Err(format!("{key} is not implemented yet")),
             other => return Err(format!("unknown option {other}")),
         }
         i += 2;
@@ -1062,6 +1079,10 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         eprintln!(
             "violetfish: warning: the agent can also listen on any free port, so it can take a stopped receiving system's or check service's port and receive the calls and checks sent there"
         );
+        // X7's line, after X6's three (`docs/WATCHDOG.md` part 3.3).
+        eprintln!(
+            "violetfish: warning: the agent can also stop or kill its supervisor and this command, and write to the watchdog's channel, so the watchdog covers a supervisor that stops by accident, not one the agent stops"
+        );
         None
     } else {
         let sandbox_home = homes_dir()?.join(names::sanitize_segment(&label, "agent"));
@@ -1227,6 +1248,40 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         }
     }
 
+    // The watchdog (D-230 to D-239): its timer runs here, in the anchor,
+    // and signs with the Warden key, loaded now so that a run whose key
+    // cannot be read or made is refused before the agent starts (part 6.1).
+    let watchdog_ms = parsed
+        .watchdog_ms
+        .unwrap_or(killhookd::supervisor::DEFAULT_WATCHDOG_MS);
+    let on_daemon_loss = parsed
+        .on_daemon_loss
+        .clone()
+        .unwrap_or_else(|| "hold".to_string());
+    let key = killhookd::warden::load_or_create(&paths).map_err(|e| {
+        failed(format!(
+            "refused: the watchdog needs the Warden key, which cannot be read or made: {e}"
+        ))
+    })?;
+    let wake_delay = killhookd::pause::test_switch(
+        "violetfish",
+        killhookd::pause::WAKE_DELAY_SWITCH,
+        "the watchdog's timer wakes this many milliseconds late each time, at most 10000, so that every wake is late (D-232)",
+    )
+    .and_then(|value| value.to_str()?.parse::<u64>().ok())
+    .map_or(Duration::ZERO, |ms| Duration::from_millis(ms.min(10_000)));
+    let watchdog = killhookd::watchdog::Config {
+        interval: Duration::from_millis(watchdog_ms),
+        level: killhookd::supervisor::parse_on_daemon_loss(&on_daemon_loss).map_err(usage)?,
+        wake_delay,
+        key,
+    };
+    // The supervisor's own switch for tests goes to it (D-232); it keeps it
+    // from the agent.
+    if let Some(file) = caller.get(killhookd::pause::HOLD_LOCK_SWITCH) {
+        env.insert(killhookd::pause::HOLD_LOCK_SWITCH.to_string(), file.clone());
+    }
+
     // This process stays above the supervisor as its anchor (D-59), so that
     // the run fails closed if the supervisor dies. The supervisor's own
     // environment is the agent's environment; all three share the terminal.
@@ -1241,6 +1296,8 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         .arg(&paths.sock)
         .args(&scope_args)
         .args(&parsed.proxy_args)
+        .args(["--watchdog", &watchdog_ms.to_string()])
+        .args(["--on-daemon-loss", &on_daemon_loss])
         // For exercising the tracking used on macOS on any system.
         .args(
             killhookd::pause::test_switch(
@@ -1260,6 +1317,7 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         name: &name,
         run_id: &run_id,
         contained: file_scope.is_some(),
+        watchdog: Some(std::sync::Arc::new(watchdog)),
     };
     let exit = killhookd::anchor::run(command, &anchored)
         .map_err(|e| failed(format!("cannot start killhookd: {e}")))?;
@@ -2402,6 +2460,17 @@ fn status(args: &[String]) -> Result<u8, Failure> {
             .map(|reply| reply["status"].clone());
         runs.push(live.unwrap_or(run.record));
     }
+    // A run the watchdog froze and no supervisor took over (D-236,
+    // `docs/WATCHDOG.md` part 8): from the audit log.
+    if !runs.is_empty() {
+        let entries = audit::read_all(&paths).unwrap_or_default();
+        for run in &mut runs {
+            let name = run["name"].as_str().unwrap_or_default().to_string();
+            if let Some(frozen) = killhookd::watchdog::frozen_by(&entries, &name) {
+                run["frozen_by_watchdog"] = frozen;
+            }
+        }
+    }
     let latches: Vec<Latch> = latch::list(&paths)?
         .into_iter()
         .filter(|l| in_scope(&l.name))
@@ -2499,6 +2568,29 @@ fn status(args: &[String]) -> Result<u8, Failure> {
             processes.map_or("?".to_string(), |n| n.to_string()),
             run["started_at"].as_str().unwrap_or("?"),
         );
+        if let Some(frozen) = run["frozen_by_watchdog"].as_object() {
+            let order = frozen.get("order").and_then(Value::as_str).unwrap_or("?");
+            let at = frozen.get("at").and_then(Value::as_str).unwrap_or("?");
+            let halt = run["halt"]["order"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    let name = run["name"].as_str()?;
+                    latch::covering(&paths, name)
+                        .ok()?
+                        .into_iter()
+                        .find(|l| l.state == NameState::Halting)
+                        .map(|l| l.order)
+                });
+            match halt {
+                Some(halt) => println!(
+                    "  frozen by the watchdog (order {order}) since {at}: the hold was not delivered, because halt {halt} is in force; the halt ends the run at its deadline"
+                ),
+                None => println!(
+                    "  frozen by the watchdog (order {order}) since {at}: its supervisor has not taken the hold over"
+                ),
+            }
+        }
         if let Some(throttle) = run["model"]["throttle"].as_object() {
             println!(
                 "  throttled: {} calls a minute (order {}), {} calls waiting, at most {}",

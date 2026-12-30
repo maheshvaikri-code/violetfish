@@ -1833,6 +1833,37 @@ fn release(
     }
 }
 
+/// The refusal of a call while a latch covers the run (D-237,
+/// `docs/WATCHDOG.md` part 7): any latch but a halt's, which lets use in
+/// flight go on until its deadline (D-170). The latches are read as
+/// D-260 reads them, the run's name and each prefix above it. A gate with
+/// no run to log for, as in a proxy started alone, reads none.
+fn latch_in_the_way(state: &State) -> Option<Refusal> {
+    let (paths, name) = log_target(state)?;
+    match crate::latch::covering(paths, name) {
+        Ok(latches) => latches
+            .into_iter()
+            .rfind(|latch| latch.state != killhook_proto::NameState::Halting)
+            .map(|latch| Refusal {
+                message: format!(
+                    "{} is {} by order {}, so this call was not forwarded",
+                    latch.name,
+                    latch.state.as_str(),
+                    latch.order
+                ),
+                trip: None,
+                reason: Refused::Latched,
+                order: Some(latch.order),
+            }),
+        Err(e) => Some(Refusal {
+            message: format!("the latches cannot be read ({e}), so this call was not forwarded"),
+            trip: None,
+            reason: Refused::LatchUnreadable,
+            order: None,
+        }),
+    }
+}
+
 /// Why the gate did not release a call (D-263): with the release it logged
 /// first, when the latches were read again after it (D-265).
 struct NotReleased {
@@ -2165,12 +2196,31 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
     // uncounted, unless the run is held (D-62). An MCP message is not a model
     // call: never counted or metered, and refused only while held (D-199).
     let model_call = request.method == "POST" && !mcp_route;
+    // Every call, model calls included, is refused while a latch covers the
+    // run that its supervisor has not applied: a gate that comes back from a
+    // stop under the watchdog's latch sends nothing (D-237). A run its
+    // supervisor held is refused as held, as before.
+    // A call the gate releases reads the latches in its release, twice
+    // (D-265), and is refused there.
+    let releasing = class.is_some()
+        && state.config.gate.is_some()
+        && message
+            .as_ref()
+            .is_none_or(|message| message.kind == crate::mcp::Kind::Call);
+    let latched = if releasing {
+        None
+    } else {
+        latch_in_the_way(state)
+    };
     let (admitted, agent, closes) = {
         let mut meter = state.meter.lock().unwrap();
-        let admitted = if model_call {
-            meter.admit(&state.config, hash, model.as_deref())
-        } else {
-            meter.pass_other()
+        let admitted = match (&meter.tripped, latched) {
+            (None, Some(refusal)) => {
+                meter.refused += 1;
+                Err(refusal)
+            }
+            _ if model_call => meter.admit(&state.config, hash, model.as_deref()),
+            _ => meter.pass_other(),
         };
         (admitted, state.agent.lock().unwrap().clone(), meter.closes)
     };
@@ -2274,6 +2324,20 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         if let Some(hook) = &state.config.before_send {
             (hook.0)();
         }
+    } else if let Some(refusal) = latch_in_the_way(state) {
+        // Read again just before the call goes (D-237): a released call was
+        // read twice already, in its release (D-265).
+        if model_call {
+            state.meter.lock().unwrap().complete(
+                &state.config,
+                hash,
+                false,
+                None,
+                model.as_deref(),
+            );
+        }
+        refused(refusal.reason, refusal.order.as_deref(), 403, None);
+        return refuse(&mut writer, mcp_id, &refusal.message);
     }
 
     // The key goes into the URL last, after the loop hash, the model and

@@ -357,8 +357,22 @@ fn repair_carried_from(
     })?;
     let (record, signed) = match &carried {
         Carried::Signed(jws) => {
-            let verified = crate::sign::verify(paths, jws, crate::sign::Role::Stop)
-                .map_err(RepairError::Refused)?;
+            let verified = match crate::sign::verify(paths, jws, crate::sign::Role::Stop) {
+                // Only the Warden key signs for the Warden (part 6.3).
+                Ok(verified) if verified.payload["issued_by"]["type"] == "warden" => {
+                    return Err(refused(
+                        "the carried order names the Warden as its issuer and is not signed by this machine's Warden key",
+                    ))
+                }
+                Ok(verified) => verified,
+                Err(why) => match crate::warden::verify_order(paths, jws) {
+                    Ok(verified) => {
+                        warden_fits(&verified.payload, latch)?;
+                        verified
+                    }
+                    Err(_) => return Err(RepairError::Refused(why)),
+                },
+            };
             (verified.payload, Some((verified.kid, jws.as_str())))
         }
         Carried::Record(record) => {
@@ -414,6 +428,35 @@ fn repair_carried_from(
         "signed": signed.is_some(),
         "at": crate::util::rfc3339(crate::util::now_ms()),
     }))
+}
+
+/// `repair`'s rule for an order the Warden key signed, the watchdog's
+/// (`docs/WATCHDOG.md` part 6.3, accepted by the owner on 2026-12-28): a
+/// hold or a kill of exactly the latch's name, on a latch `severed`, as
+/// the anchor writes it. The checks every carried order gets follow.
+fn warden_fits(order: &Value, latch: &Latch) -> Result<(), RepairError> {
+    let refused = |why: String| Err(RepairError::Refused(why));
+    if order["target"].as_str() != Some(latch.name.as_str()) {
+        return refused(format!(
+            "the Warden's order {} is not for exactly {}, the latch's name",
+            order["id"].as_str().unwrap_or("?"),
+            latch.name
+        ));
+    }
+    if !matches!(order["level"].as_str(), Some("hold" | "kill")) {
+        return refused(format!(
+            "the Warden's order {} is not a hold or a kill",
+            order["id"].as_str().unwrap_or("?")
+        ));
+    }
+    if latch.state != NameState::Severed {
+        return refused(format!(
+            "the Warden's order {} is on a latch {}, and the watchdog latches only severed",
+            order["id"].as_str().unwrap_or("?"),
+            latch.state.as_str()
+        ));
+    }
+    Ok(())
 }
 
 /// Before `latch` is replaced or removed, under the lock on its name: its
