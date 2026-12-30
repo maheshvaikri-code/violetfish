@@ -415,7 +415,7 @@ What this shows:
 - **The memory tries prove less.** `mem`, `process_vm_readv` and `ptrace` were refused in the control too. On Aroora, Yama (`ptrace_scope` 1) refuses them for any process that is not a descendant, contained or not. So this run does not show that containment alone stops them. D-68's probe P22 says Landlock refuses them as well, but a machine with `ptrace_scope` 0 would be needed to show it here.
 - **Any process's command line is readable from inside a run.** A contained agent can read `/proc/*/cmdline` for every process on the machine. That is why credentials go in environments and never on command lines (D-54, D-206).
 
-**Measurements**, added to `docs/measurements/commit-check/`: the time from a kill's `issued_at` to a leased effect's end, and to an undo's outcome. Built on 28 December 2026 as `cc-measure`'s `lease` and `undo` parts (D-279); not yet run.
+**Measurements**, added to `docs/measurements/commit-check/`: the time from a kill's `issued_at` to a leased effect's end, and to an undo's outcome. Built on 28 December 2026 as `cc-measure`'s `lease` and `undo` parts (D-279). The figures, three runs on Aroora, are in `docs/measurements/commit-check/results/x4/README.md`. A lease ends at the first renewal after the kill, at most the renewal interval plus about 1 ms. An undo is issued at the check service's first poll after the kill, at most the poll interval plus about 1 ms, and its effect is removed and its outcome logged within about 2 ms more.
 
 ## What this does not cover
 

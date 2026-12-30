@@ -35,13 +35,22 @@ const EXIT_RESIDUAL: u8 = 5;
 const EXIT_OTHER_ROUTE: u8 = 6;
 /// A supervisor refused the record.
 const EXIT_REFUSED: u8 = 7;
+/// `kill`: applied, but the audit log does not hold every order it should:
+/// one the kill's latch replaced, or the kill's own (D-283).
+/// `vf killhook repair` writes them there. Not 8, which the macOS work
+/// on a stop that cannot account for every process uses (D-246).
+const EXIT_LOG_INCOMPLETE: u8 = 9;
+/// `kill`: applied, but the name could not be latched (D-283).
+const EXIT_NOT_LATCHED: u8 = 10;
 
 /// Of two statuses for runs addressed by one command, the one that needs
 /// most from the operator (D-98).
 fn worse(a: u8, b: u8) -> u8 {
     let rank = |status: u8| match status {
-        EXIT_REFUSED => 5,
-        EXIT_RESIDUAL => 4,
+        EXIT_REFUSED => 7,
+        EXIT_RESIDUAL => 6,
+        EXIT_NOT_LATCHED => 5,
+        EXIT_LOG_INCOMPLETE => 4,
         EXIT_UNKNOWN => 3,
         EXIT_OTHER_ROUTE => 2,
         EXIT_LATCHED => 1,
@@ -1361,6 +1370,29 @@ fn log_signed(
     )
 }
 
+/// `log_signed` for an order `vf` latched on `name` first: under the lock on
+/// the name, and not again if another writer has written the order to the
+/// log from its latch in between (D-281).
+fn log_signed_once(
+    paths: &Paths,
+    identity: &Identity,
+    name: &str,
+    record: &Value,
+    jws: &str,
+) -> std::io::Result<()> {
+    let id = record["id"].as_str().unwrap_or_default();
+    latch::log_once(
+        paths,
+        name,
+        id,
+        &[
+            record.clone(),
+            json!({ "type": "jws", "record": record["id"], "kid": identity.kid, "jws": jws }),
+        ],
+    )
+    .map(|_| ())
+}
+
 /// Runs an order or reset on `target` must reach: those the target covers,
 /// and those that may hold a child the target names.
 fn runs_for(paths: &Paths, target: &str) -> Result<Vec<client::Run>, Failure> {
@@ -1456,15 +1488,66 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
         reason: reason.clone(),
         at: rfc3339(issued_ms),
     };
-    latch::set_carrying(&paths, &latch_record(latched), &carried)?;
+    // No latch carrying an order the log lacks is replaced before that
+    // order is logged, and none is replaced by a lower one (D-281). A kill
+    // is stopped by neither the log nor the latch file (D-283): it is
+    // delivered, and what it could not write is said, and its status says
+    // so.
+    let kill = level == "kill";
+    // Names a kill could not latch, each with why.
+    let mut unlatched: Vec<String> = Vec::new();
+    // Orders the log does not hold after a kill, each with the name whose
+    // latch, or set-aside latch, carries it.
+    let mut unlogged: Vec<(String, String)> = Vec::new();
+    let wrote = if kill {
+        latch::replace_setting_aside(&paths, &latch_record(latched), Some(&carried))
+    } else {
+        latch::replace(
+            &paths,
+            &latch_record(latched),
+            Some(&carried),
+            latch::Over::NotLower,
+        )
+    };
+    match wrote {
+        Ok(latch::Replaced::Written) => {}
+        Ok(latch::Replaced::SetAside(was)) => unlogged.push((was.order, was.name)),
+        Ok(latch::Replaced::Kept(higher)) => {
+            eprintln!(
+                "violetfish: {level} refused: {} was latched as {} (order {}) while the {level} was issued, and a {level} cannot change that. Nothing was logged or sent",
+                higher.name,
+                higher.state.as_str(),
+                higher.order
+            );
+            return Ok(EXIT_LATCHED);
+        }
+        Ok(latch::Replaced::Busy) => return Err(failed(busy_lock(&target, level, &id))),
+        Err(e) if kill => {
+            eprintln!(
+                "violetfish: {target} could not be latched as killed ({e}); the kill {id} is sent all the same (D-283)"
+            );
+            unlatched.push(format!("{target} ({e})"));
+        }
+        Err(e) => {
+            return Err(failed(format!(
+            "{target} was not latched ({e}). The order {id} was not logged and was sent to no run"
+        )))
+        }
+    }
     killhookd::pause::between_writes();
-    log_signed(&paths, &identity, &record, &jws).map_err(|e| {
-        failed(format!(
-            "{target} is latched as {}, but the order {id} could not be written to the audit log ({e}), so it was not sent to any run. The latch stays: nothing new starts beneath {target}, and the gate and the check service treat it as {}. A reset removes it",
-            latched.as_str(),
-            latched.as_str()
-        ))
-    })?;
+    if let Err(e) = log_signed_once(&paths, &identity, &target, &record, &jws) {
+        if !kill {
+            return Err(failed(format!(
+                "{target} is latched as {}, but the order {id} could not be written to the audit log ({e}), so it was not sent to any run. The latch stays: nothing new starts beneath {target}, and the gate and the check service treat it as {}. A reset removes it",
+                latched.as_str(),
+                latched.as_str()
+            )));
+        }
+        eprintln!(
+            "violetfish: the order {id} could not be written to the audit log ({e}); the kill is sent all the same (D-283)"
+        );
+        unlogged.push((id.clone(), target.clone()));
+    }
 
     let request = json!({ "op": "order", "jws": jws });
     let runs = runs_for(&paths, &target)?;
@@ -1540,17 +1623,24 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
         // other route acted on the whole run: its name is latched too, and
         // only a reset of the run lets it continue.
         if !covers(&target, &run.name) {
-            latch::set_carrying(
-                &paths,
-                &Latch {
-                    name: run.name.clone(),
-                    state: NameState::Severed,
-                    order: id.clone(),
-                    reason: reason.clone(),
-                    at: rfc3339(issued_ms),
-                },
-                &carried,
-            )?;
+            let severed = Latch {
+                name: run.name.clone(),
+                state: NameState::Severed,
+                order: id.clone(),
+                reason: reason.clone(),
+                at: rfc3339(issued_ms),
+            };
+            let wrote = if kill {
+                latch::replace_setting_aside(&paths, &severed, Some(&carried))
+            } else {
+                latch::replace(&paths, &severed, Some(&carried), latch::Over::NotLower)
+            };
+            match wrote {
+                Ok(latch::Replaced::SetAside(was)) => unlogged.push((was.order, was.name)),
+                Ok(_) => {}
+                Err(e) if kill => unlatched.push(format!("{} ({e})", run.name)),
+                Err(e) => return Err(e.into()),
+            }
             eprintln!(
                 "{}: {target} is a child of this run, and only its supervisor knows which processes are the child's: the whole run was {}, and is latched as severed",
                 run.name,
@@ -1572,17 +1662,72 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
     if reported == 0 && status == 0 {
         println!("no running agent at or beneath {target}");
     }
-    if other_route || (residual && level == "kill") {
+    if other_route || (residual && kill) {
         latched = NameState::Severed;
-        latch::set_carrying(&paths, &latch_record(latched), &carried)?;
+        let wrote = if kill {
+            latch::replace_setting_aside(&paths, &latch_record(latched), Some(&carried))
+        } else {
+            latch::replace(
+                &paths,
+                &latch_record(latched),
+                Some(&carried),
+                latch::Over::NotLower,
+            )
+        };
+        match wrote {
+            Ok(latch::Replaced::SetAside(was)) => unlogged.push((was.order, was.name)),
+            Ok(_) => {}
+            Err(e) if kill => {
+                if !unlatched
+                    .iter()
+                    .any(|why| why.starts_with(&format!("{target} ")))
+                {
+                    unlatched.push(format!("{target} ({e})"));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
-    println!("{target} is latched as {} (order {id})", latched.as_str());
+    if unlatched.is_empty() {
+        println!("{target} is latched as {} (order {id})", latched.as_str());
+    }
     if not_applied > 0 {
         eprintln!(
             "violetfish: the latch stops anything new from starting beneath {target}, but {not_applied} running agent(s) did NOT take the order and are still running"
         );
     }
+    if !unlatched.is_empty() {
+        eprintln!(
+            "violetfish: the kill {id} was sent, but these names are not latched: {}. Nothing stops a new run beneath them until they are latched; another kill latches them",
+            unlatched.join(", ")
+        );
+        status = worse(status, EXIT_NOT_LATCHED);
+    }
+    if !unlogged.is_empty() {
+        let mut names: Vec<&str> = unlogged.iter().map(|(_, name)| name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let orders: Vec<&str> = unlogged.iter().map(|(order, _)| order.as_str()).collect();
+        let repair: Vec<String> = names
+            .iter()
+            .map(|name| format!("`vf killhook repair {name}`"))
+            .collect();
+        eprintln!(
+            "violetfish: the kill {id} was applied, but the audit log does not hold these orders: {}. {} writes them there from their latches, a set-aside latch's first",
+            orders.join(", "),
+            repair.join(" and ")
+        );
+        status = worse(status, EXIT_LOG_INCOMPLETE);
+    }
     Ok(status)
+}
+
+/// Why a hold or a halt wrote nothing: the lock on the name was held for
+/// longer than a writer waits, and only a kill goes on without it (D-284).
+fn busy_lock(target: &str, level: &str, id: &str) -> String {
+    format!(
+        "{level} refused: the lock on the latch of {target} was held by another process for more than 2 seconds, and only a kill goes on without it. Nothing was latched, logged or sent (order {id}). A kill ends the run now"
+    )
 }
 
 /// Why a hold and a halt cannot be in force together yet (D-178).
@@ -1682,7 +1827,7 @@ fn appended(paths: &Paths, offset: &mut u64) -> Vec<Value> {
 fn halt_other_route(
     paths: &Paths,
     run: &client::Run,
-    id: &str,
+    (id, jws): (&str, &str),
     reason: &str,
     why: &str,
 ) -> Result<u8, Failure> {
@@ -1692,7 +1837,9 @@ fn halt_other_route(
     for note in &outcome.notes {
         eprintln!("{}: {note}", run.name);
     }
-    latch::set(
+    // Carrying the signed halt, so that `repair` can act on the latch
+    // (D-281 d).
+    latch::replace(
         paths,
         &Latch {
             name: run.name.clone(),
@@ -1701,6 +1848,8 @@ fn halt_other_route(
             reason: reason.to_string(),
             at: rfc3339(now_ms()),
         },
+        Some(&latch::Carried::Signed(jws.to_string())),
+        latch::Over::NotLower,
     )?;
     Ok(if outcome.left > 0 {
         EXIT_RESIDUAL
@@ -1779,7 +1928,9 @@ fn halt(args: &[String]) -> Result<u8, Failure> {
     // the target. The latch carries the signed order, from which the check
     // service and `status` read the deadline until the log holds it.
     let jws = identity.sign(&record);
-    latch::set_carrying(
+    // Written only where no latch is, as checked above: a latch written
+    // since stays, and the halt is refused (D-281).
+    let wrote = latch::replace(
         &paths,
         &Latch {
             name: target.clone(),
@@ -1788,10 +1939,23 @@ fn halt(args: &[String]) -> Result<u8, Failure> {
             reason: reason.clone(),
             at: rfc3339(issued_ms),
         },
-        &latch::Carried::Signed(jws.clone()),
+        Some(&latch::Carried::Signed(jws.clone())),
+        latch::Over::Nothing,
     )?;
+    if let latch::Replaced::Kept(there) = wrote {
+        eprintln!(
+            "violetfish: halt refused: {} was latched as {} (order {}) while the halt was issued. Nothing was logged or sent",
+            there.name,
+            there.state.as_str(),
+            there.order
+        );
+        return Ok(EXIT_LATCHED);
+    }
+    if wrote == latch::Replaced::Busy {
+        return Err(failed(busy_lock(&target, "halt", &id)));
+    }
     killhookd::pause::between_writes();
-    log_signed(&paths, &identity, &record, &jws).map_err(|e| {
+    log_signed_once(&paths, &identity, &target, &record, &jws).map_err(|e| {
         failed(format!(
             "{target} is halting, but the order {id} could not be written to the audit log ({e}), so it was not sent to any run. The latch stays and carries the order: nothing new starts beneath {target} and the gate releases no new call; the check service answers go to calls released before it until {deadline}, and abort after it, when the name reads as killed. `vf killhook repair {target}` writes the order to the log from the latch"
         ))
@@ -1844,7 +2008,7 @@ fn halt(args: &[String]) -> Result<u8, Failure> {
         let code = halt_other_route(
             &paths,
             run,
-            &id,
+            (&id, &jws),
             &reason,
             &format!("its supervisor did not answer the halt ({why})"),
         )?;
@@ -1891,7 +2055,7 @@ fn halt(args: &[String]) -> Result<u8, Failure> {
                 let code = halt_other_route(
                     &paths,
                     &run,
-                    &id,
+                    (&id, &jws),
                     &reason,
                     "its supervisor has not ended the halt after its deadline",
                 )?;
@@ -2165,7 +2329,8 @@ fn reset(args: &[String]) -> Result<u8, Failure> {
     // Every supervisor asked has accepted, and the runs it resumed run. A
     // latch that cannot be removed now still refuses their calls, and
     // `status` shows it with this reset until another removes it (D-269).
-    let cleared = latch::clear_unchanged(&paths, &seen).map_err(|e| {
+    let reset_id = record["id"].as_str().unwrap_or_default();
+    let cleared = latch::clear_unchanged_for(&paths, &seen, Some(reset_id)).map_err(|e| {
         let names: Vec<&str> = seen.iter().map(|l| l.name.as_str()).collect();
         let id = record["id"].as_str().unwrap_or_default();
         let accepted = if accepted > 0 {
@@ -2241,6 +2406,11 @@ fn status(args: &[String]) -> Result<u8, Failure> {
         .into_iter()
         .filter(|l| in_scope(&l.name))
         .collect();
+    // Latches a kill set aside, whose orders the log did not take (D-283).
+    let asides: Vec<latch::Aside> = latch::set_aside(&paths)?
+        .into_iter()
+        .filter(|a| in_scope(&a.latch.name))
+        .collect();
     // Throttle orders that runs starting beneath them would still be
     // applied (D-188).
     let throttles: Vec<killhookd::throttle::Record> = killhookd::throttle::list(&paths, now_ms())?
@@ -2298,10 +2468,18 @@ fn status(args: &[String]) -> Result<u8, Failure> {
             })
             .collect();
         let throttles: Vec<Value> = throttles.iter().map(|t| t.to_json()).collect();
-        println!(
-            "{}",
-            json!({ "runs": runs, "latches": latches, "throttles": throttles })
-        );
+        let mut shown = json!({ "runs": runs, "latches": latches, "throttles": throttles });
+        if !asides.is_empty() {
+            shown["set_aside"] = asides
+                .iter()
+                .map(|a| {
+                    json!({ "name": a.latch.name, "state": a.latch.state.as_str(),
+                            "order": a.latch.order, "reason": a.latch.reason,
+                            "at": a.latch.at, "by": a.by })
+                })
+                .collect();
+        }
+        println!("{shown}");
         return Ok(0);
     }
     if runs.is_empty() {
@@ -2408,6 +2586,16 @@ fn status(args: &[String]) -> Result<u8, Failure> {
                 ),
             }
         }
+    }
+    for aside in &asides {
+        println!(
+            "set aside: {} was latched as {} by order {}, which is not in the audit log; the kill {} replaced it, and the log would not take it then. vf killhook repair {} writes it there",
+            aside.latch.name,
+            aside.latch.state.as_str(),
+            aside.latch.order,
+            aside.by,
+            aside.latch.name
+        );
     }
     for throttle in &throttles {
         println!(
@@ -2531,20 +2719,6 @@ fn unfinished_resets(
     Ok(found)
 }
 
-/// The levels of order that can have left a latch in each state (D-259):
-/// a hold `held`; a kill `killed`; a halt `halting`, then `killed` or
-/// `severed` when it ends; the other route, or the anchor's kill,
-/// `severed`.
-fn levels_for(state: NameState) -> &'static [&'static str] {
-    match state {
-        NameState::Held => &["hold"],
-        NameState::Killed => &["kill", "halt"],
-        NameState::Severed => &["kill", "hold", "halt"],
-        NameState::Halting => &["halt"],
-        _ => &[],
-    }
-}
-
 /// `repair <name or prefix>` (D-259): writes to the audit log the order of
 /// each latch at or beneath the target whose order is not there, from the
 /// order the latch carries, and marks it as repaired. A signed order must
@@ -2562,15 +2736,51 @@ fn repair(args: &[String]) -> Result<u8, Failure> {
     let logged = logged_orders(&paths)?;
     let mut status = 0;
     let mut repaired = 0;
-    for latch in latch::list(&paths)?
+    let latches: Vec<Latch> = latch::list(&paths)?
         .into_iter()
         .filter(|latch| covers(target, &latch.name))
-    {
+        .collect();
+    // Latches a kill set aside (D-283): on each name, their orders are
+    // written first, since they came before the latch that replaced them.
+    let asides: Vec<latch::Aside> = latch::set_aside(&paths)?
+        .into_iter()
+        .filter(|aside| covers(target, &aside.latch.name))
+        .collect();
+    let mut names: Vec<&str> = latches
+        .iter()
+        .map(|latch| latch.name.as_str())
+        .chain(asides.iter().map(|aside| aside.latch.name.as_str()))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        if asides.iter().any(|aside| aside.latch.name == name) {
+            match latch::repair_set_aside(&paths, name) {
+                Ok(0) => {}
+                Ok(written) => {
+                    repaired += written;
+                    println!(
+                        "{name}: {written} set-aside latch(es) written to the audit log, marked as repaired, or named there if their order could not be (D-283)"
+                    );
+                }
+                Err(why) => {
+                    status = 1;
+                    eprintln!("violetfish: {name}: repair of a set-aside latch refused: {why}");
+                    // Not the latch on the name before the one it replaced.
+                    continue;
+                }
+            }
+        }
+        let Some(latch) = latches.iter().find(|latch| latch.name == name) else {
+            continue;
+        };
         if latch.order == "unknown" || logged.contains(&latch.order) {
             continue;
         }
-        match repair_one(&paths, &latch) {
-            Ok(()) => {
+        match latch::repair(&paths, latch) {
+            // Written meanwhile, by a writer about to replace the latch.
+            Ok(false) => {}
+            Ok(true) => {
                 repaired += 1;
                 println!(
                     "{}: order {} written to the audit log from its latch, marked as repaired",
@@ -2587,71 +2797,6 @@ fn repair(args: &[String]) -> Result<u8, Failure> {
         println!("nothing to repair at or beneath {target}");
     }
     Ok(status)
-}
-
-fn repair_one(paths: &Paths, latch: &Latch) -> Result<(), String> {
-    let carried = latch::carried(paths, &latch.name).ok_or(
-        "the latch does not carry its order, so it cannot be repaired; a reset removes the latch",
-    )?;
-    let (record, signed) = match &carried {
-        latch::Carried::Signed(jws) => {
-            let verified = sign::verify(paths, jws, Role::Stop)?;
-            (verified.payload, Some((verified.kid, jws.as_str())))
-        }
-        latch::Carried::Record(record) => {
-            if record["issued_by"]["type"] != "rule" {
-                return Err(
-                    "the carried record has no signature and was not issued by a rule".to_string(),
-                );
-            }
-            (record.clone(), None)
-        }
-    };
-    let text = |key: &str| record[key].as_str().unwrap_or("?");
-    if record["type"] != "order" {
-        return Err("the carried record is not an order".to_string());
-    }
-    if record["id"].as_str() != Some(latch.order.as_str()) {
-        return Err(format!(
-            "the carried order {} is not the latch's order {}",
-            text("id"),
-            latch.order
-        ));
-    }
-    let target = text("target");
-    let fits = match signed {
-        // The other route latches a run whose child was the target.
-        Some(_) => covers(target, &latch.name) || covers(&latch.name, target),
-        None => target == latch.name,
-    };
-    if !fits {
-        return Err(format!(
-            "the order's target {target} does not fit the latch on {}",
-            latch.name
-        ));
-    }
-    if !levels_for(latch.state).contains(&text("level")) {
-        return Err(format!(
-            "the order's level {} does not fit a latch {}",
-            text("level"),
-            latch.state.as_str()
-        ));
-    }
-    let write =
-        |entry: &Value| audit::append(paths, entry).map_err(|e| format!("the audit log: {e}"));
-    write(&record)?;
-    if let Some((kid, jws)) = &signed {
-        write(&json!({ "type": "jws", "record": latch.order, "kid": kid, "jws": jws }))?;
-    }
-    write(&json!({
-        "type": "order_repaired",
-        "order": latch.order,
-        "latch": latch.name,
-        "latch_state": latch.state.as_str(),
-        "latch_at": latch.at,
-        "signed": signed.is_some(),
-        "at": rfc3339(now_ms()),
-    }))
 }
 
 /// Prints every report of one order: the order named, or else the order of

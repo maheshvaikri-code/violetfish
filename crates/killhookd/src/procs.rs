@@ -277,6 +277,30 @@ pub fn marked_in_environment(table: &[Proc], key: &str, value: &str) -> Vec<Proc
         .collect()
 }
 
+/// The arguments `pid` was started with, `argv[0]` first, if they can be
+/// read: on Linux from `/proc/<pid>/cmdline`. Elsewhere none (D-162).
+pub fn argv(pid: i32) -> Option<Vec<String>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(
+        cmdline
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| String::from_utf8_lossy(entry).into_owned())
+            .collect(),
+    )
+}
+
+/// The control group of `pid`, as `/proc/<pid>/cgroup` gives it, on Linux.
+pub fn cgroup(pid: i32) -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()
+}
+
 /// The chain of parents above `pid`, nearest first, read without taking the
 /// whole process table where the system allows it: on Linux from the stat
 /// file of each process in the chain.
