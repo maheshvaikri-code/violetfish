@@ -3629,8 +3629,8 @@ mod tests {
     /// Every option `run` accepts is in the usage text, so that a reader of
     /// `vf killhook run`'s usage, a person or a program, learns what this
     /// build can do. Read from `parse_run`'s own source, so a new option
-    /// cannot be left out. `--backend` and `--on-daemon-loss` are refused as
-    /// not implemented, so they are not listed.
+    /// cannot be left out. `--backend` is refused as not implemented, so it
+    /// is not listed.
     #[test]
     fn every_option_run_accepts_is_in_the_usage_text() {
         let source = include_str!("main.rs");
@@ -3655,7 +3655,7 @@ mod tests {
             &USAGE[USAGE.find("killhook run").unwrap()..USAGE.find("killhook child").unwrap()];
         let missing: Vec<&&str> = options
             .iter()
-            .filter(|o| !["--backend", "--on-daemon-loss"].contains(o))
+            .filter(|o| !["--backend"].contains(o))
             .filter(|o| !run.contains(&format!("[{o}")) && !run.contains(&format!("{o} ")))
             .collect();
         assert!(missing.is_empty(), "not in the usage text: {missing:?}");
