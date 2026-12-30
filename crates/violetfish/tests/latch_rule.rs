@@ -1245,7 +1245,7 @@ fn lr17_a_breakers_trip_leaves_a_killed_latch_while_a_stopped_process_holds_the_
     );
 }
 
-/// LR18 (the owner's decision of 29 December, item 1): the trigger LR9 and
+/// LR19 (the owner's decision of 29 December, item 1): the trigger LR9 and
 /// LR17 used before D-237 was built. A kill stopped between `vf`'s two
 /// writes; the agent then makes two model calls under a budget of one call.
 /// Each gets 403 and a `call_refused` entry, reason `latched`, naming the
@@ -1253,12 +1253,12 @@ fn lr17_a_breakers_trip_leaves_a_killed_latch_while_a_stopped_process_holds_the_
 /// is not held, no rule's order is logged, and the latch still reads
 /// killed, by the kill.
 #[test]
-fn lr18_model_calls_under_a_kill_between_vfs_two_writes_are_refused_latched_and_trip_no_breaker() {
-    let env = Env::new("lr18");
+fn lr19_model_calls_under_a_kill_between_vfs_two_writes_are_refused_latched_and_trip_no_breaker() {
+    let env = Env::new("lr19");
     let upstream = stub_provider();
     let trigger = env.work().join("go");
     let name = env.start(
-        "lr18",
+        "lr19",
         &["--upstream", &upstream, "--budget", "1calls"],
         "calls_when.sh",
         &[trigger.to_str().unwrap(), "2"],
