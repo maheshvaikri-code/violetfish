@@ -2,9 +2,25 @@
 
 Written on 20 December 2026 for the owner's review, and revised on 28 December 2026 against main at d246310 (see "Changes since 20 December"). This is track X7 of item X. It designs the watchdog of the KillHook draft's Section 6.4, at [killhook/killhook ab87f5f](https://github.com/killhook/killhook/commit/ab87f5f), draft 00. Section numbers below are from that commit. The draft's Appendix C lists the watchdog as not implemented in VioletFish, and track X4 noted that nothing in item X builds it.
 
-Decisions D-230 to D-239 are reserved for this track, and D-281 and D-282 were added to it. On 28 December 2026 the owner accepted D-230 to D-239, some with changes. In a second answer the same day the owner accepted D-232 and D-235 as revised, closed the five open points, accepted the three proposals of the revision, and asked how an order signed by the Warden key is kept apart from a call token or a verdict signed by the same key. In a third answer the same day the owner closed the open points of the second revision (below). The failing tests W1 to W25 are written, and W26 and W27 were added for the third answer. D-281 was built ahead of X7, on its own branch from main, with D-283 and D-284, and merged on 29 December 2026 (#124). X1, X6, X2, X3 and X4 are merged. X7 is next. X5 comes after X7.
+Decisions D-230 to D-239 are reserved for this track, and D-281 and D-282 were added to it. On 28 December 2026 the owner accepted D-230 to D-239, some with changes. In a second answer the same day the owner accepted D-232 and D-235 as revised, closed the five open points, accepted the three proposals of the revision, and asked how an order signed by the Warden key is kept apart from a call token or a verdict signed by the same key. In a third answer the same day the owner closed the open points of the second revision (below). The failing tests W1 to W25 are written, and W26 and W27 were added for the third answer. D-281 was built ahead of X7, on its own branch from main, with D-283 and D-284, and merged on 29 December 2026 (#124). X1, X6, X2, X3 and X4 are merged. X7 is built on this branch, D-239 apart ("Built, 30 December 2026" below). X5 comes after X7.
 
 It builds on `docs/UNRESPONSIVE-SUPERVISOR.md` (item U, D-92 to D-99), the anchor (D-59, D-71, D-99), systemd mode (D-60), the commit check (`docs/COMMIT-CHECK.md`), latch-first (D-257 to D-259, D-267, D-268), and what X1 (`docs/HALT.md`), X2 (`docs/THROTTLE.md`), X3 (`docs/MCP-CALL-TOKEN.md`) and X4 (`docs/LEASED-COMPENSABLE.md`) built. Nothing here changes a record of the draft or of the upstream schema.
+
+## Built, 30 December 2026
+
+X7 is built on the branch `x7-watchdog-doc`, as this note says, except D-239 (part 10), which is to be verified on Aroora before it is built. What the build chose where the note left a choice is in D-285 to D-289, all Proposed:
+
+- **D-285:** the gate reads the latches for every call it does not release through the commit check, when it is admitted and again before it goes, and refuses it under any latch but a halt's; a run its supervisor stopped is refused as `held` first (part 7).
+- **D-286:** one watchdog order for each silence; the timer re-arms when the supervisor beats again.
+- **D-287:** the watchdog's kill and the anchor's escalation kill the supervisor and the run at once, without waiting for a fail-closed path; under systemd the anchor removes the run's live marker first.
+- **D-288:** a supervisor whose lock is held beats more often as 15 s nears, so its last beat comes at 15 s.
+- **D-289:** `status`'s `frozen_by_watchdog` and the anchor's messages, as open point 2 proposes; `run_started` and `status` give the interval and level, not the time since the last beat.
+
+**Found while building, for the owner.** D-237's gate refuses the model calls that LR9 and LR17 (`latch_rule.rs`, D-281 and D-284) send to trip the loop breaker while a kill sits between `vf`'s two writes: that kill's latch is one whose order the supervisor has not applied, so the breaker never trips and both tests fail. The note's rule and those two tests cannot both hold as they stand. Two ways: D-237 for `severed` latches only, the latches of routes that bypass the supervisor (the watchdog's, item U's, the anchor's), which keeps LR9 and LR17 as they are; or D-237 as accepted, with LR9 and LR17 changed to trip a breaker another way. Neither is done here.
+
+**Test changes,** each in its own commit: the helper `agent_procs` in `watchdog.rs` now keeps the processes found in two readings 300 ms apart, since the fake agent's loop starts a `sleep 0.1` on every turn that no hold could stop (W2, W4, W10, W14, W18, W22, W24, W26 and W27 use it); and `every_option_run_accepts_is_in_the_usage_text` checks `--on-daemon-loss`, as part 11 planned.
+
+**Tested, in WSL only** (no Landlock, so no contained run): the unit tests, W25 and the two of option B among them; the `--observed` tests (W2 and W3 with `--observed`, W17, W20, W24) and those with no run (W12, W23); and every other test run `--observed` from a copy of `watchdog.rs` kept outside the repository, in the default mode, in observed tracking and under `KILLHOOK_SYSTEMD=1`. Results are in `docs/STATUS.md`. **Not tested:** any contained run, W1 above all, which only Aroora can run; W11 and D-239; macOS; the Aroora full check.
 
 ## Changes since 20 December
 
