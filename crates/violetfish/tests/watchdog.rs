@@ -460,12 +460,21 @@ fn watchdog(level: &str) -> Vec<&str> {
     vec!["--on-daemon-loss", level, "--watchdog", INTERVAL]
 }
 
+/// The agent's lasting processes: those found in two readings 300 ms apart.
+/// The fake agent's loop starts a `sleep 0.1` on every turn, which is gone
+/// before any hold could stop it, and would never read as stopped.
 fn agent_procs(run: &Run) -> Vec<i32> {
-    procs::marked_in_environment(&procs::snapshot(), MARKER, &run.run_id)
-        .into_iter()
-        .filter(|p| p.is_live())
-        .map(|p| p.pid)
-        .collect()
+    let read = || -> Vec<i32> {
+        procs::marked_in_environment(&procs::snapshot(), MARKER, &run.run_id)
+            .into_iter()
+            .filter(|p| p.is_live())
+            .map(|p| p.pid)
+            .collect()
+    };
+    let first = read();
+    sleep(Duration::from_millis(300));
+    let second = read();
+    first.into_iter().filter(|p| second.contains(p)).collect()
 }
 
 fn state(pid: i32) -> Option<char> {
