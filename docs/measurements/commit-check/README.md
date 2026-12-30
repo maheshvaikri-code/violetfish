@@ -34,6 +34,8 @@ Standard error gets each part's duration and the host's load average.
 
 ## Results
 
+`results/x4/` holds the `lease` and `undo` parts' three runs on Aroora on 28 December 2026, with a summary in its `README.md` (item X4, D-279).
+
 `results/run1` to `results/run3` hold three runs on Aroora, one after another:
 - the program's output, `run.tsv`;
 - its standard error, `run.stderr`;

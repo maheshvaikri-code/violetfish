@@ -138,6 +138,14 @@ pub fn deliver(run: &Run, request: &Value, received: Duration, answer: Duration)
         read_reply(&mut reader).map_err(|e| (true, e.to_string()))
     };
     match attempt() {
+        // A supervisor whose slots for callers outside its run are all
+        // taken has not read the record (D-280).
+        Ok(reply) if reply["busy"] == Value::Bool(true) => Delivery::NotReceived(
+            reply["error"]
+                .as_str()
+                .unwrap_or("the supervisor is busy")
+                .to_string(),
+        ),
         Ok(reply) => Delivery::Answered(reply),
         Err((false, why)) => Delivery::NotReceived(why),
         Err((true, why)) => Delivery::NoAnswer(why),
