@@ -829,11 +829,19 @@ fn w5_a_supervisor_that_is_gone_is_killed_at_once_whatever_the_level() {
     wait_until("the agent's processes gone", TIMEOUT, || {
         agent.iter().all(|p| !alive(*p)).then_some(())
     });
+    // Under systemd the stop command logs the order, and then its report,
+    // once the user manager has killed the control group: some 50 ms after
+    // the agent is gone (D-60). So the order and its report are waited for.
+    wait_until("the supervisor-lost order and its report", TIMEOUT, || {
+        let order = env.entries("order").into_iter().find(|o| {
+            o["issued_by"]["id"] == "supervisor-lost" && o["target"] == run.name.as_str()
+        })?;
+        env.entries("report")
+            .iter()
+            .any(|r| r["order"] == order["id"])
+            .then_some(())
+    });
     assert!(env.warden_orders(&run.name).is_empty());
-    assert!(env
-        .entries("order")
-        .iter()
-        .any(|o| o["issued_by"]["id"] == "supervisor-lost" && o["target"] == run.name.as_str()));
 }
 
 /// W6: no false alarm, with nothing wrong or with the whole job stopped.
