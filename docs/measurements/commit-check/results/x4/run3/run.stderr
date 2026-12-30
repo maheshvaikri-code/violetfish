@@ -1,0 +1,3 @@
+cc-measure: 200 samples; load 0.40 0.62 1.11 1/1115 333727
+cc-measure: lease took 228 s; load 0.52 0.51 0.95 2/1106 346713
+cc-measure: undo took 39 s; load 0.31 0.46 0.92 1/1112 360121

@@ -1,0 +1,9 @@
+part	case	samples	median_ms	p95_ms	max_ms
+lease	kill issued to the lease's end, --lease-renew 100	200	50.027	94.789	101.028
+lease	kill issued to the lease's end, --lease-renew 1000	200	512.291	953.621	999.633
+undo	--undo-poll 10: kill issued to the undo's release	200	5.000	10.000	11.000
+undo	--undo-poll 10: kill issued to the effect removed	200	6.574	10.819	11.806
+undo	--undo-poll 10: kill issued to the undo's outcome	200	6.000	10.000	11.000
+undo	--undo-poll 100: kill issued to the undo's release	200	56.000	97.000	100.000
+undo	--undo-poll 100: kill issued to the effect removed	200	57.226	98.147	101.257
+undo	--undo-poll 100: kill issued to the undo's outcome	200	57.000	98.000	101.000
