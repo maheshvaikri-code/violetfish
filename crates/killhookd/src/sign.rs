@@ -488,14 +488,46 @@ fn is_record_id(text: &str) -> bool {
 /// Accepted records are kept on disk until they expire, one file each, so
 /// that concurrent Wardens never overwrite one another.
 pub fn accept_record(paths: &Paths, stamp: &Stamp, now_ms: u64) -> Result<(), String> {
+    match accept_record_noting(paths, stamp, now_ms)? {
+        None => Ok(()),
+        Some(why) => Err(why),
+    }
+}
+
+/// As `accept_record`, but a record that may be acted on is accepted even
+/// when its acceptance cannot be written: `Ok(Some(why))` says what could
+/// not be recorded. A record that is not to be acted on, superseded or with
+/// an unusable identifier, is refused as `accept_record` refuses it. A kill
+/// is never refused because its acceptance cannot be written (owner, 30
+/// December 2026): a full disk must not stop it.
+pub fn accept_record_noting(
+    paths: &Paths,
+    stamp: &Stamp,
+    now_ms: u64,
+) -> Result<Option<String>, String> {
     if !is_kid(stamp.kid) || !is_record_id(stamp.id) {
         return Err("record has an unusable identifier".to_string());
     }
     let dir = accepted_dir(paths).join(stamp.kid);
     let cannot = |e: io::Error| format!("cannot record the accepted record: {e}");
-    ensure_dirs(paths).map_err(cannot)?;
-    fs::create_dir_all(&dir).map_err(cannot)?;
-    for entry in fs::read_dir(&dir).map_err(cannot)?.flatten() {
+    // The directory is made first, but a failure to make it is said only
+    // once the records already there have been read: where there is no
+    // directory there is no record, and nothing this record could be
+    // superseded by.
+    let made = ensure_dirs(paths).and_then(|()| fs::create_dir_all(&dir));
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries.flatten().collect(),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Vec::new()
+        }
+        Err(e) => return Err(cannot(e)),
+    };
+    for entry in entries {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
@@ -526,6 +558,9 @@ pub fn accept_record(paths: &Paths, stamp: &Stamp, now_ms: u64) -> Result<(), St
             ));
         }
     }
+    if let Err(e) = made {
+        return Ok(Some(cannot(e)));
+    }
     let record = json!({
         "id": stamp.id,
         "role": stamp.role.as_str(),
@@ -537,8 +572,8 @@ pub fn accept_record(paths: &Paths, stamp: &Stamp, now_ms: u64) -> Result<(), St
         &dir.join(format!("{}.json", stamp.id)),
         record.to_string().as_bytes(),
     ) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(cannot(e)),
+        Ok(_) => Ok(None),
+        Err(e) => Ok(Some(cannot(e))),
     }
 }
 

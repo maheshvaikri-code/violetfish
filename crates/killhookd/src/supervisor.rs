@@ -18,7 +18,7 @@ use killhook_proto::{covers, is_anl_prefix, Level, NameState, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -164,7 +164,7 @@ fn write_record(
     state: NameState,
     started_at: &str,
     tracking: Mode,
-) {
+) -> io::Result<()> {
     let record = json!({
         "name": spec.name,
         "run_id": spec.run_id,
@@ -184,12 +184,15 @@ fn write_record(
     });
     let target = paths.run_record(&spec.run_id);
     let tmp = target.with_extension("tmp");
-    if fs::write(&tmp, record.to_string()).is_ok() {
-        let _ = fs::rename(tmp, target);
-    }
+    fs::write(&tmp, record.to_string())?;
+    fs::rename(tmp, target)
 }
 
 fn write_run_record(shared: &Shared) {
+    let _ = run_record_written(shared);
+}
+
+fn run_record_written(shared: &Shared) -> io::Result<()> {
     let state = *shared.state.lock().unwrap();
     write_record(
         &shared.paths,
@@ -198,7 +201,7 @@ fn write_run_record(shared: &Shared) {
         state,
         &shared.started_at,
         shared.tracker.mode(),
-    );
+    )
 }
 
 fn reporter() -> String {
@@ -361,6 +364,9 @@ struct Accepted {
     /// The record as signed, a compact JWS: given by `accept`, which has
     /// it, once `check` has accepted the record.
     jws: String,
+    /// What could not be written about the record. Only a kill is accepted
+    /// with something here (owner, 30 December 2026).
+    unrecorded: Vec<String>,
 }
 
 /// The reason a supervisor refuses a hold on a name already killed (D-96).
@@ -725,7 +731,10 @@ fn check(
             "superseded: an order was accepted for this run after the reset was issued".to_string(),
         );
     }
-    sign::accept_record(
+    // A supervisor never refuses a kill because it cannot write (owner, 30
+    // December 2026): a kill whose acceptance cannot be recorded is applied,
+    // and the reply says what was not recorded. Any other record is refused.
+    let unrecorded = sign::accept_record_noting(
         &shared.paths,
         &sign::Stamp {
             kid,
@@ -737,6 +746,11 @@ fn check(
         },
         now,
     )?;
+    let unrecorded = match unrecorded {
+        None => Vec::new(),
+        Some(why) if level == Some("kill") => vec![why],
+        Some(why) => return Err(why),
+    };
     shared.applied.lock().unwrap().insert(id.to_string());
     if role == Role::Stop {
         shared.last_stop.fetch_max(epoch, Ordering::SeqCst);
@@ -747,6 +761,7 @@ fn check(
         target: target.to_string(),
         payload,
         jws: String::new(),
+        unrecorded,
     })
 }
 
@@ -775,7 +790,12 @@ fn addressed(children: &[Child], target: &str) -> Vec<String> {
 /// are being stopped. VioletFish's own entry, which `audit::append` gives
 /// D-261's time; the report follows once the order's effect is known.
 fn log_applied(shared: &Shared, order: &str, name: &str, level: Level) {
-    let _ = audit::append(
+    let _ = applied_logged(shared, order, name, level);
+}
+
+/// As `log_applied`, saying whether the entry was written.
+fn applied_logged(shared: &Shared, order: &str, name: &str, level: Level) -> io::Result<()> {
+    audit::append(
         &shared.paths,
         &json!({
             "type": "order_applied",
@@ -784,7 +804,7 @@ fn log_applied(shared: &Shared, order: &str, name: &str, level: Level) {
             "level": level.as_str(),
             "at": now_rfc3339(),
         }),
-    );
+    )
 }
 
 fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
@@ -824,6 +844,14 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
         .then(|| shared.halt.lock().unwrap().take())
         .flatten();
 
+    // What could not be written about the order, said in the reply: the
+    // order is applied all the same (owner, 30 December 2026).
+    let mut unrecorded = order.unrecorded.clone();
+    let mut note = |what: String, written: io::Result<()>| {
+        if let Err(e) = written {
+            unrecorded.push(format!("{what}: {e}"));
+        }
+    };
     // (name, root pid, outcome) for each unit the order was applied to.
     let mut outcomes = Vec::new();
     let whole_run = covers(&order.target, run_name);
@@ -839,7 +867,10 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
             };
             proxy.halt_for(Some(&order.id), &format!("{verb} by order {}", order.id));
         }
-        log_applied(shared, &order.id, run_name, level);
+        note(
+            format!("the order_applied entry for {run_name}"),
+            applied_logged(shared, &order.id, run_name, level),
+        );
         let outcome = enforce(level, &|| shared.tracker.live_swept());
         outcomes.push((run_name.to_string(), shared.primary, outcome));
     } else if covers(run_name, &order.target) {
@@ -852,7 +883,10 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
             addressed(&children, &order.target)
         };
         for name in names {
-            log_applied(shared, &order.id, &name, level);
+            note(
+                format!("the order_applied entry for {name}"),
+                applied_logged(shared, &order.id, &name, level),
+            );
             let outcome = enforce(level, &|| child_procs(shared, &name));
             let root = shared
                 .children
@@ -900,7 +934,10 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
             report["calls"] = calls;
             report["reported_at"] = json!(now_rfc3339());
         }
-        let _ = audit::append(&shared.paths, &report);
+        note(
+            format!("the report {}", report["id"].as_str().unwrap_or_default()),
+            audit::append(&shared.paths, &report),
+        );
         reports.push(report);
     }
     if whole_run {
@@ -911,7 +948,7 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
                 child.state = result;
             }
         }
-        write_run_record(shared);
+        note("the run record".to_string(), run_record_written(shared));
         if let Some(halt) = overtaken {
             let (_, _, outcome) = &outcomes[0];
             reports.push(halt_report(shared, &halt, outcome.clone(), false));
@@ -926,7 +963,11 @@ fn apply_order(shared: &Shared, request: &Value, late: bool) -> Value {
             }
         }
     }
-    json!({ "ok": true, "reports": reports })
+    let mut reply = json!({ "ok": true, "reports": reports });
+    if !unrecorded.is_empty() {
+        reply["unrecorded"] = json!(unrecorded);
+    }
+    reply
 }
 
 /// Applies an accepted throttle of the whole run (item X2): the gate slows
@@ -2146,7 +2187,7 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
     // sees the other: either the order finds this run, or this check finds
     // the latch. Checking only before the run is discoverable, as the `run`
     // command does, leaves a gap in which a kill reaches neither.
-    write_record(&paths, &spec, 0, NameState::Running, &now_rfc3339(), mode);
+    let _ = write_record(&paths, &spec, 0, NameState::Running, &now_rfc3339(), mode);
     let refuse_start = |why: String| {
         eprintln!(
             "killhookd: {} is {why}; the agent was not started",
