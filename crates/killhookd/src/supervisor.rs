@@ -127,6 +127,9 @@ struct Halt {
     deadline: String,
     deadline_ms: u64,
     issued_ms: Option<u64>,
+    /// The signed halt, which the run's latch carries when the halt ends,
+    /// so that `repair` can act on it (D-281 d).
+    jws: Option<String>,
 }
 
 /// Makes this process the adopter of orphaned descendants, so that a child
@@ -355,6 +358,9 @@ struct Accepted {
     kid: String,
     target: String,
     payload: Value,
+    /// The record as signed, a compact JWS: given by `accept`, which has
+    /// it, once `check` has accepted the record.
+    jws: String,
 }
 
 /// The reason a supervisor refuses a hold on a name already killed (D-96).
@@ -454,6 +460,10 @@ fn accept(
     let id = verified.payload.get("id").cloned().unwrap_or(Value::Null);
     let kid = verified.kid;
     check(shared, kind, role, &kid, verified.payload, late, now_ms())
+        .map(|accepted| Accepted {
+            jws: jws.to_string(),
+            ..accepted
+        })
         .map_err(|reason| log_refusal(shared, kind, &id, &kid, reason))
 }
 
@@ -736,6 +746,7 @@ fn check(
         kid: kid.to_string(),
         target: target.to_string(),
         payload,
+        jws: String::new(),
     })
 }
 
@@ -1110,6 +1121,7 @@ fn apply_halt(shared: &Shared, order: &Accepted) -> Value {
         deadline: deadline.to_string(),
         deadline_ms,
         issued_ms: order.payload["issued_at"].as_str().and_then(parse_rfc3339),
+        jws: Some(order.jws.clone()),
     };
     // Known to the check service even when no issuer logged the order.
     let _ = audit::append(
@@ -1211,7 +1223,12 @@ fn halt_report(
 ) -> Value {
     let run_name = shared.spec.name.as_str();
     if finish {
-        let _ = latch::set(
+        // A latch there whose order the log lacks, such as a kill of the
+        // run's own name under a halt of a prefix above it, has its order
+        // logged first (D-281). `killed` and `severed` are the highest
+        // states, so no latch there is kept for being higher.
+        let carried = halt.jws.clone().map(latch::Carried::Signed);
+        let _ = latch::replace(
             &shared.paths,
             &Latch {
                 name: run_name.to_string(),
@@ -1220,6 +1237,8 @@ fn halt_report(
                 reason: halt.reason.clone(),
                 at: now_rfc3339(),
             },
+            carried.as_ref(),
+            latch::Over::NotLower,
         );
         *shared.state.lock().unwrap() = result;
         for child in shared.children.lock().unwrap().iter_mut() {
@@ -1321,8 +1340,14 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
     // and so that the gate and the check service, which read the latch,
     // already treat the name as held once the order is in the audit log
     // (D-258). The latch carries the order, unsigned, as a rule's are
-    // (D-259).
-    let _ = latch::set_carrying(
+    // (D-259). A latch there that is higher stays: a kill or a halt `vf`
+    // latched and has not yet delivered, of which this supervisor has not
+    // heard. The hold is still logged and applied, under that latch
+    // (D-281 b). A latch there whose order the log lacks has it logged
+    // first (D-281 a). With the lock on the name held elsewhere for longer
+    // than a writer waits, no latch is written, and the hold is logged and
+    // applied all the same (D-284).
+    let _ = latch::replace(
         &shared.paths,
         &Latch {
             name: run_name.to_string(),
@@ -1331,10 +1356,11 @@ fn breaker_hold(shared: &Shared, trip: &Trip) {
             reason: trip.reason.clone(),
             at: rfc3339(issued_ms),
         },
-        &latch::Carried::Record(order.clone()),
+        Some(&latch::Carried::Record(order.clone())),
+        latch::Over::NotLower,
     );
     crate::pause::between_writes();
-    let _ = audit::append(&shared.paths, &order);
+    let _ = latch::log_once(&shared.paths, run_name, &id, std::slice::from_ref(&order));
     // The proxy already refuses new calls; this closes those in flight
     // (D-146).
     if let Some(proxy) = &shared.proxy {
@@ -3185,6 +3211,7 @@ mod tests {
                 deadline: rfc3339(issued + 60_000),
                 deadline_ms: issued + 60_000,
                 issued_ms: Some(issued),
+                jws: None,
             };
             let ending = {
                 let shared = Arc::clone(&shared);
