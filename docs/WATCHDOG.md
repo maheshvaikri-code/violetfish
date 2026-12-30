@@ -8,7 +8,7 @@ It builds on `docs/UNRESPONSIVE-SUPERVISOR.md` (item U, D-92 to D-99), the ancho
 
 ## Built, 30 December 2026
 
-X7 is built on the branch `x7-watchdog-doc`, as this note says, except D-239 (part 10), which is to be verified on Aroora before it is built. What the build chose where the note left a choice is in D-285 to D-289, all Proposed:
+X7 is built on the branch `x7-watchdog-doc`, as this note says, except D-239 (part 10), which is to be verified on Aroora before it is built. What the build chose where the note left a choice is in D-285 to D-289. The owner accepted D-285, D-286, D-287 and D-289 on 29 December, D-287 on the condition that the anchor's report confirms each process gone by its own enumeration, which it does (D-287 says where); D-288 is Proposed:
 
 - **D-285:** the gate reads the latches for every call it does not release through the commit check, when it is admitted and again before it goes, and refuses it under any latch but a halt's; a run its supervisor stopped is refused as `held` first (part 7).
 - **D-286:** one watchdog order for each silence; the timer re-arms when the supervisor beats again.
@@ -16,11 +16,16 @@ X7 is built on the branch `x7-watchdog-doc`, as this note says, except D-239 (pa
 - **D-288:** a supervisor whose lock is held beats more often as 15 s nears, so its last beat comes at 15 s.
 - **D-289:** `status`'s `frozen_by_watchdog` and the anchor's messages, as open point 2 proposes; `run_started` and `status` give the interval and level, not the time since the last beat.
 
-**Found while building, for the owner.** D-237's gate refuses the model calls that LR9 and LR17 (`latch_rule.rs`, D-281 and D-284) send to trip the loop breaker while a kill sits between `vf`'s two writes: that kill's latch is one whose order the supervisor has not applied, so the breaker never trips and both tests fail. The note's rule and those two tests cannot both hold as they stand. Two ways: D-237 for `severed` latches only, the latches of routes that bypass the supervisor (the watchdog's, item U's, the anchor's), which keeps LR9 and LR17 as they are; or D-237 as accepted, with LR9 and LR17 changed to trip a breaker another way. Neither is done here.
+**Found while building: D-237 and LR9 and LR17.** D-237's gate refused the model calls that LR9 and LR17 (`latch_rule.rs`, D-281 and D-284) sent to trip the budget breaker while a kill sat between `vf`'s two writes: that kill's latch is one whose order the supervisor has not applied, so the breaker never tripped and both tests failed. The owner kept D-237 as accepted on 29 December. LR9 and LR17 now trip the breaker on a model call forwarded before `vf` writes the kill's latch, whose answer, after it, carries no usage under a token budget (D-143); their assertions are unchanged. That is a route a real run can take, not a switch for tests: the gate reads the latches before a call goes, not when its answer comes. A new test, LR19, sends the old trigger, and its calls get 403 and `call_refused`, reason `latched`, and trip no breaker. A breaker can still trip in that window, by that route and, in a contained run, by a request carrying a decoy, which is screened before the latches are read (D-63). So D-281 (b)'s guard, that a breaker's hold writes no latch over a higher one, is still needed and stays.
 
-**Test changes,** each in its own commit: the helper `agent_procs` in `watchdog.rs` now keeps the processes found in two readings 300 ms apart, since the fake agent's loop starts a `sleep 0.1` on every turn that no hold could stop (W2, W4, W10, W14, W18, W22, W24, W26 and W27 use it); and `every_option_run_accepts_is_in_the_usage_text` checks `--on-daemon-loss`, as part 11 planned.
+**Test changes,** each in its own commit:
 
-**Tested, in WSL only** (no Landlock, so no contained run): the unit tests, W25 and the two of option B among them; the `--observed` tests (W2 and W3 with `--observed`, W17, W20, W24) and those with no run (W12, W23); and every other test run `--observed` from a copy of `watchdog.rs` kept outside the repository, in the default mode, in observed tracking and under `KILLHOOK_SYSTEMD=1`. Results are in `docs/STATUS.md`. **Not tested:** any contained run, W1 above all, which only Aroora can run; W11 and D-239; macOS; the Aroora full check.
+- The helper `agent_procs` in `watchdog.rs` keeps the processes found in two readings 300 ms apart, since the fake agent's loop starts a `sleep 0.1` on every turn that may be gone before a hold comes. It gives the processes followed from before a hold or kill to after it.
+- The stopped check, `all_stopped` (W2, W10, W15, W18, W22, W26 and W27), also reads every process of the run alive at the time, in one reading, and requires each in state T, short-lived ones too (the owner's decision of 29 December). Since the first change it had checked only the processes of the two readings.
+- LR9 and LR17 trip the breaker as above.
+- `every_option_run_accepts_is_in_the_usage_text` checks `--on-daemon-loss`, as part 11 planned.
+
+**Tested, in WSL only** (no Landlock, so no contained run): the unit tests, W25 and the two of option B among them; the `--observed` tests (W2 and W3 with `--observed`, W17, W20, W24) and those with no run (W12, W23); and every other test run `--observed` from a copy of `watchdog.rs` kept outside the repository, in the default mode, in observed tracking and under `KILLHOOK_SYSTEMD=1`; `latch_rule.rs`, LR19 among them, in the same three. Results are in `docs/STATUS.md`. **Not tested:** any contained run, W1 above all, which only Aroora can run; W11 and D-239; macOS, where the watchdog is untested, on GitHub's runners or a Mac; the Aroora full check.
 
 ## Changes since 20 December
 
