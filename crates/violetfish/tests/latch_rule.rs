@@ -1149,3 +1149,67 @@ fn lr17_a_breakers_trip_leaves_a_killed_latch_while_a_stopped_process_holds_the_
         "the breaker wrote over the kill"
     );
 }
+
+/// LR18 (the owner's decision of 29 December, item 1): the trigger LR9 and
+/// LR17 used before D-237 was built. A kill stopped between `vf`'s two
+/// writes; the agent then makes two model calls under a budget of one call.
+/// Each gets 403 and a `call_refused` entry, reason `latched`, naming the
+/// kill. Neither is counted, so the budget breaker does not trip: the run
+/// is not held, no rule's order is logged, and the latch still reads
+/// killed, by the kill.
+#[test]
+fn lr18_model_calls_under_a_kill_between_vfs_two_writes_are_refused_latched_and_trip_no_breaker() {
+    let env = Env::new("lr18");
+    let upstream = stub_provider();
+    let trigger = env.work().join("go");
+    let name = env.start(
+        "lr18",
+        &["--upstream", &upstream, "--budget", "1calls"],
+        "calls_when.sh",
+        &[trigger.to_str().unwrap(), "2"],
+    );
+    let pause = env.root.join("paused");
+    let mut kill = env.paused(&["kill", &name, "--reason", "paused"], &pause);
+    let kill_id = env.latch(&name).unwrap().order;
+    fs::write(&trigger, b"go").unwrap();
+    let log = env.work().join("log");
+    let codes = wait_until("the agent's two calls", || {
+        let text = fs::read_to_string(&log).ok()?;
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        lines.iter().any(|line| line == "done").then(|| {
+            lines
+                .into_iter()
+                .filter(|line| line != "done")
+                .collect::<Vec<_>>()
+        })
+    });
+    assert_eq!(codes, ["403", "403"], "the agent's calls");
+    let refused = env.entries("call_refused");
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(
+        refused.iter().all(|e| e["reason"] == "latched"
+            && e["order"] == kill_id.as_str()
+            && e["status"] == 403),
+        "{refused:?}"
+    );
+    sleep(Duration::from_millis(500));
+    assert_eq!(
+        env.run_state(&name).as_deref(),
+        Some("running"),
+        "the breaker tripped"
+    );
+    assert!(
+        !env.entries("order")
+            .iter()
+            .any(|o| o["issued_by"]["type"] == "rule"),
+        "{:?}",
+        env.entries("order")
+    );
+    let latched = env.latch(&name).unwrap();
+    assert_eq!(
+        (latched.state, latched.order.as_str()),
+        (NameState::Killed, kill_id.as_str()),
+    );
+    let _ = kill.kill();
+    let _ = kill.wait();
+}
