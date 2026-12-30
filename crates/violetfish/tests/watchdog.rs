@@ -46,7 +46,8 @@ const WRITES_PAUSE: &str = "KILLHOOK_TEST_PAUSE_BETWEEN_WRITES";
 const AGENT: &str = r#"label=$1
 env | cut -d= -f1 > "names-$label"
 sleep 301 &
-if command -v setsid >/dev/null; then (setsid sleep 302 &); fi
+if command -v setsid >/dev/null; then (setsid sleep 302 &);
+else (perl -e 'use POSIX; POSIX::setsid(); exec @ARGV' sleep 302 &); fi
 while :; do
     echo x >> "grow-$label"
     if [ -f "go-$label" ]; then
