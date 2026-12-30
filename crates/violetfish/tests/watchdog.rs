@@ -1,6 +1,6 @@
 //! The watchdog of draft Section 6.4 (item X, track X7, `docs/WATCHDOG.md`,
-//! D-230 to D-239, D-281, D-282): tests W1 to W24, written before the
-//! build. Each names its row of part 11. W25 is a unit test in
+//! D-230 to D-239, D-281, D-282): tests W1 to W24, W26 and W27, written
+//! before the build. Each names its row of part 11. W25 is a unit test in
 //! `killhookd::anchor`.
 //!
 //! Every agent writes only in the test's workspace, which holds
@@ -1170,6 +1170,147 @@ fn w21_a_hold_after_the_deadline_escalates_the_halt_and_issues_no_watchdog_order
         (NameState::Severed, halt_id)
     );
     assert!(env.warden_orders(&run.name).is_empty(), "a watchdog order");
+}
+
+/// W26 (open point 3 of the second revision): a halt on a prefix above the
+/// run counts as a halt on the run's own name. A watchdog hold writes no
+/// `severed` latch on the run's name, a released call still goes until the
+/// deadline, and the anchor escalates the halt at its deadline.
+#[test]
+fn w26_a_watchdog_hold_under_a_halt_on_a_prefix_writes_no_latch_on_the_run() {
+    let env = Env::new("w26");
+    let service = env.check_service();
+    let run = env.start("w26", &watchdog("hold"), false, &[]);
+    let agent = agent_procs(&run);
+    let token = env.release("c-w26", &run.name);
+    let prefix = format!("anl://{OWNER}");
+    let halt = halt_in_background(&env, &prefix, "10s", &[]);
+    env.started.borrow_mut().push(halt);
+    let halt = halt_order(&env, &prefix);
+    let halt_id = halt["id"].as_str().unwrap();
+    wait_until("the run halting", TIMEOUT, || {
+        (env.run_state(&run).as_deref() == Some("halting")).then_some(())
+    });
+    env.stop(run.supervisor);
+    wait_until("the run frozen", Duration::from_secs(6), || {
+        all_stopped(&agent).then_some(())
+    });
+    let order = env.watchdog_order(&run, TIMEOUT);
+    let id = order["id"].as_str().unwrap();
+    assert!(logged_jws(&env, id).is_some());
+    assert!(env
+        .entries("order_applied")
+        .iter()
+        .any(|e| e["order"] == id && e["applied_by"] == "anchor"));
+    assert_eq!(
+        env.latch_status(&run.name),
+        None,
+        "a latch on the run's own name"
+    );
+    let covering = env.latch(&run.name).unwrap();
+    assert_eq!(
+        (
+            covering.name.as_str(),
+            covering.state,
+            covering.order.as_str()
+        ),
+        (prefix.as_str(), NameState::Halting, halt_id)
+    );
+    assert_eq!(verdict_of(&service.check(&env, &token, 1)), go());
+    let escalated = wait_until("the anchor's escalation", Duration::from_secs(15), || {
+        env.entries("halt_escalated")
+            .into_iter()
+            .find(|e| e["order"] == halt_id)
+    });
+    assert_eq!(escalated["escalated_by"], "anchor", "{escalated}");
+    wait_until("the agent gone", TIMEOUT, || {
+        agent.iter().all(|p| !alive(*p)).then_some(())
+    });
+    let latched = wait_until("the run's name latched", TIMEOUT, || {
+        env.latch_status(&run.name)
+    });
+    assert_eq!(
+        (latched["state"].clone(), latched["order"].clone()),
+        (json!("severed"), json!(halt_id)),
+        "{latched}"
+    );
+}
+
+/// W27 (open point 4 of the second revision): the anchor does not deliver
+/// its hold to a halting run. The supervisor that comes back finds its
+/// halt, the processes stay stopped, `status` shows the run frozen by the
+/// watchdog, and the supervisor escalates the halt at its deadline.
+#[test]
+fn w27_the_watchdog_hold_is_not_delivered_to_a_halting_run() {
+    let env = Env::new("w27");
+    let run = env.start("w27", &watchdog("hold"), false, &[]);
+    let agent = agent_procs(&run);
+    let halt = halt_in_background(&env, &run.name, "20s", &[]);
+    env.started.borrow_mut().push(halt);
+    let halt = halt_order(&env, &run.name);
+    let halt_id = halt["id"].as_str().unwrap();
+    wait_until("the run halting", TIMEOUT, || {
+        (env.run_state(&run).as_deref() == Some("halting")).then_some(())
+    });
+    env.stop(run.supervisor);
+    wait_until("the run frozen", Duration::from_secs(6), || {
+        all_stopped(&agent).then_some(())
+    });
+    let order = env.watchdog_order(&run, TIMEOUT);
+    let id = order["id"].as_str().unwrap();
+    wait_until("the anchor's order_applied", TIMEOUT, || {
+        env.entries("order_applied")
+            .into_iter()
+            .find(|e| e["order"] == id && e["applied_by"] == "anchor")
+    });
+    env.resume(run.supervisor);
+    // Six beats at the tests' interval: time for a delivery, were there one.
+    sleep(Duration::from_secs(4));
+    assert!(
+        env.entries("order_applied")
+            .iter()
+            .all(|e| !(e["order"] == id && e["applied_by"] == "supervisor")),
+        "the supervisor took the hold over"
+    );
+    assert!(
+        env.entries("refused").iter().all(|e| e["record"] != id),
+        "the hold was delivered and refused"
+    );
+    assert!(all_stopped(&agent), "a process was continued");
+    let latched = env.latch(&run.name).unwrap();
+    assert_eq!(
+        (latched.state, latched.order.as_str()),
+        (NameState::Halting, halt_id)
+    );
+    let said = env.run_stderr(&run.label);
+    assert!(said.contains("was not delivered"), "{said}");
+    let shown = env.status()["runs"]
+        .as_array()
+        .and_then(|runs| {
+            runs.iter()
+                .find(|r| r["run_id"] == run.run_id.as_str())
+                .cloned()
+        })
+        .unwrap_or(Value::Null);
+    assert_eq!(shown["frozen_by_watchdog"]["order"], id, "{shown}");
+    let text_status = text(&env.killhook(&["status"]));
+    assert!(
+        text_status.contains(&format!("frozen by the watchdog (order {id})")),
+        "{text_status}"
+    );
+    let escalated = wait_until(
+        "the supervisor's escalation",
+        Duration::from_secs(25),
+        || {
+            env.entries("halt_escalated")
+                .into_iter()
+                .find(|e| e["order"] == halt_id)
+        },
+    );
+    assert_eq!(escalated["escalated_by"], Value::Null, "{escalated}");
+    wait_until("the agent gone", TIMEOUT, || {
+        agent.iter().all(|p| !alive(*p)).then_some(())
+    });
 }
 
 // ---- W11, W12 ----
