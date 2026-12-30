@@ -295,15 +295,34 @@ fn interval_text(config: &Config) -> String {
 /// anchor says so (open point 5 of the first revision). Returns the order's
 /// id and its JWS.
 fn issue(context: &Context, level: Level, latched: bool) -> (String, String) {
-    let paths = &context.paths;
-    let name = context.name.as_str();
-    let key = &context.config.key;
-    let issued_ms = now_ms();
-    let id = names::new_record_id("o");
     let reason = format!(
         "watchdog: no word from the supervisor for {} ms",
         context.config.interval.as_millis()
     );
+    issue_order(
+        &context.paths,
+        &context.name,
+        &context.config.key,
+        level,
+        &reason,
+        latched,
+        "anchor",
+    )
+}
+
+/// `issue`, for any writer: the anchor, or the service's stop command when
+/// systemd's watchdog ended the run (D-239), each named in `applied_by`.
+fn issue_order(
+    paths: &Paths,
+    name: &str,
+    key: &Identity,
+    level: Level,
+    reason: &str,
+    latched: bool,
+    applied_by: &str,
+) -> (String, String) {
+    let issued_ms = now_ms();
+    let id = names::new_record_id("o");
     let order = json!({
         "type": "order",
         "v": PROTOCOL_VERSION,
@@ -329,7 +348,7 @@ fn issue(context: &Context, level: Level, latched: bool) -> (String, String) {
                 name: name.to_string(),
                 state: NameState::Severed,
                 order: id.clone(),
-                reason: reason.clone(),
+                reason: reason.to_string(),
                 at: rfc3339(issued_ms),
             },
             Some(&Carried::Signed(jws.clone())),
@@ -362,7 +381,7 @@ fn issue(context: &Context, level: Level, latched: bool) -> (String, String) {
                     "order": id,
                     "name": name,
                     "level": level.as_str(),
-                    "applied_by": "anchor",
+                    "applied_by": applied_by,
                     "at": now_rfc3339(),
                 }),
             );
@@ -456,6 +475,44 @@ fn kill(context: &Context) {
         ),
     }
     ended(context);
+}
+
+/// systemd's own watchdog ended the run (D-239, part 10): the beats
+/// stopped and the anchor did not act, so the user manager killed the
+/// service's control group, and its stop command records it here as the
+/// anchor would have (part 6.1): the `severed` latch carrying the order the
+/// Warden key signs, the order with its `logged` and `jws` entries,
+/// `order_applied` by `stop-command`, then the report, `severed`, by
+/// `stop-command@pid:N`. The control group was gone before the stop
+/// command ran, so the report has no items and no residual, as the stop
+/// command's report for a lost supervisor (D-60).
+pub fn backstop(paths: &Paths, name: &str, run_id: &str, interval: Duration, key: &Identity) {
+    let reason = format!(
+        "watchdog: no word from the supervisor for {} ms; systemd's watchdog killed the run's control group",
+        (interval + crate::anchor::BACKSTOP_MARGIN).as_millis()
+    );
+    let (id, _) = issue_order(paths, name, key, Level::Kill, &reason, true, "stop-command");
+    let mut report = json!({
+        "type": "report",
+        "v": PROTOCOL_VERSION,
+        "id": names::new_report_id(),
+        "order": id,
+        "name": name,
+        "items": [],
+        "residual": [],
+        "result": "severed",
+        "reported_by": format!("stop-command@pid:{}", std::process::id()),
+        "reported_at": now_rfc3339(),
+    });
+    // The calls the run had released, with the outcomes heard so far, and
+    // no wait (D-120).
+    if let Some(calls) = crate::calls::report_calls(paths, name, None) {
+        report["calls"] = calls;
+    }
+    let _ = audit::append(paths, &report);
+    // The run's record and socket belong to a supervisor that is gone.
+    let _ = std::fs::remove_file(paths.run_record(run_id));
+    let _ = std::fs::remove_file(paths.run_socket(run_id));
 }
 
 /// The anchor's escalation of a halt whose supervisor is silent at its

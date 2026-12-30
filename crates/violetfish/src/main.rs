@@ -1345,7 +1345,15 @@ fn lost(args: &[String]) -> Result<u8, Failure> {
         Path::new(get("--state-dir")?),
         Path::new(get("--sock-dir")?),
     );
-    killhookd::anchor::lost(&paths, get("--name")?, get("--run-id")?);
+    // The run's interval, when its service has systemd's own watchdog
+    // (D-239).
+    let watchdog = match values.get("--watchdog") {
+        Some(ms) => Some(Duration::from_millis(ms.parse::<u64>().map_err(|_| {
+            usage(format!("__lost --watchdog takes milliseconds, not {ms}"))
+        })?)),
+        None => None,
+    };
+    killhookd::anchor::lost(&paths, get("--name")?, get("--run-id")?, watchdog);
     Ok(0)
 }
 

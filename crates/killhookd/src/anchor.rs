@@ -28,6 +28,11 @@
 //! inherit the anchor's descriptors. Over it go the run's environment, the
 //! `finished` marker, and the terminal signals the anchor receives. The
 //! service's stop command, not the anchor, records a lost supervisor.
+//!
+//! With level `kill` the service also has systemd's own watchdog (D-239),
+//! fed by the supervisor's beats, so that a supervisor that stops beating
+//! is killed with its control group even when the anchor is gone too. The
+//! stop command then records the watchdog's kill.
 
 use crate::audit;
 use crate::latch::{self, Latch};
@@ -68,6 +73,21 @@ const IGNORED: [i32; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGT
 
 /// How long the anchor keeps killing what it finds of a lost run.
 const KILL_WINDOW: Duration = Duration::from_secs(5);
+
+/// How much longer than the interval systemd's own watchdog waits (D-239):
+/// the anchor's kill window, so that an anchor that lives acts first.
+pub const BACKSTOP_MARGIN: Duration = KILL_WINDOW;
+
+/// The interval of systemd's own watchdog over the run's service (D-239):
+/// for level `kill` only. A hold has no backstop, since systemd's watchdog
+/// can only end a service, not freeze part of it.
+#[cfg(target_os = "linux")]
+fn backstop_interval(run: &Run) -> Option<Duration> {
+    run.watchdog
+        .as_ref()
+        .filter(|config| config.level == killhook_proto::Level::Kill)
+        .map(|config| config.interval)
+}
 
 // ---- The supervisor's side ----
 
@@ -128,6 +148,23 @@ fn attach_socket(path: &Path) -> io::Result<()> {
     let env = message["env"]
         .as_object()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no environment"))?;
+    // systemd's own watchdog (D-239), when the anchor set it: its socket is
+    // taken from the service's environment now, before the run's replaces
+    // it, so the agent never has it.
+    if message["backstop"] == true {
+        #[cfg(target_os = "linux")]
+        {
+            let notify = backstop::Notify::from_service_environment().map_err(|why| {
+                io::Error::other(format!("the service's watchdog (D-239): {why}"))
+            })?;
+            notify.feed();
+            *backstop::NOTIFY.lock().unwrap() = Some(notify);
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(io::Error::other(
+            "the service's watchdog (D-239) is for Linux only",
+        ));
+    }
     // The service's own environment is the user manager's, not the run's:
     // the run's comes whole from the anchor, as it would through exec.
     for (name, _) in std::env::vars_os() {
@@ -203,6 +240,81 @@ pub fn report_members(members: &[(i32, String)]) {
 /// beat of the watchdog (D-232). Nothing else restarts its timer.
 pub fn beat() {
     send(&json!({ "alive": true }));
+    // And to systemd's watchdog, in systemd mode with level `kill`
+    // (D-239), whether or not the anchor still listens.
+    #[cfg(target_os = "linux")]
+    if let Some(notify) = backstop::NOTIFY.lock().unwrap().as_ref() {
+        notify.feed();
+    }
+}
+
+/// systemd's own watchdog over the service (D-239): the supervisor, the
+/// service's main process, sends `WATCHDOG=1` to the user manager's
+/// `NOTIFY_SOCKET` with each beat. One datagram on a UNIX socket.
+#[cfg(target_os = "linux")]
+mod backstop {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    pub static NOTIFY: Mutex<Option<Notify>> = Mutex::new(None);
+
+    pub struct Notify {
+        socket: UnixDatagram,
+        to: SocketAddr,
+        warned: AtomicBool,
+    }
+
+    impl Notify {
+        /// From the service's own environment, before it is replaced: the
+        /// socket only if systemd names this process as the one it watches
+        /// (`WATCHDOG_PID`), since with `NotifyAccess=main` it takes beats
+        /// from the main process alone. The socket's address is a path or,
+        /// starting with `@`, an abstract name.
+        pub fn from_service_environment() -> Result<Notify, String> {
+            let me = std::process::id().to_string();
+            match std::env::var("WATCHDOG_PID") {
+                Ok(pid) if pid == me => {}
+                Ok(_) => {
+                    return Err(
+                        "systemd watches another process of the service, not this supervisor"
+                            .to_string(),
+                    )
+                }
+                Err(_) => return Err("systemd gave the service no watchdog".to_string()),
+            }
+            let path = std::env::var("NOTIFY_SOCKET")
+                .map_err(|_| "systemd gave the service no NOTIFY_SOCKET".to_string())?;
+            let to = if let Some(name) = path.strip_prefix('@') {
+                SocketAddr::from_abstract_name(name.as_bytes())
+            } else if path.starts_with('/') {
+                SocketAddr::from_pathname(&path)
+            } else {
+                return Err("NOTIFY_SOCKET is neither a path nor an abstract name".to_string());
+            }
+            .map_err(|e| format!("NOTIFY_SOCKET cannot be used ({e})"))?;
+            let socket = UnixDatagram::unbound()
+                .map_err(|e| format!("no socket for NOTIFY_SOCKET ({e})"))?;
+            Ok(Notify {
+                socket,
+                to,
+                warned: AtomicBool::new(false),
+            })
+        }
+
+        /// One beat to systemd's watchdog. A beat that cannot be sent is
+        /// said once: the user manager kills the run if they stop.
+        pub fn feed(&self) {
+            if let Err(e) = self.socket.send_to_addr(b"WATCHDOG=1", &self.to) {
+                if !self.warned.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "killhookd: warning: a beat to systemd's watchdog could not be sent ({e}); the user manager kills the run if none reaches it (D-239)"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Tells the anchor the run ended as the supervisor meant it to, and with
@@ -673,9 +785,38 @@ impl Silence {
 /// first, so a marker still present means the supervisor was lost: the name
 /// is latched as severed and the loss recorded, here, by whoever removes the
 /// marker, so once. This holds even if the anchor died with the supervisor.
-pub fn lost(paths: &Paths, name: &str, run_id: &str) {
+///
+/// `watchdog` is the run's interval when the service has systemd's own
+/// watchdog (D-239). If that is what stopped it, as the user manager says
+/// in `SERVICE_RESULT`, the loss is recorded as the watchdog's kill, an
+/// order the Warden key signs, in place of `supervisor-lost`. If the Warden
+/// key cannot be read, it is recorded by rule as before, and the reason
+/// says why.
+pub fn lost(paths: &Paths, name: &str, run_id: &str, watchdog: Option<Duration>) {
     if std::fs::remove_file(live_marker(paths, run_id)).is_err() {
         return;
+    }
+    let by_watchdog = std::env::var("SERVICE_RESULT").as_deref() == Ok("watchdog");
+    let mut why = "the supervisor's service stopped before the run ended".to_string();
+    if let Some(interval) = watchdog.filter(|_| by_watchdog) {
+        match crate::warden::existing(paths) {
+            Ok(Some(key)) => {
+                crate::watchdog::backstop(paths, name, run_id, interval, &key);
+                return;
+            }
+            Ok(None) => {
+                why = format!(
+                    "{}; the Warden key is gone, so this order is by rule",
+                    backstop_why(interval)
+                )
+            }
+            Err(e) => {
+                why = format!(
+                    "{}; the Warden key cannot be read ({e}), so this order is by rule",
+                    backstop_why(interval)
+                )
+            }
+        }
     }
     let run = Run {
         paths,
@@ -684,12 +825,15 @@ pub fn lost(paths: &Paths, name: &str, run_id: &str) {
         contained: true,
         watchdog: None,
     };
-    fail_closed(
-        &run,
-        &BTreeMap::new(),
-        "the supervisor's service stopped before the run ended",
-        false,
-    );
+    fail_closed(&run, &BTreeMap::new(), &why, false);
+}
+
+/// Why systemd's watchdog stopped the service (D-239).
+fn backstop_why(interval: Duration) -> String {
+    format!(
+        "systemd's watchdog had no word from the supervisor for {} ms",
+        (interval + BACKSTOP_MARGIN).as_millis()
+    )
 }
 
 /// The supervisor as the main process of a systemd user service of its
@@ -827,7 +971,10 @@ mod service {
             })
             .collect();
         let me = std::env::current_exe()?;
-        let hook: Vec<String> = [
+        // systemd's own watchdog, for level `kill` only (D-239): the
+        // interval, which the stop command names in its order.
+        let backstop = backstop_interval(run);
+        let mut hook: Vec<String> = [
             me.to_string_lossy().as_ref(),
             "__lost",
             "--state-dir",
@@ -842,6 +989,10 @@ mod service {
         .iter()
         .map(|arg| quoted(arg))
         .collect();
+        if let Some(interval) = backstop {
+            hook.push("--watchdog".to_string());
+            hook.push(interval.as_millis().to_string());
+        }
         let mut service = Command::new("systemd-run");
         service
             .args(["--user", "--quiet", "--wait", "--collect"])
@@ -859,7 +1010,20 @@ mod service {
             .arg(format!("--unit={unit}"))
             .args(["-p", "KillMode=control-group", "-p", "Restart=no"])
             .arg("-p")
-            .arg(format!("ExecStopPost=:{}", hook.join(" ")))
+            .arg(format!("ExecStopPost=:{}", hook.join(" ")));
+        if let Some(interval) = backstop {
+            // Fed by the supervisor's beats; 5 s longer than the anchor's
+            // timer, its kill window, so that a living anchor acts first.
+            service.args([
+                "-p",
+                &format!("WatchdogSec={}ms", (interval + BACKSTOP_MARGIN).as_millis()),
+                "-p",
+                "NotifyAccess=main",
+                "-p",
+                "WatchdogSignal=SIGKILL",
+            ]);
+        }
+        service
             .arg("-E")
             .arg(format!("{SOCKET_VARIABLE}={}", path.display()))
             .arg("--")
@@ -915,7 +1079,11 @@ mod service {
         };
         stream.set_nonblocking(false)?;
         let writer = Arc::new(Mutex::new(stream.try_clone()?));
-        writeln!(writer.lock().unwrap(), "{}", json!({ "env": env }))?;
+        writeln!(
+            writer.lock().unwrap(),
+            "{}",
+            json!({ "env": env, "backstop": backstop.is_some() })
+        )?;
 
         {
             let writer = Arc::clone(&writer);
