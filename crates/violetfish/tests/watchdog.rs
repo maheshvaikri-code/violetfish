@@ -461,8 +461,10 @@ fn watchdog(level: &str) -> Vec<&str> {
 }
 
 /// The agent's lasting processes: those found in two readings 300 ms apart.
-/// The fake agent's loop starts a `sleep 0.1` on every turn, which is gone
-/// before any hold could stop it, and would never read as stopped.
+/// The fake agent's loop starts a `sleep 0.1` on every turn, which may be
+/// gone before a hold comes. Taken before a hold or kill, for the checks
+/// that follow those processes after it; `all_stopped` reads every process
+/// of the run as well, short-lived ones included.
 fn agent_procs(run: &Run) -> Vec<i32> {
     let read = || -> Vec<i32> {
         procs::marked_in_environment(&procs::snapshot(), MARKER, &run.run_id)
@@ -488,8 +490,14 @@ fn alive(pid: i32) -> bool {
     state(pid).is_some_and(|s| !matches!(s, 'Z' | 'X' | 'x'))
 }
 
-fn all_stopped(pids: &[i32]) -> bool {
-    pids.iter().all(|p| state(*p) == Some('T'))
+/// Whether the run is stopped: every process in `before`, and every
+/// process of the run alive now, in one reading, short-lived ones too.
+fn all_stopped(run: &Run, before: &[i32]) -> bool {
+    before.iter().all(|p| state(*p) == Some('T'))
+        && procs::marked_in_environment(&procs::snapshot(), MARKER, &run.run_id)
+            .into_iter()
+            .filter(|p| p.is_live())
+            .all(|p| p.state == 'T')
 }
 
 fn wait_until<T>(what: &str, within: Duration, mut check: impl FnMut() -> Option<T>) -> T {
@@ -691,7 +699,7 @@ fn w2_hold(observed: bool) {
     wait_until(
         "every process of the agent stopped",
         Duration::from_secs(8),
-        || all_stopped(&agent).then_some(()),
+        || all_stopped(&run, &agent).then_some(()),
     );
     assert!(
         stopped.elapsed() < Duration::from_secs(5),
@@ -992,7 +1000,7 @@ fn w10_a_halting_run_held_by_the_watchdog_is_escalated_by_the_anchor() {
     sleep(Duration::from_secs(1));
     env.stop(run.supervisor);
     wait_until("the run frozen", Duration::from_secs(6), || {
-        all_stopped(&agent).then_some(())
+        all_stopped(&run, &agent).then_some(())
     });
     assert_eq!(env.latch(&run.name).unwrap().state, NameState::Halting);
     let escalated = wait_until("the anchor's escalation", Duration::from_secs(12), || {
@@ -1067,7 +1075,7 @@ fn w18_a_watchdog_hold_leaves_the_halting_latch_on_the_runs_name() {
     });
     env.stop(run.supervisor);
     wait_until("the run frozen", Duration::from_secs(8), || {
-        all_stopped(&agent).then_some(())
+        all_stopped(&run, &agent).then_some(())
     });
     let order = env.watchdog_order(&run, TIMEOUT);
     let latched = env.latch(&run.name).unwrap();
@@ -1202,7 +1210,7 @@ fn w26_a_watchdog_hold_under_a_halt_on_a_prefix_writes_no_latch_on_the_run() {
     });
     env.stop(run.supervisor);
     wait_until("the run frozen", Duration::from_secs(6), || {
-        all_stopped(&agent).then_some(())
+        all_stopped(&run, &agent).then_some(())
     });
     let order = env.watchdog_order(&run, TIMEOUT);
     let id = order["id"].as_str().unwrap();
@@ -1263,7 +1271,7 @@ fn w27_the_watchdog_hold_is_not_delivered_to_a_halting_run() {
     });
     env.stop(run.supervisor);
     wait_until("the run frozen", Duration::from_secs(6), || {
-        all_stopped(&agent).then_some(())
+        all_stopped(&run, &agent).then_some(())
     });
     let order = env.watchdog_order(&run, TIMEOUT);
     let id = order["id"].as_str().unwrap();
@@ -1285,7 +1293,7 @@ fn w27_the_watchdog_hold_is_not_delivered_to_a_halting_run() {
         env.entries("refused").iter().all(|e| e["record"] != id),
         "the hold was delivered and refused"
     );
-    assert!(all_stopped(&agent), "a process was continued");
+    assert!(all_stopped(&run, &agent), "a process was continued");
     let latched = env.latch(&run.name).unwrap();
     assert_eq!(
         (latched.state, latched.order.as_str()),
@@ -1493,7 +1501,7 @@ fn w15_the_watchdog_fires_when_every_wake_is_late() {
         stopped.elapsed()
     );
     wait_until("the run frozen", TIMEOUT, || {
-        all_stopped(&agent).then_some(())
+        all_stopped(&run, &agent).then_some(())
     });
 }
 
@@ -1795,7 +1803,7 @@ fn w22_the_anchor_applies_the_level_when_the_log_refuses_the_order() {
     env.log_mode(0o400);
     env.stop(run.supervisor);
     wait_until("the run held", Duration::from_secs(8), || {
-        all_stopped(&agent).then_some(())
+        all_stopped(&run, &agent).then_some(())
     });
     sleep(Duration::from_millis(500));
     env.log_mode(0o600);
