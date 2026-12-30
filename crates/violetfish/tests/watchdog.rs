@@ -1020,19 +1020,20 @@ fn w10_a_halting_run_held_by_the_watchdog_is_escalated_by_the_anchor() {
     wait_until("the agent gone", TIMEOUT, || {
         agent.iter().all(|p| !alive(*p)).then_some(())
     });
+    // The anchor ends the run, then latches it, then reports (D-177,
+    // D-267): the latch is read once the halt's final report is in.
+    let last = wait_until("the halt's final report", TIMEOUT, || {
+        env.reports_on(halt_id).pop().filter(|r| {
+            r["reported_by"]
+                .as_str()
+                .is_some_and(|by| by.starts_with("anchor@"))
+        })
+    });
+    assert_eq!(last["result"], "severed", "{last}");
     let latched = env.latch(&run.name).unwrap();
     assert_eq!(
         (latched.state, latched.order.as_str()),
         (NameState::Severed, halt_id)
-    );
-    let last = env
-        .reports_on(halt_id)
-        .pop()
-        .expect("the halt's final report");
-    assert_eq!(last["result"], "severed", "{last}");
-    assert!(
-        last["reported_by"].as_str().unwrap().starts_with("anchor@"),
-        "{last}"
     );
 }
 
