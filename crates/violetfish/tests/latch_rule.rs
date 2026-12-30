@@ -27,6 +27,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
@@ -474,6 +475,87 @@ fn answer_stub(stream: TcpStream) -> std::io::Result<()> {
     )
 }
 
+/// A stand-in for a model provider that keeps every call it is sent until
+/// `answer`, then answers 200 with no usage.
+struct HeldProvider {
+    port: u16,
+    seen: Arc<Mutex<usize>>,
+    go: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl HeldProvider {
+    fn start() -> HeldProvider {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(0));
+        let go = Arc::new((Mutex::new(false), Condvar::new()));
+        let (count, gate) = (Arc::clone(&seen), Arc::clone(&go));
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (count, gate) = (Arc::clone(&count), Arc::clone(&gate));
+                thread::spawn(move || {
+                    let _ = answer_held(stream, &count, &gate);
+                });
+            }
+        });
+        HeldProvider { port, seen, go }
+    }
+
+    fn upstream(&self) -> String {
+        format!("anthropic=http://127.0.0.1:{}", self.port)
+    }
+
+    /// How many calls have reached it.
+    fn seen(&self) -> usize {
+        *self.seen.lock().unwrap()
+    }
+
+    /// Lets every call it keeps, and every later one, be answered.
+    fn answer(&self) {
+        let (answered, wake) = &*self.go;
+        *answered.lock().unwrap() = true;
+        wake.notify_all();
+    }
+}
+
+fn answer_held(
+    stream: TcpStream,
+    seen: &Mutex<usize>,
+    go: &(Mutex<bool>, Condvar),
+) -> std::io::Result<()> {
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+    let mut length = 0usize;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    *seen.lock().unwrap() += 1;
+    let (answered, wake) = go;
+    let mut answered = answered.lock().unwrap();
+    while !*answered {
+        answered = wake.wait(answered).unwrap();
+    }
+    drop(answered);
+    let reply = r#"{"id":"msg_1","content":"ok"}"#;
+    write!(
+        writer,
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+        reply.len()
+    )
+}
+
 fn agents_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/agents")
@@ -853,23 +935,32 @@ fn lr8_a_halts_end_logs_an_unlogged_kill_of_the_run_and_latches_carrying_the_hal
 /// writes; the loop breaker trips; `vf` is killed. The latch still reads
 /// killed, by the kill, and a check of a call released before gets abort,
 /// reason 20.
+///
+/// The breaker trips on a model call already in flight when `vf` wrote the
+/// kill's latch, whose answer carries no usage under a token budget
+/// (D-143). A route a real run takes: the gate refuses every call once the
+/// latch is there (D-237), but reads the latches only before a call goes.
 #[test]
 fn lr9_a_breaker_does_not_write_held_over_a_kill_between_vfs_two_writes() {
     let env = Env::new("lr9");
     let service = env.check_service();
-    let upstream = stub_provider();
+    let provider = HeldProvider::start();
     let trigger = env.work().join("go");
     let name = env.start(
         "lr9",
-        &["--upstream", &upstream, "--budget", "1calls"],
+        &["--upstream", &provider.upstream(), "--budget", "1000tok"],
         "calls_when.sh",
-        &[trigger.to_str().unwrap(), "2"],
+        &[trigger.to_str().unwrap(), "1"],
     );
     let token = env.release("c-lr9", &name);
+    fs::write(&trigger, b"go").unwrap();
+    wait_until("the call to reach the provider", || {
+        (provider.seen() == 1).then_some(())
+    });
     let pause = env.root.join("paused");
     let mut kill = env.paused(&["kill", &name, "--reason", "paused"], &pause);
     let kill_id = env.latch(&name).unwrap().order;
-    fs::write(&trigger, b"go").unwrap();
+    provider.answer();
     wait_until("the breaker to hold the run", || {
         (env.run_state(&name).as_deref() == Some("held")).then_some(())
     });
@@ -1119,24 +1210,28 @@ fn lr16_a_kill_lands_while_a_stopped_process_holds_the_lock_and_says_so() {
 /// LR17 (D-284 with D-281 b): a kill stopped between `vf`'s two writes, a
 /// stopped process holding the lock on the run's name, then the loop
 /// breaker trips: the breaker holds the run, and the latch still reads
-/// killed, by the kill.
+/// killed, by the kill. The breaker trips as in LR9.
 #[test]
 fn lr17_a_breakers_trip_leaves_a_killed_latch_while_a_stopped_process_holds_the_lock() {
     let env = Env::new("lr17");
     let _service = env.check_service();
-    let upstream = stub_provider();
+    let provider = HeldProvider::start();
     let trigger = env.work().join("go");
     let name = env.start(
         "lr17",
-        &["--upstream", &upstream, "--budget", "1calls"],
+        &["--upstream", &provider.upstream(), "--budget", "1000tok"],
         "calls_when.sh",
-        &[trigger.to_str().unwrap(), "2"],
+        &[trigger.to_str().unwrap(), "1"],
     );
+    fs::write(&trigger, b"go").unwrap();
+    wait_until("the call to reach the provider", || {
+        (provider.seen() == 1).then_some(())
+    });
     let pause = env.root.join("paused");
     let mut kill = env.paused(&["kill", &name, "--reason", "paused"], &pause);
     let kill_id = env.latch(&name).unwrap().order;
     let _holder = env.stopped_lock_holder(&name);
-    fs::write(&trigger, b"go").unwrap();
+    provider.answer();
     wait_until("the breaker to hold the run", || {
         (env.run_state(&name).as_deref() == Some("held")).then_some(())
     });
