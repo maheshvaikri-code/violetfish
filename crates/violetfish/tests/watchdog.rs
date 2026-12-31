@@ -63,6 +63,8 @@ struct Env {
     started: RefCell<Vec<Child>>,
     services: RefCell<Vec<Child>>,
     stopped: RefCell<Vec<i32>>,
+    /// Every run started, for the diagnosis a failing test prints.
+    runs: RefCell<Vec<(String, String, i32, i32)>>,
 }
 
 /// One run, as the test sees it.
@@ -86,6 +88,7 @@ impl Env {
             started: RefCell::new(Vec::new()),
             services: RefCell::new(Vec::new()),
             stopped: RefCell::new(Vec::new()),
+            runs: RefCell::new(Vec::new()),
         }
     }
 
@@ -179,6 +182,12 @@ impl Env {
             sleep(Duration::from_millis(50));
         };
         self.started.borrow_mut().push(child);
+        self.runs.borrow_mut().push((
+            run.label.clone(),
+            run.run_id.clone(),
+            run.supervisor,
+            run.anchor,
+        ));
         wait_until("the agent's processes", TIMEOUT, || {
             (agent_procs(&run).len() >= 3).then_some(())
         });
@@ -360,8 +369,76 @@ impl Env {
     }
 }
 
+impl Env {
+    /// Printed when a test fails, before anything is cleaned up: for each
+    /// run, its supervisor and `run` process and every process marked with
+    /// its run id, with `ps`'s reading of each, what `vf killhook run` said,
+    /// and the audit log's last entries. Diagnosis only; it asserts nothing.
+    fn diagnose(&self) {
+        let table = procs::snapshot();
+        for (label, run_id, supervisor, anchor) in self.runs.borrow().iter() {
+            eprintln!("== diagnosis of run {label} ({run_id})");
+            let mut pids = vec![*supervisor, *anchor];
+            for p in procs::marked_in_environment(&table, MARKER, run_id) {
+                if !pids.contains(&p.pid) {
+                    pids.push(p.pid);
+                }
+            }
+            for pid in &pids {
+                let role = if pid == supervisor {
+                    "supervisor"
+                } else if pid == anchor {
+                    "run"
+                } else {
+                    "marked"
+                };
+                let entry = table.iter().find(|p| p.pid == *pid);
+                eprintln!(
+                    "{role} {pid}: {}",
+                    entry.map_or("not in the process table".to_string(), |p| format!(
+                        "ppid {} state {}",
+                        p.ppid, p.state
+                    ))
+                );
+            }
+            let list = pids
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            if let Ok(ps) = Command::new("ps")
+                .args(["-o", "pid=,ppid=,pgid=,stat=,command=", "-p", &list])
+                .output()
+            {
+                eprint!("{}", String::from_utf8_lossy(&ps.stdout));
+            }
+            eprintln!("-- vf killhook run said:\n{}", self.run_stderr(label));
+        }
+        let log = fs::read_to_string(self.state().join("audit.jsonl")).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        eprintln!("-- the audit log's last entries:");
+        for line in &lines[lines.len().saturating_sub(30)..] {
+            let entry: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+            eprintln!(
+                "{} order {} target {} result {} by {}",
+                entry["type"],
+                entry["order"].as_str().or(entry["id"].as_str()).unwrap_or("-"),
+                entry["target"],
+                entry["result"],
+                entry["reported_by"]
+                    .as_str()
+                    .or(entry["issued_by"]["id"].as_str())
+                    .unwrap_or("-"),
+            );
+        }
+    }
+}
+
 impl Drop for Env {
     fn drop(&mut self) {
+        if thread::panicking() {
+            self.diagnose();
+        }
         for pid in self.stopped.borrow().iter() {
             procs::signal(*pid, libc::SIGCONT);
         }
