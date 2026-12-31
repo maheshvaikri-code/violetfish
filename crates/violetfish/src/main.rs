@@ -1570,6 +1570,24 @@ fn order(level: &str, args: &[String]) -> Result<u8, Failure> {
                         status = worse(status, EXIT_RESIDUAL);
                     }
                 }
+                // A kill the supervisor applied though it could not write
+                // all it records (owner, 30 December 2026).
+                let unrecorded: Vec<&str> = reply["unrecorded"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if !unrecorded.is_empty() {
+                    eprintln!(
+                        "{}: the order was applied, but its supervisor could not record {}",
+                        run.name,
+                        unrecorded.join("; ")
+                    );
+                    if kill {
+                        status = worse(status, EXIT_LOG_INCOMPLETE);
+                    }
+                }
                 continue;
             }
             client::Delivery::Answered(reply) => {
