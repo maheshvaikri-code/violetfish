@@ -422,7 +422,10 @@ impl Env {
             eprintln!(
                 "{} order {} target {} result {} by {}",
                 entry["type"],
-                entry["order"].as_str().or(entry["id"].as_str()).unwrap_or("-"),
+                entry["order"]
+                    .as_str()
+                    .or(entry["id"].as_str())
+                    .unwrap_or("-"),
                 entry["target"],
                 entry["result"],
                 entry["reported_by"]
