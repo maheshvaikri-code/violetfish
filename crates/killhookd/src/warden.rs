@@ -68,6 +68,42 @@ fn load(paths: &Paths) -> io::Result<Option<Identity>> {
     Ok(Some(Identity::from_seed(seed)))
 }
 
+/// The Warden's key if this machine has one, without making it: for those
+/// that only verify what it signed (D-236).
+pub fn existing(paths: &Paths) -> io::Result<Option<Identity>> {
+    load(paths)
+}
+
+/// An order the Warden key signed: the watchdog's (D-235, D-236,
+/// `docs/WATCHDOG.md` part 8.1). Its JWS names this machine's Warden key
+/// and verifies under it, and its payload names that key as its issuer,
+/// `{"type": "warden", "id": <kid>}`. Nothing else of it is checked here:
+/// a supervisor and `repair` check it next as any order, its `type` first,
+/// so a call token or a verdict the same key signed is never taken for one.
+pub fn verify_order(paths: &Paths, compact: &str) -> Result<sign::Verified, String> {
+    let key = load(paths)
+        .ok()
+        .flatten()
+        .ok_or("this machine has no Warden key")?;
+    let header: Value = compact
+        .split('.')
+        .next()
+        .and_then(b64url_decode)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or("JWS header is not base64url JSON")?;
+    if header.get("kid").and_then(Value::as_str) != Some(key.kid.as_str()) {
+        return Err("not signed by this machine's Warden key".to_string());
+    }
+    let payload = verify(&key.public_b64(), compact)?;
+    if payload["issued_by"] != json!({ "type": "warden", "id": key.kid }) {
+        return Err("record does not name the Warden key as its issuer".to_string());
+    }
+    Ok(sign::Verified {
+        kid: key.kid.clone(),
+        payload,
+    })
+}
+
 /// The Warden's public key, to register at a receiving system with the
 /// check address (§8.7). Holds no secret.
 pub fn public_record(paths: &Paths) -> io::Result<Value> {

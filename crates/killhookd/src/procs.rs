@@ -5,7 +5,15 @@
 //! tested; it has not been run on macOS.
 
 use std::cell::Cell;
+use std::io::Read;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// How many times a reading of the whole table by `ps` is tried before it
+/// is given up, and the pause between tries (D-296).
+const PS_TRIES: u32 = 20;
+const PS_PAUSE: Duration = Duration::from_millis(10);
 
 static READS: AtomicU64 = AtomicU64::new(0);
 thread_local! {
@@ -27,6 +35,55 @@ pub fn table_reads() -> u64 {
 /// Readings of the whole process table made on the calling thread so far.
 pub fn table_reads_here() -> u64 {
     READS_HERE.with(Cell::get)
+}
+
+/// Runs `ps` with `args` and returns what it printed, read to its end,
+/// with its exit status if this thread could take it (D-296). Another
+/// thread of this process may have reaped the `ps` first: the anchor's
+/// main thread waits with `waitpid(-1)` while its watchdog reads the
+/// table. The status is then unknown, and the output, which `ps` had
+/// closed, is still whole.
+fn run_ps(args: &[&str]) -> Option<(String, Option<ExitStatus>)> {
+    let mut child = Command::new("ps")
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = Vec::new();
+    let read = child.stdout.take()?.read_to_end(&mut out);
+    let status = child.wait().ok();
+    read.ok()?;
+    Some((String::from_utf8_lossy(&out).into_owned(), status))
+}
+
+/// A reading of the whole table by `ps` with `args`, taken only when it
+/// is whole: `ps` did not say it failed, and its output holds this process,
+/// as every whole table does (D-296). Tried `PS_TRIES` times; `None`, and
+/// a message, if no reading was whole.
+fn whole_table(args: &[&str]) -> Option<String> {
+    let me = std::process::id().to_string();
+    for attempt in 0..PS_TRIES {
+        if attempt > 0 {
+            std::thread::sleep(PS_PAUSE);
+        }
+        let Some((out, status)) = run_ps(args) else {
+            continue;
+        };
+        if status.is_some_and(|status| !status.success()) {
+            continue;
+        }
+        if out
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some(me.as_str()))
+        {
+            return Some(out);
+        }
+    }
+    eprintln!("killhook: the process table could not be read with ps in {PS_TRIES} tries");
+    None
 }
 
 /// One entry of the process table.
@@ -87,13 +144,10 @@ pub fn snapshot() -> Vec<Proc> {
 #[cfg(not(target_os = "linux"))]
 pub fn snapshot() -> Vec<Proc> {
     count_read();
-    let Ok(output) = std::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid=,stat="])
-        .output()
-    else {
+    let Some(output) = whole_table(&["-axo", "pid=,ppid=,stat="]) else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&output.stdout)
+    output
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
@@ -121,17 +175,10 @@ pub fn parse_ps_line(line: &str) -> Option<(Proc, String)> {
 /// works on Linux and macOS.
 pub fn snapshot_with_start() -> Vec<(Proc, String)> {
     count_read();
-    let Ok(output) = std::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid=,stat=,lstart="])
-        .env("LC_ALL", "C")
-        .output()
-    else {
+    let Some(output) = whole_table(&["-axo", "pid=,ppid=,stat=,lstart="]) else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(parse_ps_line)
-        .collect()
+    output.lines().filter_map(parse_ps_line).collect()
 }
 
 /// Picks out, from `ps` output of process id then command and environment,
@@ -153,13 +200,10 @@ pub fn parse_marked(output: &str, key: &str, value: &str) -> Vec<i32> {
 /// the environment only for the caller's own processes.
 pub fn marked(key: &str, value: &str) -> Vec<i32> {
     count_read();
-    let Ok(output) = std::process::Command::new("ps")
-        .args(["axeww", "-o", "pid=", "-o", "command="])
-        .output()
-    else {
+    let Some(output) = whole_table(&["axeww", "-o", "pid=", "-o", "command="]) else {
         return Vec::new();
     };
-    parse_marked(&String::from_utf8_lossy(&output.stdout), key, value)
+    parse_marked(&output, key, value)
 }
 
 /// The value of `key` in the environment a process was started with, if it
@@ -173,11 +217,8 @@ pub fn env_value(pid: i32, key: &str) -> Option<String> {
             .filter_map(|entry| std::str::from_utf8(entry).ok())
             .find_map(|entry| entry.strip_prefix(&prefix).map(str::to_string));
     }
-    let output = std::process::Command::new("ps")
-        .args(["eww", "-o", "command=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&output.stdout)
+    let (output, _) = run_ps(&["eww", "-o", "command=", "-p", &pid.to_string()])?;
+    output
         .split_whitespace()
         .find_map(|word| word.strip_prefix(&prefix).map(str::to_string))
 }
@@ -375,12 +416,9 @@ pub fn start_time(pid: i32) -> Option<String> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn start_time(pid: i32) -> Option<String> {
-    let output = std::process::Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (output.status.success() && !text.is_empty()).then_some(text)
+    let (output, status) = run_ps(&["-o", "lstart=", "-p", &pid.to_string()])?;
+    let text = output.trim().to_string();
+    (status.is_none_or(|status| status.success()) && !text.is_empty()).then_some(text)
 }
 
 pub fn signal(pid: i32, sig: i32) -> bool {

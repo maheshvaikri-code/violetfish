@@ -290,3 +290,89 @@ pub fn hold(paths: &Paths, run: &Run, order: &str) -> Outcome {
         notes,
     }
 }
+
+/// What the watchdog's routes did to a run whose supervisor was silent
+/// (D-235, `docs/WATCHDOG.md` part 6.1): the processes stopped or ended,
+/// and the supervisor, with whatever was left, as residual.
+pub struct Stopped {
+    pub items: Vec<Value>,
+    pub residual: Vec<Value>,
+    /// Processes of the run still running (`kill`) or not stopped (`hold`).
+    pub left: usize,
+    pub notes: Vec<String>,
+}
+
+/// Item U's hold route, for the anchor (D-93, D-235): the run's processes
+/// stopped, the supervisor left alone. Writes no report.
+pub fn freeze_now(run: &Run) -> Stopped {
+    let mut notes = Vec::new();
+    let roots = identify(run, &mut notes);
+    let seen = seen_now(&run.run_id, &roots);
+    let select = || remaining(&run.run_id, &roots, &seen);
+    let last_state = state_of(roots.pid);
+    let left = freeze_tree(&select, HOLD_WINDOW);
+    let items = select()
+        .iter()
+        .filter(|p| p.is_stopped())
+        .map(|p| item(p.pid, "confirmed", HOLD_WINDOW))
+        .collect();
+    let mut residual = vec![unreachable(roots.pid, &last_state)];
+    residual.extend(residual_items(&left, "window-elapsed"));
+    Stopped {
+        items,
+        residual,
+        left: left.len(),
+        notes,
+    }
+}
+
+/// Item U's kill route, for the anchor (D-92, D-235): the supervisor is
+/// killed, after its start time is checked, and every process of the run
+/// at once with it, for the kill window. The anchor does not wait for a
+/// fail-closed path: it is that path. Writes no report.
+pub fn kill_now(run: &Run) -> Stopped {
+    let mut notes = Vec::new();
+    let roots = identify(run, &mut notes);
+    let seen = seen_now(&run.run_id, &roots);
+    let select = || remaining(&run.run_id, &roots, &seen);
+    let last_state = state_of(roots.pid);
+    let found = select();
+    if roots.supervisor.as_ref().is_some_and(Known::still) {
+        procs::signal(roots.pid, libc::SIGKILL);
+    }
+    let left = kill_tree(&select, KILL_WINDOW);
+    let items = found
+        .iter()
+        .filter(|p| !left.iter().any(|l| l.pid == p.pid))
+        .map(|p| item(p.pid, "confirmed", KILL_WINDOW))
+        .collect();
+    let mut residual = vec![unreachable(roots.pid, &last_state)];
+    residual.extend(residual_items(&left, "window-elapsed"));
+    Stopped {
+        items,
+        residual,
+        left: left.len(),
+        notes,
+    }
+}
+
+/// Writes the report, result `severed`, of what a route did for `order`,
+/// by `reported_by`, and returns it.
+pub fn write_report(
+    paths: &Paths,
+    run: &Run,
+    order: &str,
+    stopped: &Stopped,
+    reported_by: &str,
+) -> Value {
+    let mut report = report(
+        paths,
+        run,
+        order,
+        stopped.items.clone(),
+        stopped.residual.clone(),
+    );
+    report["reported_by"] = json!(reported_by);
+    let _ = audit::append(paths, &report);
+    report
+}

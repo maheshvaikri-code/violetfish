@@ -35,6 +35,12 @@ pub const RELEASE_SWITCH: &str = "KILLHOOK_TEST_PAUSE_BEFORE_RELEASE";
 pub const HALT_REPORT_SWITCH: &str = "KILLHOOK_TEST_PAUSE_BEFORE_HALT_REPORT";
 /// The reset's switch (D-269).
 pub const UNLATCH_SWITCH: &str = "KILLHOOK_TEST_PAUSE_BEFORE_UNLATCH";
+/// The watchdog's switches (D-232, `docs/WATCHDOG.md` part 3.5): the
+/// anchor's timer wakes this many milliseconds late, at most 10 000; and a
+/// run's supervisor takes its operation lock while the file it names is
+/// there, for at most a minute.
+pub const WAKE_DELAY_SWITCH: &str = "KILLHOOK_TEST_ANCHOR_WAKE_DELAY_MS";
+pub const HOLD_LOCK_SWITCH: &str = "KILLHOOK_TEST_HOLD_OPERATION_LOCK";
 /// How long a stop lasts at most, so that a test that fails cannot leave an
 /// order unfinished for good.
 const LONGEST: Duration = Duration::from_secs(60);

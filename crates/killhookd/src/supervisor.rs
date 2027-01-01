@@ -64,7 +64,22 @@ pub struct RunSpec {
     /// child agents register through. Used for contained runs on Linux,
     /// where the agent cannot reach the control socket.
     pub register_dir: Option<PathBuf>,
+    /// The watchdog's interval (D-233): this supervisor beats to its anchor
+    /// every third of it (D-232).
+    pub watchdog_ms: u64,
+    /// The level the anchor applies when the beats stop (D-234), recorded
+    /// with the run.
+    pub on_daemon_loss: Level,
 }
+
+/// The watchdog's interval when none is given (D-233, draft Section 6.4).
+pub const DEFAULT_WATCHDOG_MS: u64 = 30_000;
+/// The least interval `run --watchdog` takes (D-233).
+pub const LEAST_WATCHDOG_MS: u64 = 1_000;
+/// The longest a supervisor keeps beating while its operation lock is held
+/// (D-232): D-97's reply timeout, after which a command already takes the
+/// other route.
+const LOCK_LIMIT: Duration = Duration::from_secs(15);
 
 impl RunSpec {
     /// "contained" when a file scope is enforced, otherwise "observed".
@@ -199,6 +214,66 @@ fn write_run_record(shared: &Shared) {
         &shared.started_at,
         shared.tracker.mode(),
     );
+}
+
+/// The watchdog's interval and level, as `run_started` and `status` give
+/// them (D-233).
+fn watchdog_member(spec: &RunSpec) -> Value {
+    json!({ "interval_ms": spec.watchdog_ms, "level": spec.on_daemon_loss.as_str() })
+}
+
+/// Beats to the anchor every third of the interval, while the operation
+/// lock is free or has been held for less than `LOCK_LIMIT` (D-232): a
+/// beat says the supervisor runs and could start an order now. Started as
+/// the supervisor attaches, before the agent starts; `shared` is filled in
+/// once the run is set up, and until then nothing can hold the lock. Near
+/// the limit it beats more often, so its last beat comes at the limit.
+fn beat(interval_ms: u64, shared: Arc<std::sync::OnceLock<Arc<Shared>>>) {
+    let period = Duration::from_millis(interval_ms / 3).max(Duration::from_millis(10));
+    let mut busy_since: Option<Instant> = None;
+    loop {
+        let held = shared.get().is_some_and(|shared| {
+            matches!(
+                shared.op.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        });
+        let next = if !held {
+            busy_since = None;
+            crate::anchor::beat();
+            period
+        } else {
+            let age = busy_since.get_or_insert_with(Instant::now).elapsed();
+            if age < LOCK_LIMIT {
+                crate::anchor::beat();
+                period.min(
+                    (LOCK_LIMIT - age)
+                        .saturating_sub(Duration::from_millis(20))
+                        .max(Duration::from_millis(10)),
+                )
+            } else {
+                Duration::from_millis(50)
+            }
+        };
+        thread::sleep(next);
+    }
+}
+
+/// For tests only (`KILLHOOK_TEST_HOLD_OPERATION_LOCK`, D-232, D-262): while
+/// the file it names is there, this supervisor holds its operation lock,
+/// for at most a minute each time, as a supervisor stuck in an order would.
+fn hold_lock_while(file: PathBuf, shared: Arc<Shared>) {
+    loop {
+        thread::sleep(Duration::from_millis(50));
+        if !file.exists() {
+            continue;
+        }
+        let _guard = shared.op.lock().unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        while file.exists() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 fn reporter() -> String {
@@ -456,7 +531,7 @@ fn accept(
     // hold, nothing in the record is read, so a record not signed by an
     // enrolled key learns nothing about which members are allowed, and its
     // refusal is not logged as if its id and issuer were known (D-90).
-    let verified = sign::verify(&shared.paths, jws, role)?;
+    let verified = verify_signed(&shared.paths, jws, role)?;
     let id = verified.payload.get("id").cloned().unwrap_or(Value::Null);
     let kid = verified.kid;
     check(shared, kind, role, &kid, verified.payload, late, now_ms())
@@ -465,6 +540,46 @@ fn accept(
             ..accepted
         })
         .map_err(|reason| log_refusal(shared, kind, &id, &kid, reason))
+}
+
+/// The signature of an order or reset: by a key enrolled for `role`, or,
+/// for an order, by this machine's Warden key naming itself as the issuer,
+/// the watchdog's (D-236). The record itself is checked next, as any is.
+fn verify_signed(paths: &Paths, jws: &str, role: Role) -> Result<sign::Verified, String> {
+    match sign::verify(paths, jws, role) {
+        Ok(verified) => Ok(verified),
+        Err(why) if role == Role::Stop => crate::warden::verify_order(paths, jws).map_err(|_| why),
+        Err(why) => Err(why),
+    }
+}
+
+/// What a supervisor takes from the Warden (D-236, `docs/WATCHDOG.md` part
+/// 8): an order signed by this machine's Warden key, of exactly this run's
+/// name, a hold or a kill. Checked once the signature holds, so a refusal
+/// is logged.
+fn warden_order(
+    shared: &Shared,
+    kid: &str,
+    target: &str,
+    level: Option<&str>,
+) -> Result<(), String> {
+    let warden = crate::warden::existing(&shared.paths).ok().flatten();
+    if warden.as_ref().map(|key| key.kid.as_str()) != Some(kid) {
+        return Err(
+            "an order issued by the Warden must be signed by this machine's Warden key".to_string(),
+        );
+    }
+    if target != shared.spec.name {
+        return Err(format!(
+            "an order from the Warden must name exactly this run, {}, not {}",
+            shared.spec.name,
+            shown(target)
+        ));
+    }
+    if !matches!(level, Some("hold" | "kill")) {
+        return Err("an order from the Warden must be a hold or a kill".to_string());
+    }
+    Ok(())
 }
 
 /// Writes the refusal of a signed record to the audit log, with the
@@ -652,6 +767,9 @@ fn check(
             shown(target)
         ));
     }
+    if kind == "order" && payload["issued_by"]["type"] == "warden" {
+        warden_order(shared, kid, target, text("level"))?;
+    }
     if kind == "order" {
         match text("level").and_then(Level::parse) {
             Some(Level::Kill | Level::Hold | Level::Halt | Level::Throttle) => {}
@@ -782,6 +900,8 @@ fn log_applied(shared: &Shared, order: &str, name: &str, level: Level) {
             "order": order,
             "name": name,
             "level": level.as_str(),
+            // The anchor applies the watchdog's order too (D-282).
+            "applied_by": "supervisor",
             "at": now_rfc3339(),
         }),
     );
@@ -1016,6 +1136,9 @@ fn throttle_reply(shared: &Shared, report: Value) -> Value {
 fn started_with(shared: &Shared, request: &Value) -> Option<Value> {
     let jws = request.get("jws").and_then(Value::as_str)?;
     let verified = sign::verify(&shared.paths, jws, Role::Stop).ok()?;
+    // Only an order's payload tells it from another signed record
+    // (`docs/WATCHDOG.md` part 8.1).
+    (verified.payload["type"] == "order").then_some(())?;
     let id = verified.payload.get("id")?.as_str()?;
     shared
         .start_reports
@@ -1037,7 +1160,8 @@ fn start_throttles(paths: &Paths, name: &str, now: u64) -> Result<Vec<sign::Veri
     for record in records {
         match sign::verify(paths, &record.jws, Role::Stop) {
             Ok(verified)
-                if verified.payload["level"] == "throttle"
+                if verified.payload["type"] == "order"
+                    && verified.payload["level"] == "throttle"
                     && verified.payload["id"] == record.order.as_str()
                     && verified.payload["target"] == record.target.as_str() =>
             {
@@ -1715,6 +1839,7 @@ fn status(shared: &Shared) -> Value {
             "started_at": shared.started_at,
             "containment": shared.spec.containment(),
             "tracking": shared.tracker.mode().as_str(),
+            "watchdog": watchdog_member(&shared.spec),
             // Readings of the process table: in all, and those made to tell
             // who a caller is. The second must not grow with connections.
             "process_table_reads": procs::table_reads(),
@@ -2005,7 +2130,7 @@ fn handle(shared: &Shared, stream: UnixStream) {
                 };
                 let kind = op.unwrap_or("order");
                 let signed = match request.get("jws").and_then(Value::as_str) {
-                    Some(jws) => sign::verify(&shared.paths, jws, role).map(|_| ()),
+                    Some(jws) => verify_signed(&shared.paths, jws, role).map(|_| ()),
                     None => Err(format!("unsigned: a {kind} must arrive as a signed JWS")),
                 };
                 if let Err(reason) = signed {
@@ -2091,6 +2216,12 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     crate::pause::read_at_start("killhookd");
     crate::pause::read_release_at_start("killhookd");
     crate::pause::read_halt_report_at_start("killhookd");
+    let hold_lock = crate::pause::test_switch(
+        "killhookd",
+        crate::pause::HOLD_LOCK_SWITCH,
+        "the supervisor holds its operation lock while the file it names is there, at most 60 seconds, and stops beating to the watchdog once it has held it 15 seconds (D-232)",
+    )
+    .map(PathBuf::from);
     let _ = crate::pause::test_switch(
         "killhookd",
         "KILLHOOK_TEST_START_DELAY_MS",
@@ -2105,7 +2236,7 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
             .is_ok();
     let record = paths.run_record(&spec.run_id);
     let exit = if marked {
-        supervise_run(paths, spec)
+        supervise_run(paths, spec, hold_lock)
     } else {
         1
     };
@@ -2115,10 +2246,17 @@ pub fn supervise(paths: Paths, spec: RunSpec) -> i32 {
     exit
 }
 
-fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
+fn supervise_run(paths: Paths, spec: RunSpec, hold_lock: Option<PathBuf>) -> i32 {
     if let Err(e) = paths.ensure() {
         eprintln!("killhookd: cannot prepare state directory: {e}");
         return 1;
+    }
+    // The beats start before the agent does (D-232).
+    let beating = Arc::new(std::sync::OnceLock::new());
+    {
+        let beating = Arc::clone(&beating);
+        let interval = spec.watchdog_ms;
+        thread::spawn(move || beat(interval, beating));
     }
     let socket = paths.run_socket(&spec.run_id);
     let _ = fs::remove_file(&socket);
@@ -2258,6 +2396,7 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
     command.env_remove(crate::pause::RELEASE_SWITCH);
     command.env_remove(crate::pause::HALT_REPORT_SWITCH);
     command.env_remove(crate::pause::UNLATCH_SWITCH);
+    command.env_remove(crate::pause::HOLD_LOCK_SWITCH);
     for (name, _) in std::env::vars_os() {
         if name
             .to_str()
@@ -2326,6 +2465,11 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
         halt: Mutex::new(None),
         start_reports: Mutex::new(Vec::new()),
     });
+    let _ = beating.set(Arc::clone(&shared));
+    if let Some(file) = hold_lock {
+        let for_lock = Arc::clone(&shared);
+        thread::spawn(move || hold_lock_while(file, for_lock));
+    }
     if !start_throttles.is_empty() {
         apply_start_throttles(&shared, start_throttles, throttles_found_at);
     }
@@ -2346,6 +2490,8 @@ fn supervise_run(paths: Paths, spec: RunSpec) -> i32 {
             "command": shared.spec.command,
             "containment": shared.spec.containment(),
             "tracking": mode.as_str(),
+            // VioletFish's own entry, so it may say this (D-233).
+            "watchdog": watchdog_member(&shared.spec),
             "at": shared.started_at,
         }),
     );
@@ -2492,6 +2638,8 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
     let mut token_expiry_ms = None;
     let mut throttle_queue = None;
     let mut mcp_drain_ms = None;
+    let mut watchdog_ms = DEFAULT_WATCHDOG_MS;
+    let mut on_daemon_loss = Level::Hold;
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
@@ -2603,6 +2751,9 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
                 config.mcp.push(value);
             }
             "--mcp-drain" => mcp_drain_ms = Some(parse_ms("--mcp-drain", &value, 1)?),
+            // The watchdog (D-233, D-234), whose timer the anchor runs.
+            "--watchdog" => watchdog_ms = parse_ms("--watchdog", &value, LEAST_WATCHDOG_MS)?,
+            "--on-daemon-loss" => on_daemon_loss = parse_on_daemon_loss(&value)?,
             other => return Err(format!("unknown option {other}")),
         }
         i += 2;
@@ -2706,8 +2857,21 @@ pub fn parse_args(args: &[String]) -> Result<(Paths, RunSpec), String> {
         proxy,
         observe_processes,
         register_dir,
+        watchdog_ms,
+        on_daemon_loss,
     };
     Ok((paths, spec))
+}
+
+/// The level of `--on-daemon-loss` (D-234): `hold` or `kill`.
+pub fn parse_on_daemon_loss(value: &str) -> Result<Level, String> {
+    match value {
+        "hold" => Ok(Level::Hold),
+        "kill" => Ok(Level::Kill),
+        _ => Err(format!(
+            "--on-daemon-loss needs hold or kill, not `{value}`"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -3253,5 +3417,57 @@ mod tests {
             assert_eq!(logged[0]["result"], result.as_str(), "{logged:?}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+    /// A record signed by an enrolled key that looks like a throttle of the
+    /// run, members and all, but whose payload is not of type `order`
+    /// (`docs/WATCHDOG.md` part 8.1, option B).
+    fn not_an_order(shared: &Shared, id: &str) -> String {
+        let (operator, _) = sign::load_or_create_identity(&shared.paths).unwrap();
+        let now = now_ms();
+        operator.sign(&json!({
+            "type": "reset", "v": PROTOCOL_VERSION, "id": id, "target": "anl://tester/agent",
+            "level": "throttle", "reason": "test",
+            "issued_by": { "type": "operator", "id": operator.kid },
+            "issued_at": rfc3339(now), "expires_at": rfc3339(now + 60_000), "epoch": now,
+        }))
+    }
+
+    /// Part 8.1, option B: a throttle record whose signed payload is not an
+    /// order throttles nothing at a run's start.
+    #[test]
+    fn a_throttle_record_that_is_not_an_order_is_ignored_at_start() {
+        let (root, shared) = test_shared("not-order-start");
+        let now = now_ms();
+        crate::throttle::set(
+            &shared.paths,
+            &crate::throttle::Record {
+                target: "anl://tester/agent".to_string(),
+                order: "o-not".to_string(),
+                reason: "test".to_string(),
+                issued_at: rfc3339(now),
+                expires_at: rfc3339(now + 60_000),
+                expires_ms: now + 60_000,
+                jws: not_an_order(&shared, "o-not"),
+            },
+        )
+        .unwrap();
+        let found = start_throttles(&shared.paths, "anl://tester/agent/r-1", now).unwrap();
+        assert!(found.is_empty(), "{found:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Part 8.1, option B: a signed record that is not an order is not
+    /// taken for a throttle the run was applied at its start.
+    #[test]
+    fn a_record_that_is_not_an_order_is_not_a_throttle_started_with() {
+        let (root, shared) = test_shared("not-order-started");
+        shared
+            .start_reports
+            .lock()
+            .unwrap()
+            .push(json!({ "type": "report", "order": "o-not" }));
+        let request = json!({ "op": "order", "jws": not_an_order(&shared, "o-not") });
+        assert_eq!(started_with(&shared, &request), None);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
