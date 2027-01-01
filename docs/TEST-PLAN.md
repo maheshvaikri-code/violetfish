@@ -307,6 +307,7 @@ Fake agents are small scripts in `tests/agents/`. They stand in for a misbehavin
 | W20 | No writer hides an order (`watchdog.rs`, D-281) | Passes since D-281 |
 | W25 | The silence counted (`anchor.rs`, D-232) | A late wake adds the period only; a beat sets it to zero |
 | W28 | Unit tests in `supervisor.rs` (part 8.1, option B): a throttle record, and a delivered record, signed by an enrolled key with a throttle's members but a payload whose `type` is `reset` | Neither is taken for a throttle |
+| PT1 | One thread of the test's process reaps every child with `waitpid(-1)`, as the anchor's main thread does, while another reads the process table 100 times with `snapshot` and `snapshot_with_start` (`crates/killhookd/tests/table_reads.rs`, alone in its binary, D-296) | Every reading holds the test's own process. Before D-296, in WSL, `snapshot_with_start`, which runs `ps`, missed it in 17, 6 and 25 readings of 100 in three runs; `snapshot`, which reads `/proc` on Linux, in none. On macOS `snapshot` runs `ps` too |
 
 ## Incident-replay suite (T1)
 

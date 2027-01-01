@@ -358,15 +358,24 @@ Before, send to receipt grew with the latch files, from the gate's release readi
 - **Not tested.** The check service still answers one check at a time under the index's lock. macOS; `KILLHOOK_SYSTEMD=1` and the schema check on Aroora, which CI runs.
 - **Open.** D-261, a sequence number and a monotonic time for the audit log, was proposed for the owner; accepted and built, in the entry above.
 
-## The watchdog, 30 December 2026 (item X7, D-230 to D-239, D-281, D-282, D-285 to D-293)
+## The watchdog, 30 December 2026 (item X7, D-230 to D-239, D-281, D-282, D-285 to D-293, D-296)
 
 Built on the branch `x7-watchdog-doc`, as `docs/WATCHDOG.md` says, D-239 included. Opened as a draft pull request, not to be merged before W1 has passed (the owner's decision of 29 December). The owner accepted D-285, D-286, D-287 and D-289 on 29 December; D-288 is Proposed.
 
-- **macOS: the watchdog is untested there.** Nothing of the watchdog has run on a Mac, with SIP on or off.
-  - On GitHub's macOS runners, which have SIP off, 26 of the 31 tests in `watchdog.rs` timed out "waiting for the agent's processes" at `7f70a64`.
+- **macOS: the watchdog has run only on GitHub's runners,** which have SIP off, never on a Mac.
+  - At `7f70a64`, 26 of the 31 tests in `watchdog.rs` timed out "waiting for the agent's processes".
   - The cause was the test helper, not the watchdog. `Env::start` waits for the fake agent's three lasting processes. The agent started its detached one with `setsid`, which macOS does not have, so it had only two.
   - The agent now falls back to perl's `POSIX::setsid`, as m9's agent does (a test change, `5319237`). m9's tests find a run's processes the same way and pass on those runners.
-  - The runners' results after the change are not in yet.
+  - After that change, at `f8e0f9a` and `befe94c`, between 4 and 7 of the 31 failed in each of four jobs, a different set each time, at the watchdog's own checks: a run not frozen, or the agent still there, after a hold or kill the watchdog or the anchor reported applied. A diagnosis the tests now print when they fail (`c58e621`, a test change) showed the cause: see D-296 below.
+  - The runners' results after D-296 are not in yet.
+- **Found on macOS, fixed (D-296): a watchdog hold or kill could stop nothing and report the run severed.**
+  - The anchor's main thread waits for its supervisor with `waitpid(-1)`, which reaps any child of `vf`, while the watchdog's thread reads the process table. On macOS that reading runs `ps`. When the main thread reaped the `ps` first, the reading failed and the table read empty.
+  - The watchdog's hold or kill, and the anchor's escalation of a halt, then found no process of the run. The runners showed, for example, "the watchdog killed the run (order o-99e5667c): 0 process(es) ended, 0 left; the name is latched as severed", with the agent's three processes still there.
+  - On Linux the table is read from `/proc`, so the watchdog's hold and kill were not affected there. The start times, which every platform reads with `ps`, were.
+  - **Change** (`ec3eeed`): every `ps` is read to the end of its output before it is waited on. A reading of the whole table is taken only if it holds the reading process, and is tried up to 20 times.
+  - **Tested.** PT1 was committed alone first (`53718ef`). In WSL, before the change, `snapshot_with_start` missed the test's own process in 17, 6 and 25 readings of 100 in three runs. After it, PT1 passed 5 of 5, and `killhookd`'s unit tests 191 passed, 2 ignored; fmt and clippy clean.
+  - The whole workspace in WSL, by default and with observed tracking, before and after the change: 517 passed and 215 failed before, 518 and 214 after, the only difference PT1. The failures are the tests that need a contained run, which WSL cannot start.
+  - **Not tested:** macOS, until CI's runners run it; the full check on Aroora, which is shut down.
 
 - **What it does.** `run --watchdog <ms>` (default 30 000, at least 1 000) and `--on-daemon-loss hold|kill` (default `hold`). The supervisor beats to `vf` every third of the interval while its operation lock is free or held less than 15 s. When the beats stop for a whole interval, not counting time `vf` itself did not run, `vf` signs an order with the Warden key, latches the run `severed` carrying it, logs the order and `order_applied` by `anchor`, then stops the run's processes or kills the supervisor and the run, and reports `severed`. A supervisor that comes back takes a hold over; one that is gone is killed at once as before (D-231). On a halting run a hold writes no latch and is not delivered, `status` shows the run `frozen_by_watchdog`, and the anchor escalates the halt at its deadline if the supervisor has not come back. The gate refuses every call under a latch other than a halt's (D-285).
 - **Checked in WSL, at the build's tree:** fmt and clippy clean; `killhookd`'s unit tests, 191 passed, W25 and option B's two among them (the two failed first with the type checks taken out: `~/logs/x281w/x7red/`). In `watchdog.rs` the tests WSL can run pass: W2 and W3 with `--observed`, W12, W17, W20, W23, W24. A copy of `watchdog.rs` with every run `--observed`, kept outside the repository, passed 28 of its 31 tests in the default mode and in observed tracking, and 27 under `KILLHOOK_SYSTEMD=1`; the others are W1, W2 and W3 contained, which need Landlock, and W11 under systemd. Logs: `~/logs/x281w/x7d/`, `x7dsys/`, `x7dobs/`.
@@ -409,7 +418,8 @@ Built on the branch `x7-watchdog-doc`, as `docs/WATCHDOG.md` says, D-239 include
 - **Test changes,** each in its own commit:
   - W5 waits for the `supervisor-lost` order and its report;
   - W10 `hold` reads the latch after the halt's final report;
-  - the fake agent detaches without `setsid`.
+  - the fake agent detaches without `setsid`;
+  - a failing watchdog test prints each run's processes, what `vf killhook run` said and the audit log's last entries (`c58e621`). It asserts nothing.
 - **Not built:** the time since the last beat in `status`.
 - **Not tested:**
   - macOS, as above;
